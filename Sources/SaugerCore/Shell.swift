@@ -3,6 +3,23 @@ import Foundation
 import DeviceShell
 #endif
 
+struct ShellLaunchError: LocalizedError {
+    let stage: String
+    let code: Int32
+    var errorDescription: String? {
+        let hint: String
+        switch (stage, code) {
+        case ("openpty", _): hint = "无法打开交互终端。可再单独检查非交互 Bash。"
+        case ("posix_spawn", 1): hint = "系统拒绝启动 Bash 子进程。文件工具仍可用，Git 状态和差异可在“变更”中查看。"
+        case ("posix_spawn", 2): hint = "未找到 Bash。请在设置中检查路径或恢复内置 Bash。"
+        case ("posix_spawn", 13): hint = "Bash 无执行权限，请检查安装包与签名。"
+        default: hint = "无法启动 Bash。请保留下面的诊断信息。"
+        }
+        let reason = NSError(domain:NSPOSIXErrorDomain,code:Int(code)).localizedDescription
+        return "\(hint)\n\(stage) · errno \(code) · \(reason)"
+    }
+}
+
 struct ShellResult {
     let sessionID: Int?
     let exitCode: Int32?
@@ -37,9 +54,10 @@ private final class Child {
         let bin = URL(fileURLWithPath: bash).deletingLastPathComponent().path
         guard !bin.contains(":") else { throw Failure("Bash 路径不能包含冒号") }
         let runtime = bash == Shell.bundledPath ? Shell.runtime.path : ""
+        var stage: UnsafePointer<CChar>?
         let error = sg_spawn(bash, bin + ":/usr/bin:/bin:/usr/sbin:/sbin", runtime, cwd.path, command,
-                             tty ? 1 : 0, &writeFD, &readFD, &child)
-        guard error == 0 else { throw Failure("无法启动 Bash · errno \(error) · 检查路径、运行环境与进程权限") }
+                             tty ? 1 : 0, &writeFD, &readFD, &child, &stage)
+        guard error == 0 else { throw ShellLaunchError(stage:stage.map { String(cString:$0) } ?? "unknown",code:error) }
         pid = child
         input = FileHandle(fileDescriptor: writeFD, closeOnDealloc: true)
         output = FileHandle(fileDescriptor: readFD, closeOnDealloc: true)

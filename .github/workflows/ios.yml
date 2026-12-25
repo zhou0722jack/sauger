@@ -38,8 +38,15 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           swift --version
 
-      - name: Run Swift core tests on macOS
-        run: swift test
+      - name: Prepare verified static Git library
+        run: bash ci/prepare-git.sh
+
+      - name: Run Swift core and in-process Git tests on macOS
+        run: |
+          lib="$PWD/.vendor/libgit2.xcframework/macos-arm64/libgit2.framework"
+          swift test -Xswiftc -DSAUGER_NATIVE_GIT -Xcc -DSAUGER_NATIVE_GIT=1 \
+            -Xcc "-I$lib/Headers" -Xlinker "$lib/libgit2" -Xlinker -lz -Xlinker -liconv \
+            -Xlinker -framework -Xlinker Security -Xlinker -framework -Xlinker CoreFoundation
 
       - name: Compile and link Sauger for iPhone
         if: ${{ !cancelled() && hashFiles('Sauger.xcodeproj/project.pbxproj') != '' }}
@@ -57,7 +64,10 @@ jobs:
           printf 'Verified unsigned iOS ARM64 executable for `%s`.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Bundle ARM64 Bash, Git and shared libraries
-        run: python3 ci/runtime.py "$RUNNER_TEMP/Products/Release-iphoneos/Sauger.app/Runtime"
+        run: |
+          runtime="$RUNNER_TEMP/Products/Release-iphoneos/Sauger.app/Runtime"
+          python3 ci/runtime.py "$runtime"
+          ditto .vendor/libgit2.xcframework/Licenses "$runtime/notices/libgit2"
 
       - name: Package unsigned IPA
         shell: bash

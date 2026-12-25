@@ -28,7 +28,7 @@ enum Tools {
 
     static func specs(customPatch: Bool) -> [Object] {
         let patch = "Edit UTF-8 files relative to project. Use *** Begin Patch, *** Add File: path (+ lines), *** Delete File: path, or *** Update File: path with optional *** Move to: path and @@ hunks (space context, - old, + new), then *** End Patch. Each directive on its own line."
-        return [
+        var specs: [Object] = [
             function("list_files", "List a project directory. Use . for root.", ["path":"string"]),
             function("read_file", "Read numbered lines. Offset starts at 1.", ["path":"string","offset":"integer","limit":"integer"],optional:["offset","limit"]),
             function("search_text","Find literal text in project UTF-8 files.",["query":"string"]),
@@ -48,6 +48,11 @@ enum Tools {
             function("curr_time","Return current ISO 8601 time."),
             function("sleep","Pause briefly, at most 10 seconds.",["duration_ms":"integer"])
         ]
+        #if SAUGER_NATIVE_GIT
+        specs.append(function("git_status","Read the current branch and changed paths in-process without Bash. Prefer this to shell git status."))
+        specs.append(function("git_diff","Read local status, staged and unstaged patches without Bash. Prefer this to shell git diff."))
+        #endif
+        return specs
     }
 
     static func validate(_ args: Object, against spec: Object) throws {
@@ -104,6 +109,13 @@ struct LocalTools {
         let path = str("path")
         let wait = number("yield_time_ms",1000)
         switch name {
+        #if SAUGER_NATIVE_GIT
+        case "git_status", "git_diff":
+            let diff = name == "git_diff"
+            let report = try await RepositoryReport.read(workspace.root, includeDiff:diff)
+            _ = try await ask(diff ? "将 Git 差异发送给模型？" : "将 Git 状态发送给模型？",report)
+            return report
+        #endif
         case "list_files": return try workspace.list(path).joined(separator:"\n")
         case "read_file":
             let lines = try workspace.read(path).components(separatedBy:"\n")
@@ -132,7 +144,15 @@ struct LocalTools {
             let relative = args["workdir"] as? String ?? "."
             let cwd = try workspace.url(relative)
             _ = try await ask("运行 Bash · \(relative)",str("cmd") + "\n\n命令可能访问项目外的文件或网络。输出将发送到当前中转站。")
-            return try await shell.start(str("cmd"), cwd: cwd, tty: args["tty"] as? Bool ?? false, wait: wait).text
+            do {
+                return try await shell.start(str("cmd"), cwd: cwd, tty: args["tty"] as? Bool ?? false, wait: wait).text
+            } catch let error as ShellLaunchError {
+                #if SAUGER_NATIVE_GIT
+                throw Failure(error.localizedDescription + "\nBash command did not run. Do not retry it. Use git_status, git_diff or native file tools.")
+                #else
+                throw error
+                #endif
+            }
         case "write_stdin":
             let id = number("session_id",-1)
             if !str("chars").isEmpty { _ = try await ask("向会话 \(id) 输入",str("chars")) }

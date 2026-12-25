@@ -2,6 +2,15 @@ import XCTest
 @testable import SaugerCore
 
 final class ShellTests: XCTestCase {
+    func testLaunchDiagnosticsIdentifyTheFailedStep() {
+        let denied = ShellLaunchError(stage:"posix_spawn",code:1).localizedDescription
+        XCTAssertTrue(denied.contains("系统拒绝"))
+        XCTAssertTrue(denied.contains("posix_spawn"))
+        XCTAssertTrue(denied.contains("errno 1 "))
+        XCTAssertTrue(ShellLaunchError(stage:"openpty",code:1).localizedDescription.contains("交互终端"))
+        XCTAssertTrue(ShellLaunchError(stage:"posix_spawn",code:2).localizedDescription.contains("未找到"))
+    }
+
     #if os(macOS)
     func testDeviceShellPTY() async throws {
         let shell = Shell()

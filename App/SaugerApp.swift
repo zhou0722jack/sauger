@@ -201,13 +201,14 @@ private struct Project: View {
                     Button("打开 \(folder.lastPathComponent) 的会话") { app.tab = 0 }
                 }
                 Section("本机运行环境") {
+                    Button("检查本地 Git（无需 Bash）") { app.local("native") }.disabled(app.busy || app.folder == nil)
                     Text(app.bash == Shell.bundledPath ? "内置 Bash · RootHide Git" : app.bash)
                         .font(.caption.monospaced())
-                    Button("检查 Bash 与 Git") { app.local("check") }.disabled(app.busy || app.folder == nil)
+                    Button("诊断 Bash 与 Git 命令行") { app.local("check") }.disabled(app.busy || app.folder == nil)
                     Button("测试交互式终端") { app.local("pty") }.disabled(app.busy || app.folder == nil)
                     if !app.diagnostics.isEmpty { Text(app.diagnostics).font(.caption.monospaced()).textSelection(.enabled) }
                 }
-                Text("iOS 可能禁止应用启动子进程。即使命令不可用，仍可创建 Git 项目、浏览目录和编辑文件。")
+                Text("“变更”页直接读取本地 Git 仓库。即使系统限制 Bash 和交互终端，仍可查看差异、创建项目和编辑文件。")
                     .font(.footnote).foregroundStyle(.secondary)
             }.navigationTitle("项目")
                 .onAppear { app.refreshProjects() }
@@ -234,7 +235,7 @@ private struct Changes: View {
             Group {
                 if app.changes.isEmpty {
                     ContentUnavailableView("查看工作树",systemImage:"arrow.triangle.branch",
-                        description:Text("选择项目后刷新，查看 Git 状态、已暂存和未暂存的差异。"))
+                        description:Text("选择项目后刷新即可查看本地 Git 状态和差异，无需启动 Bash。"))
                 } else {
                     ScrollView([.horizontal,.vertical]) {
                         LazyVStack(alignment:.leading,spacing:4) {

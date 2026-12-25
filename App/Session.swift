@@ -185,22 +185,33 @@ final class Session: ObservableObject {
 
     func local(_ kind: String) {
         guard !busy, let folder = activeProject() else { return }
-        let command: String
-        switch kind {
-        case "git":
-            command = "git --no-pager status -sb && git --no-pager diff --no-ext-diff --no-textconv && git --no-pager diff --cached --no-ext-diff --no-textconv"
-        case "pty":
-            command = #"test -t 0 && read -r line && test "$line" = sauger && printf 'PTY_OK\n'"#
-        default:
-            command = "set -o pipefail && printf 'Shell OK\\n' && command -v git && git --version && git --exec-path && git status --short && git diff --stat | cat"
+        if kind == "git" || kind == "native" {
+            let diff = kind == "git"
+            if diff { changes = "正在读取本地仓库…" }
+            else { diagnostics = "正在检查本地 Git…" }
+            task = Task {
+                defer { task = nil }
+                do {
+                    let report = try await RepositoryReport.read(folder,includeDiff:diff)
+                    if diff { changes = report }
+                    else { diagnostics = "本地 Git 读取正常 · 无需 Bash\n" + report }
+                } catch {
+                    if diff { changes = error.localizedDescription }
+                    else { diagnostics = error.localizedDescription }
+                }
+            }
+            return
         }
+        let tty = kind == "pty"
+        let command = tty
+            ? #"test -t 0 && read -r line && test "$line" = sauger && printf 'PTY_OK\n'"#
+            : "set -o pipefail && printf 'Shell OK\\n' && command -v git && git --version && git --exec-path && git status --short && git diff --stat | cat"
         let shell = Shell(bash:bash)
         activeShell = shell
         task = Task {
             defer { task = nil; activeShell = nil }
             do {
                 guard await ask(Review(title:"在本机执行",detail:command + "\n\n仅用于你信任的项目。结果不会发送给中转站。")) != nil else { return }
-                let tty = kind == "pty"
                 var result = try await shell.start(command,cwd:folder,tty:tty,wait:tty ? 200 : 10000)
                 var text = result.text
                 if tty, let id = result.sessionID {
@@ -208,11 +219,16 @@ final class Session: ObservableObject {
                     text += "\n" + result.text
                 }
                 if result.sessionID != nil { text += "\n已超时，停止进程。" }
-                if kind == "git" { changes = text } else { diagnostics = text }
+                diagnostics = text
             } catch {
                 if !Task.isCancelled {
-                    if kind == "git" { changes = error.localizedDescription }
-                    else { diagnostics = error.localizedDescription }
+                    diagnostics = error.localizedDescription
+                    if !tty {
+                        do {
+                            let report = try await RepositoryReport.read(folder,includeDiff:false)
+                            diagnostics += "\n\n本地 Git 读取正常 · 无需 Bash\n" + report
+                        } catch { diagnostics += "\n\n" + error.localizedDescription }
+                    }
                 }
             }
             await shell.stopAll()
