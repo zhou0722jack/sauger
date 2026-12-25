@@ -140,9 +140,9 @@ actor Shell {
             try Task.checkCancellation()
             if !chars.isEmpty {
                 try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void,Error>) in
-                    DispatchQueue.global().async {
+                    DispatchQueue.global().async { [input = job.input] in
                         do {
-                            try job.input.write(contentsOf: Data(chars.utf8))
+                            try input.write(contentsOf: Data(chars.utf8))
                             continuation.resume()
                         } catch { continuation.resume(throwing: error) }
                     }
