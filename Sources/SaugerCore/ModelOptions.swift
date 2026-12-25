@@ -69,7 +69,7 @@ struct ModelInfo: Identifiable, Equatable {
     let context: Int?
     let efforts: [ReasoningEffort]?
 
-    static func parse(_ data: Data) throws -> [Self] {
+    static func page(_ data: Data) throws -> (items:[Self],next:String?) {
         guard data.count <= 8_388_608 else { throw Failure("模型列表响应过大") }
         let response = try JSONSerialization.jsonObject(with:data)
         let dict = response as? Object
@@ -97,6 +97,12 @@ struct ModelInfo: Identifiable, Equatable {
             unique[name] = Self(id:name,context:limit ?? unique[name]?.context,efforts:efforts ?? unique[name]?.efforts)
         }
         guard !unique.isEmpty else { throw Failure("服务未列出可用模型。仍可手动填写模型 ID。") }
-        return unique.values.sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
+        if dict?["has_more"] as? Bool == true {
+            guard let cursor = dict?["last_id"] as? String, !cursor.isEmpty, cursor.count < 512 else {
+                throw Failure("模型列表缺少下一页标记")
+            }
+            return (Array(unique.values),cursor)
+        }
+        return (Array(unique.values),nil)
     }
 }

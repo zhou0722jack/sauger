@@ -17,7 +17,11 @@ private final class CatalogFixture: URLProtocol {
         let response = HTTPURLResponse(url:url,statusCode:status,httpVersion:nil,headerFields:nil)!
         client?.urlProtocol(self,didReceive:response,cacheStoragePolicy:.notAllowed)
         let data = #"{"data":[{"id":"z","context_length":65536},{"id":"a","context_window":"32768","supported_reasoning_efforts":["low",{"effort":"high"}]},{"id":"z"},"plain",{}]}"#
-        client?.urlProtocol(self,didLoad:Data(data.utf8))
+        let first = #"{"has_more":true,"last_id":"relay/a","data":[{"id":"b"}]}"#
+        if url.query != nil {
+            XCTAssertEqual(URLComponents(url:url,resolvingAgainstBaseURL:false)?.queryItems?.first?.value,"relay/a")
+        }
+        client?.urlProtocol(self,didLoad:Data((url.query == nil ? first : data).utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
@@ -46,16 +50,16 @@ final class ContextTests: XCTestCase {
         defer { session.invalidateAndCancel() }
         let relay = Relay(session:session)
         let list = try await relay.models("https://example.invalid/proxy/v1/responses/",key:"demo")
-        XCTAssertEqual(list.map(\.id),["a","plain","z"])
+        XCTAssertEqual(list.map(\.id),["a","b","plain","z"])
         XCTAssertEqual(list[0].context,32768)
         XCTAssertNil(list[1].context)
-        XCTAssertEqual(list[2].context,65536)
+        XCTAssertEqual(list[3].context,65536)
         var options = ModelOptions()
         options.apply(list[0])
         XCTAssertEqual(options.choices,[.automatic,.low,.high])
         XCTAssertEqual(options.limit,32768)
         XCTAssertThrowsError(try Connection.modelRequest("https://example.invalid",key:""))
-        XCTAssertThrowsError(try ModelInfo.parse(Data("{}".utf8)))
+        XCTAssertThrowsError(try ModelInfo.page(Data("{}".utf8)))
         do {
             _ = try await relay.models("https://denied.invalid/proxy/v1/models",key:"demo")
             XCTFail("401 must fail")
@@ -96,7 +100,7 @@ final class ContextTests: XCTestCase {
             ["role":"user","content":long],["role":"assistant","type":"message","content":[["type":"output_text","text":"done"]]]]
         let tools = LocalTools(workspace:try Workspace(FileManager.default.temporaryDirectory),shell:Shell(),review:{_ in nil},emit:{_ in})
         let specs = Tools.specs(customPatch:false)
-        let limit = ContextWindow.cost(history,tools:specs) + 600
+        let limit = ContextWindow.cost(history,tools:specs) + 2400
         for (auto,reject) in [(true,false),(false,false),(true,true)] {
             let mock = Summaries()
             mock.reject = reject
@@ -104,13 +108,32 @@ final class ContextTests: XCTestCase {
                 options:ModelOptions(effort:.high,limit:limit,autoCompact:auto,threshold:65))
             let agent = Agent(connection:config,relay:mock)
             let result = try await agent.turn("当前需求",history:history,tools:tools)
-            XCTAssertEqual(mock.bodies.count, auto ? 2 : 1)
+            let count = try ContextWindow.transcript([history[1],history[2]],budget:(limit-700)*2).count
+            XCTAssertEqual(mock.bodies.count,auto ? (reject ? 2 : count+1) : 1)
             XCTAssertEqual(result[0]["content"] as? String,ContextWindow.projectPrefix+"run tests")
             XCTAssertEqual(result[result.count-2]["content"] as? String,"当前需求")
-            XCTAssertEqual(result[1]["content"] as? String,auto && !reject ? ContextWindow.summaryPrefix+"保留测试目标" : long)
+            let summaries = Array(repeating:"保留测试目标",count:count).joined(separator:"\n")
+            XCTAssertEqual(result[1]["content"] as? String,auto && !reject ? ContextWindow.summaryPrefix+summaries : long)
             XCTAssertEqual((mock.bodies.last?["reasoning"] as? Object)?["effort"] as? String,"high")
             if auto { XCTAssertNil(mock.bodies[0]["reasoning"]) }
         }
+    }
+
+    func testLongTranscriptsPreserveUnicodeAndToolBatches() throws {
+        let content = String(repeating:"中文👩🏽‍💻",count:80)
+        let parts = try ContextWindow.transcript([["role":"user","content":content]],budget:512)
+        XCTAssertGreaterThan(parts.count,1)
+        XCTAssertEqual(parts.joined(),"user: "+content)
+        let batch: [Object] = [
+            ["role":"user","content":"修复"],
+            ["type":"function_call","call_id":"a"],["type":"function_call_output","call_id":"a","output":long],
+            ["type":"reasoning","encrypted_content":"hidden"],
+            ["type":"function_call","call_id":"b"],["type":"function_call","call_id":"c"],
+            ["type":"function_call_output","call_id":"b"],["type":"function_call_output","call_id":"c"]]
+        let split = try XCTUnwrap(ContextWindow.split(batch,manual:false,limit:4000))
+        XCTAssertEqual(split.keep.first?["content"] as? String,"修复")
+        XCTAssertEqual(split.keep.compactMap { $0["call_id"] as? String },["b","c","b","c"])
+        XCTAssertEqual(split.keep[1]["type"] as? String,"reasoning")
     }
 
     func testManualCompressionProtectsToolPairs() async throws {

@@ -313,6 +313,8 @@ final class Session: ObservableObject {
             }
             draft = ""
             append(Entry("你",prompt))
+            lastUsage = nil
+            contextNote = ""
             changes = ""
             let events = AsyncStream<Activity>.makeStream()
             let renderer = Task {

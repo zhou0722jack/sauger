@@ -111,10 +111,10 @@ struct ContextBar: View {
                     ZStack {
                         Circle().stroke(.secondary.opacity(0.3),lineWidth:3)
                         Circle().trim(from:0,to:fraction)
-                            .stroke(fraction >= 0.8 ? Color.orange : Color.mint,style:StrokeStyle(lineWidth:3,lineCap:.round))
+                            .stroke(fraction >= Double(app.options.threshold)/100 ? Color.orange : Color.mint,style:StrokeStyle(lineWidth:3,lineCap:.round))
                             .rotationEffect(.degrees(-90))
                     }.frame(width:16,height:16)
-                    Text(app.compacting ? "正在压缩…" : "上下文 ≈ \(Int(fraction*100))%")
+                    Text(app.compacting || app.contextNote.hasPrefix("正在压缩") ? "正在压缩…" : "上下文 ≈ \(Int(fraction*100))%")
                         .monospacedDigit()
                     Image(systemName:"chevron.up").font(.caption2)
                 }
@@ -152,7 +152,9 @@ private struct ContextDetails: View {
                     Section("上次请求 · 服务端返回") {
                         LabeledContent("输入",value:usage.input.formatted())
                         LabeledContent("输出",value:usage.output.formatted())
-                        LabeledContent("其中的推理用量",value:usage.reasoning.formatted())
+                        if let reasoning = usage.reasoning {
+                            LabeledContent("其中的推理用量",value:reasoning.formatted())
+                        }
                     }
                 }
                 Section {
@@ -163,6 +165,7 @@ private struct ContextDetails: View {
                     } else {
                         Button("立即压缩",systemImage:"arrow.down.right.and.arrow.up.left") { confirm = true }
                             .disabled(!app.canCompact || app.busy)
+                            .accessibilityIdentifier("manual-compact")
                     }
                     Button("调整上下文设置") { dismiss(); app.tab = 3 }.disabled(app.busy)
                 } footer: {
@@ -170,7 +173,7 @@ private struct ContextDetails: View {
                 }
             }
             .navigationTitle("上下文管理").navigationBarTitleDisplayMode(.inline)
-            .toolbar { Button("完成") { dismiss() } }
+            .toolbar { Button("完成") { dismiss() }.accessibilityIdentifier("dismiss-context") }
             .confirmationDialog("调用当前模型压缩历史？可能产生额外费用。",isPresented:$confirm,titleVisibility:.visible) {
                 Button("生成摘要") { app.compress() }
                 Button("取消",role:.cancel) {}

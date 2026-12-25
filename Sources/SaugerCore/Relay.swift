@@ -168,19 +168,32 @@ struct Relay: Transport {
     }
 
     func models(_ raw: String, key: String) async throws -> [ModelInfo] {
-        let req = try Connection.modelRequest(raw,key:key)
-        let (data,response) = try await session.data(for:req)
-        try Task.checkCancellation()
-        let code = (response as? HTTPURLResponse)?.statusCode ?? 0
-        guard (200...299).contains(code) else {
-            switch code {
-            case 401,403: throw Failure("HTTP \(code) · 请检查密钥和模型列表权限")
-            case 404,405: throw Failure("当前地址没有模型列表接口，请手动填写模型 ID")
-            case 429: throw Failure("请求过于频繁，请稍后再试")
-            default: throw Failure("模型列表请求失败 · HTTP \(code)")
+        var req = try Connection.modelRequest(raw,key:key)
+        guard let base = req.url else { throw Failure("模型列表地址无效") }
+        var models = [String:ModelInfo]()
+        var cursors = Set<String>()
+        for _ in 0..<50 {
+            try Task.checkCancellation()
+            let (data,response) = try await session.data(for:req)
+            try Task.checkCancellation()
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            guard (200...299).contains(code) else {
+                switch code {
+                case 401,403: throw Failure("HTTP \(code) · 请检查密钥和模型列表权限")
+                case 404,405: throw Failure("当前地址没有模型列表接口，请手动填写模型 ID")
+                case 429: throw Failure("请求过于频繁，请稍后再试")
+                default: throw Failure("模型列表请求失败 · HTTP \(code)")
+                }
             }
+            let page = try ModelInfo.page(data)
+            for model in page.items { models[model.id] = model }
+            guard let after = page.next else {
+                return models.values.sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
+            }
+            guard cursors.insert(after).inserted else { throw Failure("模型列表返回重复分页标记") }
+            req.url = base.appending(queryItems:[URLQueryItem(name:"after",value:after)])
         }
-        return try ModelInfo.parse(data)
+        throw Failure("模型列表超过 50 页，请手动填写模型 ID")
     }
 
     func send(_ request: URLRequest, delta: @escaping (String) -> Void) async throws -> [Object] {

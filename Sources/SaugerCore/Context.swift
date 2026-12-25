@@ -3,13 +3,13 @@ import Foundation
 struct TokenUsage: Equatable {
     let input: Int
     let output: Int
-    let reasoning: Int
+    let reasoning: Int?
     init?(_ data: Object) {
         guard let input = data["input_tokens"] as? Int, input >= 0,
               let output = data["output_tokens"] as? Int, output >= 0 else { return nil }
         self.input = input
         self.output = output
-        reasoning = (data["output_tokens_details"] as? Object)?["reasoning_tokens"] as? Int ?? 0
+        reasoning = (data["output_tokens_details"] as? Object)?["reasoning_tokens"] as? Int
     }
 }
 
@@ -64,8 +64,8 @@ struct ContextWindow {
     }
 
     // Summarize text only. Never re-send binary images or encrypted reasoning
-    // as plain transcript. Keep the beginning and end of long tool transcripts.
-    static func transcript(_ items: [Object], budget: Int) -> String {
+    // as plain transcript. Split long transcripts at valid Unicode boundaries.
+    static func transcript(_ items: [Object], budget: Int) throws -> [String] {
         var parts = [String]()
         for item in items {
             let type = item["type"] as? String ?? ""
@@ -80,10 +80,23 @@ struct ContextWindow {
             if !text.isEmpty { parts.append(role + ": " + text) }
         }
         let full = parts.joined(separator:"\n")
-        let bytes = full.utf8
-        if bytes.count <= budget { return full }
-        return String(decoding:bytes.prefix(budget/2),as:UTF8.self) +
-            "\n[过长记录中段已省略]\n" + String(decoding:bytes.suffix(budget/2),as:UTF8.self)
+        guard !full.isEmpty else { return [] }
+        guard full.utf8.count <= budget * 8 else {
+            throw Failure("历史过长，分段摘要需要超过 8 次请求。请提高上下文预算或开启新会话。")
+        }
+        if full.utf8.count <= budget { return [full] }
+        var chunks = [String]()
+        let bytes = Array(full.utf8)
+        var start = 0
+        while start < bytes.count {
+            var end = min(start + budget,bytes.count)
+            while end < bytes.count && bytes[end] & 0xC0 == 0x80 { end -= 1 }
+            guard end > start else { throw Failure("摘要预算不足") }
+            chunks.append(String(decoding:bytes[start..<end],as:UTF8.self))
+            start = end
+        }
+        guard chunks.count <= 8 else { throw Failure("分段摘要过长") }
+        return chunks
     }
 }
 
@@ -98,17 +111,22 @@ extension Agent {
     func compact(_ items: [Object], manual: Bool) async throws -> Compaction? {
         let limit = connection.options.limit
         guard let segments = ContextWindow.split(items,manual:manual,limit:limit) else { return nil }
-        let text = ContextWindow.transcript(segments.old,budget:min(360_000,max(512,(limit-700)*2)))
-        guard !text.isEmpty else { return nil }
-        try Task.checkCancellation()
-        let request = try connection.request(input:[["role":"user","content":text]],tools:[],summary:true)
-        let output = try await relay.send(request) { _ in }
-        try Task.checkCancellation()
-        let summary = output.reply.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !summary.isEmpty, output.allSatisfy({ item in
-            guard item["type"] as? String == "message" else { return item["type"] as? String == "reasoning" }
-            return (item["content"] as? [Object])?.allSatisfy { $0["type"] as? String == "output_text" } == true
-        }) else { throw Failure("摘要无效，已保留原上下文") }
+        let chunks = try ContextWindow.transcript(segments.old,budget:min(360_000,max(512,(limit-700)*2)))
+        guard !chunks.isEmpty else { return nil }
+        var notes = [String]()
+        for text in chunks {
+            try Task.checkCancellation()
+            let request = try connection.request(input:[["role":"user","content":text]],tools:[],summary:true)
+            let output = try await relay.send(request) { _ in }
+            try Task.checkCancellation()
+            let note = output.reply.trimmingCharacters(in:.whitespacesAndNewlines)
+            guard !note.isEmpty, output.allSatisfy({ item in
+                guard item["type"] as? String == "message" else { return item["type"] as? String == "reasoning" }
+                return (item["content"] as? [Object])?.allSatisfy { $0["type"] as? String == "output_text" } == true
+            }) else { throw Failure("摘要无效，已保留原上下文") }
+            notes.append(note)
+        }
+        let summary = notes.joined(separator:"\n")
         let result = segments.prefix + [["role":"assistant","content":ContextWindow.summaryPrefix+summary] as Object] + segments.keep
         let before = ContextWindow.estimate(items), after = ContextWindow.estimate(result)
         guard after < before else { return nil }

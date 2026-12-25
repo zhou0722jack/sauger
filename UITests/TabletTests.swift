@@ -5,6 +5,7 @@ final class TabletTests: XCTestCase {
     func testFullWidthAndRotation() {
         let device = XCUIDevice.shared
         let app = XCUIApplication()
+        app.launchArguments += ["-model", "Demo"]
         device.orientation = .portrait
         defer { device.orientation = .portrait }
         app.launch()
@@ -26,6 +27,12 @@ final class TabletTests: XCTestCase {
         XCTAssertTrue(welcome.waitForExistence(timeout:15))
         XCTAssertGreaterThan(welcome.frame.minX,chat.frame.maxX)
         capture("landscape")
+        app.buttons["context-details"].tap()
+        let manual = app.buttons["manual-compact"]
+        XCTAssertTrue(manual.waitForExistence(timeout:10))
+        XCTAssertFalse(manual.isEnabled)
+        capture("context")
+        app.buttons["dismiss-context"].tap()
         app.descendants(matching:.any)["sidebar-3"].firstMatch.tap()
         let fetch = app.buttons["fetch-models"]
         XCTAssertTrue(fetch.waitForExistence(timeout:15))

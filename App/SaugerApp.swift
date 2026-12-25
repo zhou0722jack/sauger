@@ -432,7 +432,7 @@ private struct SettingsPage: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("https://relay.example/v1",text:$url).keyboardType(.URL)
+                    TextField("中转站地址",text:$url,prompt:Text(verbatim:"https://relay.example/v1")).keyboardType(.URL)
                         .onChange(of:url) { _,_ in key = ""; resetLookup(); restoreOptions() }
                     SecureField("API Key · 留空使用该地址已保存的密钥",text:$key)
                         .onChange(of:key) { _,newKey in if !newKey.isEmpty || !saved { resetLookup() } }
@@ -487,6 +487,9 @@ private struct SettingsPage: View {
                 .onChange(of:limitText) { _,_ in saved = false }
                 .onChange(of:options) { _,_ in if options != app.options { saved = false } }
                 .onChange(of:custom) { _,_ in saved = false }
+                .onDisappear {
+                    if fetching { resetLookup() }
+                }
                 .navigationTitle("设置").onAppear {
                     url = app.endpoint; model = app.model; author = app.authorName; email = app.authorEmail; custom = app.customPatch
                     restoreOptions()
