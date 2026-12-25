@@ -1,6 +1,9 @@
 #if canImport(SQLite3)
 import Foundation
 import SQLite3
+#if canImport(Darwin)
+import Darwin
+#endif
 
 /// Project databases never share a connection with Sauger's private journal.
 struct DatabaseStore: Sendable {
@@ -160,12 +163,22 @@ struct DatabaseStore: Sendable {
         var flags = write ? SQLITE_OPEN_READWRITE : SQLITE_OPEN_READONLY
         flags |= SQLITE_OPEN_NOFOLLOW
         if create { flags |= SQLITE_OPEN_CREATE }
-        // Resolve the system /var alias before applying SQLite's NOFOLLOW.
-        let parent = file.deletingLastPathComponent().resolvingSymlinksInPath()
-        let location = parent.appendingPathComponent(file.lastPathComponent)
-        let status = sqlite3_open_v2(location.path,&handle,flags,nil)
+        // Foundation may normalize /private/var back to /var. Give SQLite
+        // the actual POSIX path while keeping NOFOLLOW on the database.
+        #if canImport(Darwin)
+        guard let parent = realpath(file.deletingLastPathComponent().path,nil) else {
+            throw Failure("无法定位数据库目录")
+        }
+        defer { free(parent) }
+        let location = String(cString:parent) + "/" + file.lastPathComponent
+        #else
+        let location = file.path
+        #endif
+        let status = sqlite3_open_v2(location,&handle,flags,nil)
         defer { sqlite3_close_v2(handle) }
-        guard status == SQLITE_OK, let db = handle else { throw Failure("无法打开项目数据库，请检查格式和权限") }
+        guard status == SQLITE_OK, let db = handle else {
+            throw Failure("无法打开项目数据库（SQLite \(status)，系统 \(sqlite3_system_errno(handle))），请检查格式和权限")
+        }
         sqlite3_busy_timeout(db,1200)
         sqlite3_limit(db,SQLITE_LIMIT_ATTACHED,0)
         sqlite3_limit(db,SQLITE_LIMIT_LENGTH,8 << 20)

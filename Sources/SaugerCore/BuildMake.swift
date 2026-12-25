@@ -140,13 +140,19 @@ struct MakePlan {
                 for pattern in key.dropFirst(9).split(whereSeparator:\.isWhitespace).map(String.init) {
                     try BuildDriver.check(pattern)
                     let paths = try state.glob(pattern)
-                    let exists = FileManager.default.fileExists(atPath:try state.workspace.url(state.path(pattern)).path)
-                    if paths != [pattern] || exists {
+                    if paths != [pattern] {
                         matches += paths
+                    } else if !pattern.contains(where:{"*?[".contains($0)}),
+                              FileManager.default.fileExists(atPath:try state.workspace.url(state.path(pattern)).path) {
+                        matches.append(pattern)
                     }
                     guard matches.count < 512 else { throw Failure("通配匹配过多") }
                 }
                 value = matches.joined(separator:" ")
+            } else if key.hasPrefix("patsubst ") {
+                let parts = key.dropFirst(9).split(separator:",",maxSplits:2,omittingEmptySubsequences:false)
+                guard parts.count == 3 else { throw Failure("patsubst 需要匹配模式、替换模式和文件列表") }
+                value = try substitute(String(parts[2]),from:String(parts[0]),to:String(parts[1]),suffix:false)
             } else {
                 let parts = key.split(separator:":",maxSplits:1,omittingEmptySubsequences:false)
                 let name = String(parts[0])
@@ -156,14 +162,7 @@ struct MakePlan {
                 else {
                     let pair = parts[1].split(separator:"=",maxSplits:1,omittingEmptySubsequences:false).map(String.init)
                     guard pair.count == 2, !pair[0].isEmpty, pair[1].count <= 128 else { throw Failure("无效的后缀替换") }
-                    var replaced = [String](), total = 0
-                    for item in resolved.split(whereSeparator:\.isWhitespace).map(String.init) {
-                        let next = item.hasSuffix(pair[0]) ? String(item.dropLast(pair[0].count)) + pair[1] : item
-                        total += next.utf8.count + 1
-                        guard total <= 65536 else { throw Failure("Make 后缀替换过长") }
-                        replaced.append(next)
-                    }
-                    value = replaced.joined(separator:" ")
+                    value = try substitute(resolved,from:pair[0],to:pair[1],suffix:true)
                 }
             }
             result += value
@@ -174,6 +173,27 @@ struct MakePlan {
         return result
     }
 
+    private func substitute(_ values:String,from:String,to:String,suffix:Bool) throws -> String {
+        let pattern = from.components(separatedBy:"%")
+        guard pattern.count <= 2, to.filter({$0 == "%"}).count <= 1 else { throw Failure("仅支持单个 % 模式") }
+        var result = [String](), size = 0
+        for item in values.split(whereSeparator:\.isWhitespace).map(String.init) {
+            var next = item
+            if pattern.count == 2 {
+                if item.count >= pattern[0].count + pattern[1].count, item.hasPrefix(pattern[0]), item.hasSuffix(pattern[1]) {
+                    let stem = item.dropFirst(pattern[0].count).dropLast(pattern[1].count)
+                    next = to.replacingOccurrences(of:"%",with:String(stem))
+                }
+            } else if suffix && item.hasSuffix(from) {
+                next = String(item.dropLast(from.count))+to
+            } else if item == from { next = to }
+            size += next.utf8.count+1
+            guard size <= 65536 else { throw Failure("Make 模式替换过长") }
+            result.append(next)
+        }
+        return result.joined(separator:" ")
+    }
+
     private func rule(for name:String) throws -> (Rule,String)? {
         if let rule = rules[name] { return (rule,"") }
         for pattern in patterns {
@@ -181,12 +201,25 @@ struct MakePlan {
             guard name.hasPrefix(pair[0]), name.hasSuffix(pair[1]), name.count > pair[0].count+pair[1].count else { continue }
             let stem = String(name.dropFirst(pair[0].count).dropLast(pair[1].count))
             guard let template = rules[pattern] else { continue }
-            let deps = template.deps.map { $0.replacingOccurrences(of:"%",with:stem) }
+            let deps = try template.deps.map { dep -> String in
+                guard dep.filter({$0 == "%"}).count <= 1 else { throw Failure("仅支持单个 % 模式") }
+                return dep.replacingOccurrences(of:"%",with:stem)
+            }
             if let file = deps.first,rules[file] == nil {
                 try BuildDriver.check(file)
                 if !FileManager.default.fileExists(atPath:try state.workspace.url(state.path(file)).path) { continue }
             }
             return (Rule(deps:deps,recipes:template.recipes),stem)
+        }
+        if name.hasSuffix(".o") {
+            let stem = String(name.dropLast(2))
+            for ext in [".c",".cc",".cpp",".cxx"] {
+                let file = stem + ext
+                if FileManager.default.fileExists(atPath:try state.workspace.url(state.path(file)).path) {
+                    let compiler = ext == ".c" ? "$(CC) $(CPPFLAGS) $(CFLAGS)" : "$(CXX) $(CPPFLAGS) $(CXXFLAGS)"
+                    return (Rule(deps:[file],recipes:[compiler + " -c $< -o $@"]),stem)
+                }
+            }
         }
         return nil
     }

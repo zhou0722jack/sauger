@@ -1,5 +1,79 @@
 import Foundation
 
+// Here-docs feed stdin directly. The body is never parsed as a command list
+// or written to a project file, even when it contains redirection symbols.
+enum BashHere {
+    static func read(_ text:[Character], _ i:inout Int) throws -> (word:CommandLine.Word,resume:Int) {
+        let tabs = i < text.count && text[i] == "-"
+        if tabs { i += 1 }
+        while i < text.count && " \t".contains(text[i]) { i += 1 }
+        let quote:Character? = i < text.count && "'\"".contains(text[i]) ? text[i] : nil
+        if quote != nil { i += 1 }
+        let start = i
+        while i < text.count && (text[i].isLetter || text[i].isNumber || "_-".contains(text[i])) { i += 1 }
+        let label = String(text[start..<i])
+        guard !label.isEmpty else { throw Failure("here-doc 缺少分界标记") }
+        if let quote {
+            guard i < text.count,text[i] == quote else { throw Failure("here-doc 标记引号未关闭") }
+            i += 1
+        }
+        guard i < text.count, text[i].isWhitespace || ";|>".contains(text[i]),
+              let newline = text[i...].firstIndex(of:"\n") else { throw Failure("无效 here-doc 标记") }
+        var pos = newline + 1, body = ""
+        while pos < text.count {
+            let end = text[pos...].firstIndex(of:"\n") ?? text.count
+            let line = String(text[pos..<end].drop(while:{ tabs && $0 == "\t" }))
+            if line == label {
+                let parts = try quote == nil ? expand(body) : [(body,false)]
+                return (.init(pieces:parts,quoted:true,here:true),min(end+1,text.count))
+            }
+            body += line + "\n"
+            pos = end + 1
+        }
+        throw Failure("here-doc 缺少结束标记 \(label)")
+    }
+
+    private static func expand(_ body:String) throws -> [(String,Bool)] {
+        let s = Array(body)
+        var parts = [(String,Bool)](), literal = "", i = 0
+        while i < s.count {
+            let c = s[i]
+            i += 1
+            if c == "\\",i < s.count,"$\\\u{60}\n".contains(s[i]) {
+                if s[i] != "\n" { literal.append(s[i]) }
+                i += 1
+                continue
+            }
+            if c == "\u{60}" || (c == "$" && i < s.count) {
+                parts.append((literal,false))
+                literal = ""
+                if c == "\u{60}" {
+                    parts.append(("$(" + (try BashDelimiter.backticks(s,&i)),true))
+                } else if s[i] == "(" {
+                    i += 1
+                    let value = try BashDelimiter.take(s,&i)
+                    if value.hasPrefix("("),value.hasSuffix(")") { parts.append((String(value.dropLast()),true)) }
+                    else { parts.append(("$("+value,true)) }
+                } else if s[i] == "{" {
+                    i += 1
+                    guard let end = s[i...].firstIndex(of:"}") else { throw Failure("here-doc 变量未闭合") }
+                    let name = String(s[i..<end])
+                    parts.append((BashParameter.simple(name) ? name : "{"+name,true))
+                    i = end + 1
+                } else {
+                    let start = i
+                    if "?#*@".contains(s[i]) || s[i].isNumber { i += 1 }
+                    else { while i < s.count && (s[i].isLetter || s[i].isNumber || s[i] == "_") { i += 1 } }
+                    if start == i { literal.append("$") }
+                    else { parts.append((String(s[start..<i]),true)) }
+                }
+            } else { literal.append(c) }
+        }
+        parts.append((literal,false))
+        return parts
+    }
+}
+
 enum BashRange {
     static func values(_ body:String) throws -> [String]? {
         guard body.allSatisfy({ $0.isLetter || $0.isNumber || "._-,".contains($0) }) else { return nil }

@@ -2,6 +2,29 @@
 
 面向 iPhone 和 iPad 的编程 Agent 原型，最低系统版本为 iOS / iPadOS 17。完整目标见 [V1 计划](docs/v1-plan.md)。
 
+## 0.10.0 本机运行环境
+
+[SaugerLab](Examples/SaugerLab) 包含各功能的入口文件和预期结果。将整个目录复制到 Sauger 文稿的“项目”中。在“运行与测试”里选择文件，或在项目终端输入命令。以下是当前版本的能力与限制，后面的旧版说明仅记录当时的设计。
+
+### 手动运行与文件权限
+
+- 默认运行时使用项目快照。手动运行可开启“实时读写项目文件”，逐次确认后在程序运行期间读取文件、创建目录并写入文本或二进制数据。单文件最多 16 MiB，每次最多写入 64 MiB、修改 128 项。拒绝越界路径、链接、隐藏文件、常见凭据、删除与重命名。编译程序会先读取源码快照。停止或异常退出不会撤回已经写入的内容。
+- 对 JavaScript 文件可开启“原生 Node.js 18”。该模式在应用进程内使用 [Node.js Mobile 18.20.4](https://github.com/nodejs-mobile/nodejs-mobile/releases/tag/v18.20.4) 和禁用 JIT 的 V8，每次运行使用独立 Worker，支持 CommonJS、ES 模块、标准库及事件循环。预填标准输入，最多运行 180 秒。原生扩展和外部进程不受支持。签名时须包含 NodeMobile.framework。
+- **原生 Node.js 只适合经过审查的可信项目和依赖。** 它拥有应用容器与网络访问能力，可以读取其他项目和聊天数据，文件变化立即生效。每次手动运行需明确授权。Agent 与项目终端不能选择该模式，它们的 `node` 命令使用 QuickJS 兼容层，支持 Buffer、事件、计时器、CommonJS、部分 fs/promises 和 readline/promises。完全访问开关也不会启用原生 Node.js 或实时写入。
+- “允许切到后台后继续”只用于用户从运行页启动的程序和测试。iOS 26 可申请持续处理，系统拒绝或低版本时尝试短期后台时长。系统到期会取消任务，需回到前台进行输入与确认，程序自身超时限制仍有效。强制退出会终止程序。
+
+### 工具与命令
+
+| 功能 | 使用与限制 |
+|---|---|
+| npm 与 pip | `npm install` 读取 package.json，`npm install --include=dev` 加入开发依赖，`pip install -r requirements.txt` 读取依赖清单。支持稳定数字版本、范围、依赖递归、冲突回溯、常用 Python 标记和 extras。只接受纯 JS 和通用纯 Python wheel。项目锁文件为 .sauger-packages.json，最多 32 个包，每份归档 4 MiB，总计 12 MiB。单版本扁平依赖，不运行安装脚本、原生扩展、URL 或 Git 依赖 |
+| React、Vue 和 Vite 项目 | 在“运行与测试”选择含 type=module 的 index.html。通过 esbuild 和 Vue 编译器在本机处理 React 18、Vue 3 单文件组件、TS/JSX 和 CSS。仅加载入口同目录及子目录文件。兼容常用 Vite 项目结构，没有运行 Vite 插件和 HMR 服务，不支持任意第三方前端包 |
+| Bash 脚本 | `bash check.sh` 或 `./check.sh`。支持函数、位置参数、一维数组、case、here-doc、source、命令替换、条件和循环、set -euo pipefail。未实现 GNU Bash 全部语法、进程替换、作业控制和任意外部程序 |
+| Make、CMake 和 CTest | 支持 -C、include、变量、通配符、常用模式与对象规则、本地库依赖、子目录、头文件、部分编译选项和测试筛选。每目标最多 8 个同语言的 C/C++ 源文件，按源码依赖在内存中链接，不输出 .a 或宿主二进制。未覆盖完整构建语言、系统包和自定义命令 |
+| 本地语言项目 | 可选 go.mod、Cargo.toml、Package.swift，或执行 `go run .`、`cargo run`、`swift run`。支持 Go 项目子包及本地 replace，Rust 2015/18/21 模块和一层本地 path 库（按源模块加载），SwiftPM 静态目标声明及本地库（最多四个目标）。不执行清单代码、构建钩子或解析远端包 |
+| HTTP 开发服务器 | 项目页选择静态站点目录与入口，默认 index.html，监听 127.0.0.1。支持 GET、HEAD、刷新、日志及复制地址。单文件上限 8 MiB。关闭面板即停止，切到后台可能暂停。前端源码请使用上述模块预览，服务器用于静态网页和已有构建产物 |
+| SQLite | 项目页创建或打开 .db、.db3、.sqlite、.sqlite3 文件，查看表、视图、列和行。每次执行一条 SQL，写入需确认，禁止附加外部库和加载扩展。结果最多 200 行，单个值和总输出会截断，长查询可取消 |
+
 ## 0.9.0 项目编辑与会话工具
 
 ### 打开项目文件

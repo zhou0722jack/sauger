@@ -1,12 +1,29 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestNodeLiveAndReadline(t *testing.T) {
+	root := t.TempDir()
+	src := "const fs=require('node:fs'); const reader=require('readline/promises').createInterface({input:process.stdin,output:process.stdout});" +
+		"reader.question('Value? ').then(value=>{reader.close();fs.mkdirSync('result');fs.writeFileSync('result/out.bin',Buffer.from([0,255,Number(value)]));console.log(fs.readFileSync('result/out.bin').toString('hex'))});"
+	if err := os.WriteFile(filepath.Join(root, "app.cjs"), []byte(src), 0600); err != nil {
+		t.Fatal(err)
+	}
+	req := Request{Language: "node", Entry: "app.cjs", LiveRoot: root, Stdin: "42\n", Files: map[string]string{"app.cjs": src}}
+	result := evaluate(context.Background(), os.DirFS(os.Getenv("SAUGER_LANGS")), req, 25*time.Second)
+	data, err := os.ReadFile(filepath.Join(root, "result", "out.bin"))
+	if err != nil || !bytes.Equal(data, []byte{0, 255, 42}) || result.Code != 0 || !strings.Contains(result.Output, "Value? 00ff2a") {
+		t.Fatalf("%+v data %v err %v", result, data, err)
+	}
+}
 
 func runNodeProgram(t *testing.T, source string, fixtures map[string]string) Result {
 	t.Helper()

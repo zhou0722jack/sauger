@@ -121,6 +121,7 @@ for(const method of ['access','readFile','writeFile','appendFile','copyFile','mk
   fs.promises[method]=util.promisify(fs[method]);
 }
 const builtins={path,'path/posix':path,fs,'fs/promises':fs.promises,assert,'assert/strict':assert,process,console,
+  readline:readlineModule,'readline/promises':readlineModule.promises,
   buffer:{Buffer,atob,btoa},events:EventEmitter,timers,'timers/promises':asyncTimers,util,
   os:{platform:()=>process.platform,arch:()=>process.arch,EOL:'\n',endianness:()=>'LE'}
 };

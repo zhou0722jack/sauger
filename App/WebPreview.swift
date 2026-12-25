@@ -45,7 +45,7 @@ struct WebPreview: View {
             }
             .navigationTitle(page.name).navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement:.cancellationAction) { Button("关闭") { dismiss() } }
+                ToolbarItem(placement:.cancellationAction) { Button("关闭") { dismiss() }.accessibilityIdentifier("web-done") }
                 ToolbarItem(placement:.primaryAction) {
                     Button("刷新",systemImage:"arrow.clockwise") { reload() }
                         .disabled(refreshing).accessibilityIdentifier("web-reload")

@@ -82,6 +82,7 @@ function writeOutput(stream,value,cb){
 }
 const process=Object.assign(new EventEmitter(),{
   argv:config.argv,env:{},platform:'wasi',arch:'wasm32',versions:{},exitCode:0,
+  stdin:Object.assign(new EventEmitter(),{fd:0}),
   stdout:{write:(data,cb)=>writeOutput(std.out,data,cb)},stderr:{write:(data,cb)=>writeOutput(std.err,data,cb)},
   cwd:()=>cwd,chdir:p=>{if(!fs.statSync(p).isDirectory()) throw failure('ENOTDIR',p);cwd=path.resolve(p)},
   nextTick,exit:code=>finish(code===undefined?process.exitCode:code)
@@ -125,6 +126,31 @@ function pump(){
 }
 globalThis.process=process;
 globalThis.readline=globalThis.prompt=(msg='')=>{writeOutput(std.out,msg);return std.in.getline()};
+function createReadline(options={},promises=false){
+  const {input=process.stdin,output=process.stdout}=options;
+  if(input!==process.stdin)throw failure('ENOTSUP','readline only supports process.stdin');
+  const rl=new EventEmitter();
+  let closed=false;
+  rl.close=()=>{if(!closed){closed=true;rl.emit('close')}};
+  const read=prompt=>{
+    if(closed)throw failure('ERR_USE_AFTER_CLOSE','readline closed');
+    if(output)output.write(prompt);
+    const line=std.in.getline();
+    if(line==null){rl.close();throw failure('EOF','end of input')}
+    return line;
+  };
+  rl.question=promises?
+    prompt=>new Promise((resolve,reject)=>setImmediate(()=>{try{resolve(read(prompt))}catch(err){reject(err)}})):
+    (prompt,callback)=>setImmediate(()=>callback(read(prompt)));
+  rl[Symbol.asyncIterator]=async function*(){
+    try{
+      while(!closed){const line=std.in.getline();if(line==null)break;yield line}
+    }finally{rl.close()}
+  };
+  return rl;
+}
+const readlineModule={createInterface:opts=>createReadline(opts),
+  promises:{createInterface:opts=>createReadline(opts,true)}};
 function inspect(value){
   if(typeof value!=='object'||value===null)return String(value);
   if(value instanceof Error)return value.stack||String(value);

@@ -2,6 +2,40 @@ import XCTest
 @testable import SaugerCore
 
 final class BashTests: XCTestCase {
+    func testArraysCaseAndHereDocs() async throws {
+        let script = #"""
+        files=("two words" a.swift)
+        files+=(b.m)
+        files[3]=other
+        i=1
+        echo "${#files[@]} ${files[i]} ${files[0]}"
+        for f in "${files[@]}"; do
+          case "$f" in
+            *.m|*.swift) echo "source $f" ;;
+            "two words") echo space ;;
+            *) echo fallback ;;
+          esac
+        done
+        cat <<EOF > notes
+        $i "$(echo text)"
+        echo hi > BAD
+        EOF
+        cat notes
+        cat <<'LITERAL'
+        $(touch BAD)
+        LITERAL
+        """#
+        try await check(script,"4 a.swift two words\nspace\nsource a.swift\nsource b.m\nfallback\n1 \"text\"\necho hi > BAD\n$(touch BAD)\n")
+        try await check("case test in x) touch BAD ;; *) echo ok ;; esac","ok\n")
+        try await check("cat <<-TXT\n\tone\n\tTXT\n","one\n")
+        for script in ["cat <<EOF\n$(cat .env)\nEOF", "cat <<EOF > ../bad\nabc\nEOF",
+                       "case a in a) cat ../secret ;; esac", "a=($(cat .git/config))",
+                       "a=(one; touch BAD)", "cat <<EOF\ntouch BAD"] {
+            let result = try await Shell().start(script,cwd:root,wait:5000)
+            XCTAssertNotEqual(result.exitCode,0,script)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath:root.appendingPathComponent("BAD").path))
+    }
     private let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     override func setUpWithError() throws {
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)

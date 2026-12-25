@@ -8,8 +8,10 @@ struct CommandLine {
         var glob = false
         var quoted = false
         var rangeExpanded = false
+        var here = false
+        var arrayBody: String?
         var constant: String? {
-            guard !rangeExpanded,!pieces.contains(where: { $0.1 }) else { return nil }
+            guard !here,arrayBody == nil,!rangeExpanded,!pieces.contains(where: { $0.1 }) else { return nil }
             return pieces.map(\.0).joined()
         }
         func expand(_ vars: [String:String]) throws -> String {
@@ -55,9 +57,11 @@ struct CommandLine {
             switch token {
             case .op(let op): startOfStatement = [";","\n","&&","||"].contains(op)
             case .word(let word):
-                if word.rangeExpanded || word.pieces.contains(where: { $0.1 && $0.0.hasPrefix("$(") }) ||
+                if word.here || word.arrayBody != nil || word.rangeExpanded ||
+                    word.pieces.contains(where: { $0.1 && ($0.0.hasPrefix("$(") || ($0.0.hasPrefix("{") && $0.0.hasSuffix("]"))) }) ||
+                    (startOfStatement && word.pieces.first?.0.contains("]=") == true) ||
                     (startOfStatement && !word.quoted &&
-                     (["if","for","while","until","set","function","source",".","unset","export","!","seq"].contains(word.constant ?? "")
+                     (["if","for","while","until","set","function","source",".","unset","export","!","seq","case"].contains(word.constant ?? "")
                       || word.constant?.hasSuffix("()") == true || word.constant?.hasPrefix("((") == true)) {
                     structured = true
                 }
@@ -123,6 +127,7 @@ struct CommandLine {
         var tokens = [Token](), word = Word(), literal = "", active = false
         var quote: Character?
         var i = 0
+        var afterHere: Int?
         func flushText() {
             if !literal.isEmpty { word.pieces.append((literal,false)); literal = "" }
         }
@@ -207,7 +212,23 @@ struct CommandLine {
                     while i < chars.count && chars[i] != "\n" { i += 1 }
                     continue
                 }
+                if c == "<", i < chars.count, chars[i] == "<" {
+                    guard afterHere == nil else { throw Failure("每行只支持一个 here-doc") }
+                    flush()
+                    i += 1
+                    let document = try BashHere.read(chars,&i)
+                    afterHere = document.resume
+                    tokens += [.op("<"),.word(document.word)]
+                    continue
+                }
+                if c == ";",i < chars.count,chars[i] == ";" {
+                    flush()
+                    tokens += [.op("\n"),.word(Word(pieces:[(";;",false)])),.op(";")]
+                    i += 1
+                    continue
+                }
                 if ";|&<>\n".contains(c) {
+                    if c == "\n",let resume = afterHere { i = resume; afterHere = nil }
                     if "<>".contains(c) && active && literal.allSatisfy(\.isNumber) && !literal.isEmpty {
                         throw Failure("不支持文件描述符重定向")
                     }
@@ -220,6 +241,16 @@ struct CommandLine {
                 }
                 if c.isWhitespace { flush(); continue }
                 if "*?[".contains(c) { word.glob = true }
+                if c == "(",active,literal.hasSuffix("="),word.pieces.isEmpty,!word.quoted {
+                    word.arrayBody = try BashDelimiter.take(chars,&i)
+                    flush()
+                    continue
+                }
+                if c == ")" {
+                    flush()
+                    tokens += [.word(Word(pieces:[(")",false)])),.op(";")]
+                    continue
+                }
                 if c == "(", !active, i < chars.count, chars[i] == "(" {
                     i += 1
                     let body = try BashDelimiter.take(chars,&i)
@@ -256,7 +287,7 @@ struct CommandLine {
             literal.append(c)
             active = true
         }
-        guard quote == nil else { throw Failure("引号未闭合") }
+        guard quote == nil, afterHere == nil else { throw Failure("引号或 here-doc 未闭合") }
         flush()
         return tokens
     }

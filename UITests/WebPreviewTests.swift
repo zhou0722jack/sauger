@@ -38,5 +38,28 @@ final class WebPreviewTests: XCTestCase {
         XCTAssertTrue(log.label.contains("Sample"))
         app.buttons["web-reload"].tap()
         XCTAssertTrue(start.waitForExistence(timeout:15))
+        app.buttons["web-done"].tap()
+        let done = app.buttons["runner-done"]
+        XCTAssertTrue(done.waitForExistence(timeout:10))
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout:10))
+        let http = app.buttons["project-http"]
+        if !http.isHittable { app.buttons["project-runner"].swipeUp() }
+        XCTAssertTrue(http.waitForExistence(timeout:12))
+        http.tap()
+        XCTAssertTrue(app.buttons["server-start"].waitForExistence(timeout:12))
+        app.buttons["server-start"].tap()
+        XCTAssertTrue(app.buttons["server-stop"].waitForExistence(timeout:12))
+        XCTAssertTrue(start.waitForExistence(timeout:20))
+        app.buttons["server-done"].tap()
+        let database = app.buttons["project-sqlite"]
+        XCTAssertTrue(database.waitForExistence(timeout:12))
+        database.tap()
+        let name = app.textFields["database-name"]
+        XCTAssertTrue(name.waitForExistence(timeout:12))
+        name.tap()
+        name.typeText("local.db")
+        app.buttons["database-create"].tap()
+        XCTAssertTrue(app.descendants(matching:.any)["database-picker"].firstMatch.waitForExistence(timeout:12))
     }
 }

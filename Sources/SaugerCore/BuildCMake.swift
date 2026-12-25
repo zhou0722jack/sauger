@@ -202,11 +202,11 @@ struct CMakePlan {
         guard let start = text.firstIndex(of:"("),text.last == ")" else { throw Failure("CMake 语法错误") }
         let key = text[..<start].trimmingCharacters(in:.whitespaces).lowercased()
         let body = String(text[text.index(after:start)...].dropLast())
-        let expanded = try BuildDriver.expand(body,vars,make:false).replacingOccurrences(of:";",with:" ")
+        let expanded = try BuildDriver.cmakeExpand(body,vars).replacingOccurrences(of:";",with:" ")
         expansionSize += expanded.utf8.count
         guard expansionSize <= 1_048_576 else { throw Failure("CMake 变量展开过长") }
         if key == "enable_testing" && expanded.trimmingCharacters(in:.whitespaces).isEmpty { return }
-        let (args,stdin) = try BuildDriver.words(expanded)
+        let (args,stdin) = try BuildDriver.words(expanded,allowGlob:key == "file")
         guard stdin == nil,let first = args.first else { throw Failure("CMake 不支持该表达式") }
         var rest = Array(args.dropFirst())
         switch key {
@@ -233,6 +233,35 @@ struct CMakePlan {
             vars["CMAKE_CURRENT_SOURCE_DIR"] = "@root/"+dir
             vars["CMAKE_CURRENT_LIST_DIR"] = "@root/"+dir
             try load(try relative("CMakeLists.txt"))
+        case "file":
+            guard ["GLOB","GLOB_RECURSE"].contains(first),rest.count >= 2 else {
+                throw Failure("file 只支持项目源码 GLOB 与 GLOB_RECURSE")
+            }
+            let key = rest.removeFirst()
+            if rest.first == "CONFIGURE_DEPENDS" { rest.removeFirst() }
+            guard !rest.isEmpty else { throw Failure("file 缺少匹配模式") }
+            var matches = Set<String>()
+            for raw in rest {
+                var pattern = try relative(raw)
+                if first == "GLOB_RECURSE" {
+                    var parts = pattern.components(separatedBy:"/")
+                    parts.insert("**",at:parts.count-1)
+                    pattern = parts.joined(separator:"/")
+                }
+                for file in try state.glob(pattern) {
+                    let url = try state.workspace.url(state.path(file))
+                    var directory: ObjCBool = false
+                    guard FileManager.default.fileExists(atPath:url.path,isDirectory:&directory), !directory.boolValue else { continue }
+                    guard !file.contains(where:\.isWhitespace), !file.contains(";") else {
+                        throw Failure("file(GLOB) 只支持不含空格及分号的路径")
+                    }
+                    matches.insert("@root/" + file)
+                    guard matches.count <= 256 else { throw Failure("匹配文件过多") }
+                }
+            }
+            let joined = matches.sorted().joined(separator:" ")
+            guard joined.utf8.count <= 65536 else { throw Failure("匹配结果过长") }
+            vars[key] = joined
         case "set":
             if first == "CMAKE_CXX_STANDARD" && !(rest.count == 1 && ["11","14","17"].contains(rest[0])) {
                 throw Failure("仅支持 C++11、C++14、C++17")

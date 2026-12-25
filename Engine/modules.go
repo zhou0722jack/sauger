@@ -58,6 +58,7 @@ func goProject(req *Request, data fstest.MapFS) (string, error) {
 			return "", fmt.Errorf("保留路径冲突 sauger-package")
 		}
 	}
+	aliases := 0
 	mirror := func(folder, pkg string) error {
 		prefix := under(folder)
 		for name := range req.Files {
@@ -67,6 +68,10 @@ func goProject(req *Request, data fstest.MapFS) (string, error) {
 			k := src + pkg + "/" + strings.TrimPrefix(name, prefix)
 			if _, ok := data[k]; ok {
 				return fmt.Errorf("重复模块 %s", pkg)
+			}
+			aliases++
+			if aliases > 2048 {
+				return fmt.Errorf("Go 本地映射过多")
 			}
 			data[k] = data[name]
 		}
@@ -96,8 +101,9 @@ func goProject(req *Request, data fstest.MapFS) (string, error) {
 		}
 	}
 	mainDecl := regexp.MustCompile("(?m)^\\s*func\\s+main\\s*\\(\\s*\\)")
+	mainPackage := regexp.MustCompile("(?m)^\\s*package\\s+main\\b")
 	for name, v := range data {
-		if path.Dir(name) == src+target && mainDecl.Match(v.Data) {
+		if path.Dir(name) == src+target && mainPackage.Match(v.Data) && mainDecl.Match(v.Data) {
 			return target, nil
 		}
 	}

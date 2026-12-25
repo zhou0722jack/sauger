@@ -104,7 +104,9 @@ struct ProjectRunner: View {
             }
             .navigationTitle("运行与测试").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement:.cancellationAction) { Button("完成") { dismiss() }.disabled(running != nil) }
+                ToolbarItem(placement:.cancellationAction) {
+                    Button("完成") { dismiss() }.disabled(running != nil).accessibilityIdentifier("runner-done")
+                }
                 ToolbarItem(placement:.primaryAction) {
                     Button("刷新",systemImage:"arrow.clockwise") { refresh() }.disabled(running != nil)
                 }

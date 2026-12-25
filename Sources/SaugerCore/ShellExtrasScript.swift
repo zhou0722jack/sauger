@@ -8,6 +8,8 @@ private indirect enum ScriptStatement {
     case function(String,[ScriptStatement])
     case counted([String],[ScriptStatement])
     case arithmetic(String)
+    case assign(String,Bool,[CommandLine.Word])
+    case match(CommandLine.Word,[([CommandLine.Word],[ScriptStatement])])
 }
 
 private struct ScriptParser {
@@ -24,6 +26,13 @@ private struct ScriptParser {
                ["if","elif","while","until","do","then","else"].contains(word.constant ?? ""),pipeline[0].words.count > 1 {
                 pipeline[0].words.removeFirst()
                 expanded.append(Step(gate:gate,pipeline:[CommandLine.Command(words:[word])]))
+                gate = ";"
+            }
+            if pipeline[0].words.count > 3,pipeline[0].words.first?.constant == "case",
+               pipeline[0].words[2].constant == "in" {
+                let head = Array(pipeline[0].words.prefix(3))
+                expanded.append(Step(gate:gate,pipeline:[CommandLine.Command(words:head)]))
+                pipeline[0].words.removeFirst(3)
                 gate = ";"
             }
             expanded.append(Step(gate:gate,pipeline:pipeline))
@@ -59,6 +68,26 @@ private struct ScriptParser {
         return .branch(test,yes,no)
     }
 
+    private mutating func match(_ step:Step,depth:Int) throws -> ScriptStatement {
+        let words = step.pipeline[0].words
+        guard step.pipeline.count == 1,words.count == 3,words[2].constant == "in" else { throw Failure("用法：case 值 in 模式) 命令 ;; esac") }
+        var arms = [([CommandLine.Word],[ScriptStatement])]()
+        while keyword != "esac" {
+            guard let patterns = pending.popFirst(),patterns.pipeline.last?.words.last?.constant == ")" else { throw Failure("case 缺少模式或 esac") }
+            var choices = [CommandLine.Word]()
+            for (index,pattern) in patterns.pipeline.enumerated() {
+                guard pattern.words.count == (index+1 == patterns.pipeline.count ? 2 : 1),
+                      pattern.input == nil,pattern.output == nil else { throw Failure("无效 case 模式") }
+                choices.append(pattern.words[0])
+            }
+            let body = try parse(until:[";;","esac"],depth:depth+1)
+            arms.append((choices,body))
+            if keyword == ";;" { try consume(";;") }
+        }
+        try consume("esac")
+        return .match(words[1],arms)
+    }
+
     mutating func parse(until: Set<String> = [],depth: Int = 0) throws -> [ScriptStatement] {
         guard depth < 12 else { throw Failure("脚本嵌套过深") }
         var list = [ScriptStatement]()
@@ -67,8 +96,20 @@ private struct ScriptParser {
             pending = pending.dropFirst()
             // Never drop a short-circuit guard when parsing a compound command.
             if ["&&","||"].contains(step.gate),
-               ["if","while","until","for","function"].contains(head) || head.hasSuffix("()") || head.hasPrefix("((") {
+               ["if","while","until","for","function","case"].contains(head) || head.hasSuffix("()") || head.hasPrefix("((") {
                 throw Failure("请用 if 语句控制复合命令")
+            }
+            if let declaration = step.pipeline[0].words.first,let body = declaration.arrayBody {
+                guard !["&&","||"].contains(step.gate),step.pipeline.count == 1,step.pipeline[0].words.count == 1,
+                      step.pipeline[0].input == nil,step.pipeline[0].output == nil else { throw Failure("请单独执行数组赋值") }
+                let raw = declaration.pieces.first?.0 ?? ""
+                let append = raw.hasSuffix("+=")
+                let plan = try CommandLine("values " + body.replacingOccurrences(of:"\n",with:" "),scriptBody:true)
+                guard plan.steps.count == 1,plan.steps[0].pipeline.count == 1,
+                      let values = plan.steps[0].pipeline.first,values.input == nil,values.output == nil,
+                      !values.words.contains(where: { $0.arrayBody != nil }) else { throw Failure("只支持一维数组的值列表") }
+                list.append(.assign(String(raw.dropLast(append ? 2 : 1)),append,values.words))
+                continue
             }
             if head.hasPrefix("(("), head.hasSuffix("))") {
                 guard step.pipeline.count == 1,step.pipeline[0].words.count == 1,step.pipeline[0].input == nil,
@@ -93,6 +134,7 @@ private struct ScriptParser {
                 continue
             }
             switch head {
+            case "case": list.append(try match(step,depth:depth))
             case "if":
                 list.append(try branch(depth))
             case "for":
@@ -119,7 +161,7 @@ private struct ScriptParser {
                 let body = try parse(until:["done"],depth:depth+1)
                 try consume("done")
                 list.append(.loop(head == "while",test,body))
-            case "else","elif","done","fi","do","then","{","}": throw Failure("脚本中出现意外的 \(head)")
+            case "else","elif","done","fi","do","then","{","}","esac",";;",")": throw Failure("脚本中出现意外的 \(head)")
             default: list.append(.pipeline(step))
             }
         }
@@ -150,6 +192,7 @@ private struct ScriptEvaluator {
     var pipefail = false
     var output = ""
     var functions = [String:[ScriptStatement]]()
+    var arrays = [String:[Int:String]]()
     var locals = Set<String>()
     var depth = 0
     var function = false
@@ -159,6 +202,32 @@ private struct ScriptEvaluator {
     var substituted: Int32?
 
     var stopped: Bool { exited || returning || loopControl != nil }
+
+    mutating func storeArray(_ name:String, _ items:[Int:String]) throws {
+        guard state.validName(name),items.count <= 2048,
+              items.values.reduce(0, { $0+$1.utf8.count }) <= 65536 else { throw Failure("数组名无效或数组过大") }
+        arrays[name] = items
+        state.vars[name] = items[0]
+    }
+
+    func arrayValues(_ key:String) throws -> [String] {
+        var label = key.dropFirst()
+        let count = label.first == "#"
+        if count { label = label.dropFirst() }
+        guard let bracket = label.firstIndex(of:"["),label.last == "]" else { throw Failure("数组表达式未闭合") }
+        let name = String(label[..<bracket])
+        guard state.validName(name) else { throw Failure("无效数组名") }
+        let field = String(label[label.index(after:bracket)...].dropLast())
+        let items = arrays[name] ?? [:]
+        if field == "@" || field == "*" {
+            if count { return [String(items.count)] }
+            return items.keys.sorted().compactMap { items[$0] }
+        }
+        guard let index = Int(try BashArithmetic.evaluate(field,state.vars)),(0..<65536).contains(index) else { throw Failure("无效数组下标") }
+        if nounset && items[index] == nil { throw Failure("未设置数组元素 \(label)") }
+        let value = items[index] ?? ""
+        return [count ? String(value.count) : value]
+    }
 
     mutating func arithmetic(_ input:String) throws -> Bool {
         let raw = input.trimmingCharacters(in:.whitespacesAndNewlines)
@@ -223,7 +292,9 @@ private struct ScriptEvaluator {
     mutating func resolve(_ original:Word) async throws -> Word {
         var word = original
         for (i,(key,variable)) in original.pieces.enumerated() where variable {
-            if key.hasPrefix("$(") {
+            if key.hasPrefix("{"),key.hasSuffix("]") {
+                word.pieces[i] = (try arrayValues(key).joined(separator:" "),false)
+            } else if key.hasPrefix("$(") {
                 guard depth < 12 else { throw Failure("命令替换嵌套过深") }
                 var parser = try ScriptParser(String(key.dropFirst(2)))
                 let stmts = try parser.parse()
@@ -251,6 +322,15 @@ private struct ScriptEvaluator {
         var resolved = [Word]()
         var size = 0
         for (index,word) in words.enumerated() {
+            if index > 0,word.pieces.count == 1,word.pieces[0].1,word.pieces[0].0.hasPrefix("{"),
+               !word.pieces[0].0.hasPrefix("{#"),word.pieces[0].0.hasSuffix("[@]") {
+                for value in try arrayValues(word.pieces[0].0) {
+                    size += value.utf8.count
+                    guard resolved.count < 4096,size <= 65536 else { throw Failure("数组参数过长") }
+                    resolved.append(Word(pieces:[(value,false)],quoted:true))
+                }
+                continue
+            }
             let item = try await resolve(word)
             size += item.pieces.reduce(0) { $0 + $1.0.utf8.count }
             guard size <= 65536 else { throw Failure("参数过长") }
@@ -279,7 +359,11 @@ private struct ScriptEvaluator {
         if !sourcing || !args.isEmpty { child.parameters(args) }
         try await child.run(body,testing:testing)
         if input == nil { stdin = child.stdin }
-        for key in child.locals { child.state.vars[key] = state.vars[key] }
+        for key in child.locals {
+            child.state.vars[key] = state.vars[key]
+            child.arrays[key] = arrays[key]
+        }
+        arrays = child.arrays
         let positional = state.scriptArgs
         state = child.state
         if !sourcing || !args.isEmpty { parameters(positional) }
@@ -295,6 +379,17 @@ private struct ScriptEvaluator {
     mutating func command(_ words:[String], input:String?, testing:Bool) async throws -> CommandOutput {
         guard let name = words.first else { throw Failure("缺少命令") }
         let args = Array(words.dropFirst())
+        if args.isEmpty, let equal = name.range(of:"]="),let bracket = name.firstIndex(of:"["),bracket < equal.lowerBound {
+            let base = String(name[..<bracket])
+            let expression = String(name[name.index(after:bracket)..<equal.lowerBound])
+            guard let index = Int(try BashArithmetic.evaluate(expression,state.vars)),(0..<65536).contains(index) else {
+                throw Failure("无效数组下标")
+            }
+            var items = arrays[base] ?? [:]
+            items[index] = String(name[equal.upperBound...])
+            try storeArray(base,items)
+            return CommandOutput()
+        }
         if let body = functions[name] {
             return try await invoke(body,args:args,input:input,sourcing:false,testing:testing)
         }
@@ -324,7 +419,7 @@ private struct ScriptEvaluator {
                 let key = String(parts[0])
                 guard state.validName(key) else { throw Failure("无效变量名") }
                 if name == "local" { locals.insert(key) }
-                if name == "unset" { state.vars[key] = nil }
+                if name == "unset" { state.vars[key] = nil; arrays[key] = nil }
                 else if parts.count == 2 { state.vars[key] = String(parts[1]) }
                 else if name == "local" { state.vars[key] = "" }
             }
@@ -357,6 +452,28 @@ private struct ScriptEvaluator {
             if stopped { return }
             try tick()
             switch statement {
+            case .assign(let name,let append,let words):
+                var items = append ? arrays[name] ?? [:] : [:]
+                var next = (items.keys.max() ?? -1) + 1
+                for value in try await arguments(words).dropFirst() {
+                    guard next < 65536 else { throw Failure("数组过长") }
+                    items[next] = value
+                    next += 1
+                }
+                try storeArray(name,items)
+                status = substituted ?? 0
+            case .match(let word,let arms):
+                _ = try state.arguments([],status:status)
+                let value = try await resolve(word).expand(state.vars)
+                status = 0
+                outer: for (patterns,body) in arms {
+                    for pattern in patterns {
+                        try tick()
+                        let p = try await resolve(pattern).expand(state.vars)
+                        let matched = try pattern.quoted ? p == value : ShellRegex.wildcard(p).matches(value)
+                        if matched { try await run(body,testing:testing); break outer }
+                    }
+                }
             case .arithmetic(let text):
                 status = try arithmetic(text) ? 0 : 1
                 if errexit && !testing && status != 0 { exited = true }
@@ -423,7 +540,11 @@ private struct ScriptEvaluator {
                     try tick()
                     let words = try await arguments(negated && i == 0 ? Array(cmd.words.dropFirst()) : cmd.words)
                     var incoming = pipe
-                    if let input = cmd.input { let source = try await resolve(input); incoming = try state.read(source.expand(state.vars)) }
+                    if let input = cmd.input {
+                        let source = try await resolve(input)
+                        let text = try source.expand(state.vars)
+                        incoming = try input.here ? text : state.read(text)
+                    }
                     var target: String?
                     if let out = cmd.output { let dest = try await resolve(out); target = try dest.expand(state.vars) }
                     let result: CommandOutput

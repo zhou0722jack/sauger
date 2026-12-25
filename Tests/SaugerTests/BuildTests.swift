@@ -171,6 +171,15 @@ final class BuildTests: XCTestCase {
         XCTAssertEqual(try ordered.parse("cmake",["--build","build","-t","check"]).map(\.label),["dep","check"])
     }
 
+    func testImplicitMakeObjectsAndCMakeGlob() throws {
+        try put("Makefile","SRC := main.c add.c\nOBJ = $(patsubst %.c,%.o,$(SRC))\ndemo: $(OBJ)\n\t$(CC) $^ -o $@")
+        var makePlan = try MakePlan(state:state)
+        XCTAssertEqual(try makePlan.parse([]).first?.words,["run","main.c","add.c"])
+        try put("CMakeLists.txt","file(GLOB SOURCES CONFIGURE_DEPENDS *.c)\nadd_executable(example ${SOURCES})")
+        var cmakePlan = try CMakePlan(state:state)
+        XCTAssertEqual(try cmakePlan.parse("cmake",["--build","build"]).first?.words,["run","add.c","main.c"])
+    }
+
     func testRejectUnsafeBuildExpressions() throws {
         for file in ["A=$(A)\nx:\n\techo $(A)", "include Makefile", "x:\n\tcc -I../ main.c", "x:\n\tcc -load main.c"] {
             try put("Makefile",file)

@@ -133,13 +133,13 @@ enum BuildDriver {
 
     /// No nested interpreters, filesystem mutators, network requests, or
     /// command substitutions can be introduced through a recipe.
-    static func words(_ text: String) throws -> ([String], String?) {
+    static func words(_ text: String, allowGlob: Bool = false) throws -> ([String], String?) {
         let plan = try CommandLine(text,scriptBody:true)
         guard plan.steps.count == 1, let step = plan.steps.first, step.pipeline.count == 1,
               let command = step.pipeline.first,command.output == nil,
               command.words.count <= 128 else { throw Failure("构建命令只允许单条受支持的指令") }
         func literal(_ word: CommandLine.Word) throws -> String {
-            guard let value = word.constant,!word.glob else { throw Failure("不支持构建脚本中的动态命令或通配符") }
+            guard let value = word.constant,allowGlob || !word.glob else { throw Failure("不支持构建脚本中的动态命令或通配符") }
             return value
         }
         let args = try command.words.map(literal)
@@ -148,7 +148,7 @@ enum BuildDriver {
         return (args,source)
     }
 
-    static func expand(_ text: String, _ vars: [String:String], make: Bool) throws -> String {
+    static func cmakeExpand(_ text: String, _ vars: [String:String]) throws -> String {
         var out = "", index = text.startIndex
         while index < text.endIndex {
             let c = text[index]
@@ -157,15 +157,9 @@ enum BuildDriver {
             guard index < text.endIndex else { throw Failure("变量引用不完整") }
             let open = text[index]
             index = text.index(after:index)
-            let key: String
-            if open == "{" || (make && open == "(") {
-                let close: Character = open == "{" ? "}" : ")"
-                guard let end = text[index...].firstIndex(of:close) else { throw Failure("未闭合的变量引用") }
-                key = String(text[index..<end])
-                index = text.index(after:end)
-            } else if make && "@^<*+".contains(open) {
-                key = String(open)
-            } else { throw Failure("不支持的构建表达式") }
+            guard open == "{",let end = text[index...].firstIndex(of:"}") else { throw Failure("未闭合的变量引用") }
+            let key = String(text[index..<end])
+            index = text.index(after:end)
             guard let value = vars[key] else { throw Failure("未知构建变量 \(key.prefix(80))") }
             guard out.utf8.count + value.utf8.count <= 65536 else { throw Failure("构建变量展开过长") }
             out += value
