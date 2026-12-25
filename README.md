@@ -2,6 +2,25 @@
 
 面向 iPhone 和 iPad 的编程 Agent 原型，最低系统版本为 iOS / iPadOS 17。完整目标见 [V1 计划](docs/v1-plan.md)。
 
+## 0.8.0 Git 与 GitHub
+
+1. 打开“设置 → GitHub 账号”，验证 GitHub.com 个人访问令牌（PAT）。模型的 API Key 与 GitHub 令牌分开保存在钥匙串。公开仓库支持匿名克隆与获取。只给令牌授权需要的仓库，私库读取需要 Contents 读权限，推送需要写权限，改工作流文件还需 Workflows 写权限。查看构建需要 Actions 读权限，操作构建需要写权限。
+2. 打开“项目 → 从 GitHub 克隆”，选择账号下的仓库或输入 `owner/repo`、`https://github.com/owner/repo.git`。完整克隆成功后才会移入应用文稿并选中。已有本地项目可在“项目 → GitHub 同步与 Actions”中绑定 GitHub 上已有仓库的 origin。仅支持 github.com HTTPS，不接受带凭据的地址、SSH、子模块递归或 Git LFS 文件下载。
+3. 在“设置 → 本地 Git”保存提交者姓名和邮箱。在终端用 `git add README.md`、`git commit -m "第一次提交"` 创建提交。回到同步页，获取只更新远端引用，拉取仅快进当前同名分支。遇到分叉，在“分支、合并与储藏”中选择远端分支合并或变基。推送前核对仓库和分支，仅推送当前分支到同名远端分支，禁止强推。网络操作由用户在界面发起，Agent 与终端不接触 GitHub 令牌。
+4. 进入“GitHub Actions”查看运行、任务步骤和日志，导出日志、ZIP 或 IPA。选择已启用手动运行的工作流，填写分支或标签，按需输入 JSON 对象（本仓库可用 `{"ipad_preview":true}`）。支持取消与重跑。运行记录每页 30 条，工作流、任务及产物各显示前 100 条。日志上限 8 MiB，产物上限 512 MiB。提供 SHA-256 时先核验再导出，外层 ZIP 需自行解压。未签名 IPA 仍需签名。
+
+### 本地命令
+
+| 操作 | 示例 |
+|---|---|
+| 列出、创建、切换、删除已合并分支 | `git branch -a`、`git branch topic`、`git switch topic`、`git switch main`、`git branch -d topic` |
+| 从远端跟踪引用建立本地分支 | `git switch --track origin/topic` |
+| 合并、变基 | `git merge topic`、`git rebase origin/main`，暂停后使用相应子命令的 `--continue` 或 `--abort` |
+| 列出和解决冲突 | `git conflicts`、`git resolve --working README.md`，也可用 `--ours`、`--theirs` 或 `--delete` |
+| 储藏与恢复 | `git stash push -m "进行中"`、`git stash list`、`git stash apply 0`、`git stash pop 0`、`git stash drop 0` |
+
+变基会重写历史，冲突中的 ours 指变基基底，theirs 指正在重放的提交。手动编辑保存后要标记为已解决。中止会丢弃本次冲突解决的修改。储藏包含未跟踪文件，弹出产生冲突时保留储藏。上述写操作需直接输入固定参数。开启完全访问权限后，Agent 可自动批准这些本地操作，手动终端仍会询问。
+
 ## 0.7.0 本地开发工具
 
 [示例项目](Examples/SaugerDemo) 包含动态网页、交互式文件写入、语言示例、Makefile 和 CMakeLists.txt。可复制到 Sauger 文稿内的“项目”文件夹中试用。
@@ -110,7 +129,7 @@ git log --oneline
 - 内置 `help` 列出支持的命令。支持单、双引号、变量、管道、条件执行、分号、输入重定向、覆盖与追加。管道在内存中传递 UTF-8 文本，每段上限 1 MiB。命令会话最多四个。普通文件操作限制在项目内，不支持符号链接和常见凭据路径。
 - 支持 pwd、cd、ls、cat、grep（正则和字面搜索）、head、tail、wc、sort、uniq、mkdir、touch、cp、mv、rm、echo、printf、read、sleep、exit 等。rm 仅删除单个文本文件。重定向会修改目标文件，运行前请检查路径。
 - Git 支持工作区状态、已暂存和未暂存差异、统计、当前分支、最近 40 条提交、文本文件暂存和本地提交。需要项目内的 .git 目录。git add . 只处理当前可读的文本文件，跳过被忽略的新文件，不暂存已删除文件。新文件未暂存时显示 ??，可用 cat 查看。
-- 解释器只实现上面的命令子集。不支持运行任意二进制、完整 Bash 脚本、命令替换、系统编译器、Git 网络操作或外部钩子。未知命令返回 127。若需要运行未支持的测试程序，Agent 应如实说明未执行。
+- 解释器只实现命令子集。不支持运行任意二进制、完整 Bash 脚本、命令替换、系统编译器或外部钩子。GitHub 网络操作见 0.8.0 界面说明。未知命令返回 127。若需要运行未支持的测试程序，Agent 应如实说明未执行。
 - iPad 支持原生横竖屏、宽窗口双栏和窄窗口导航。键盘快捷键 ⌘1 到 ⌘4 分别切换会话、项目、变更和设置。
 
 ## 下载与云构建
