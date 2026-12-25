@@ -2,6 +2,20 @@ import XCTest
 @testable import SaugerCore
 
 final class ShellTests: XCTestCase {
+    #if os(macOS)
+    func testDeviceShellPTY() async throws {
+        let shell = Shell()
+        let command = #"test -t 0 && read -r line && test "$line" = sauger && printf 'PTY_OK\n'"#
+        let first = try await shell.start(command, cwd: FileManager.default.temporaryDirectory,
+                                          tty: true, wait: 200)
+        let id = try XCTUnwrap(first.sessionID, first.text)
+        let result = try await shell.poll(id, chars: "sauger\n", wait: 5000)
+        await shell.stopAll()
+        XCTAssertEqual(result.exitCode, 0, result.text)
+        XCTAssertTrue(result.output.contains("PTY_OK"), result.text)
+    }
+    #endif
+
     func testStop() async throws {
         let shell = Shell()
         let result = try await shell.start("read -r x",cwd:FileManager.default.temporaryDirectory,wait:100)

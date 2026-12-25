@@ -1,0 +1,55 @@
+name: iOS build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'App/**'
+      - 'Sources/**'
+      - 'Tests/**'
+      - 'Package.swift'
+      - 'Sauger.xcconfig'
+      - 'Sauger.xcodeproj/**'
+      - '.github/workflows/ios.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    name: Swift tests and unsigned iPhone build
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Show Apple toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          swift --version
+
+      - name: Run Swift core tests on macOS
+        run: swift test
+
+      - name: Compile and link Sauger for iPhone
+        if: ${{ !cancelled() && hashFiles('Sauger.xcodeproj/project.pbxproj') != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -quiet -project Sauger.xcodeproj -target Sauger \
+            -sdk iphoneos -configuration Debug \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO \
+            SYMROOT="$RUNNER_TEMP/Products" OBJROOT="$RUNNER_TEMP/Objects" build
+          binary="$RUNNER_TEMP/Products/Debug-iphoneos/Sauger.app/Sauger"
+          xcrun lipo -verify_arch arm64 "$binary"
+          xcrun vtool -show-build "$binary" | tee "$RUNNER_TEMP/platform.txt"
+          grep -Eq 'platform[[:space:]]+IOS$' "$RUNNER_TEMP/platform.txt"
+          printf 'Verified unsigned iOS ARM64 executable for `%s`.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
