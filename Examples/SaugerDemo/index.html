@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Sauger 交互测试</title>
+<style>
+body{margin:0;background:#10151c;color:#edf4f6;font:17px system-ui;display:grid;min-height:95vh;place-content:center;text-align:center}
+button{color:#081d18;background:#79dfbe;border:0;border-radius:14px;padding:15px 25px;font:600 18px system-ui}
+strong{display:block;font:700 72px ui-monospace;margin:16px auto 36px}
+</style>
+</head>
+<body>
+<main><p>Sauger · 本地交互测试</p><strong id="counter">41</strong><button id="add">点击加一</button></main>
+<script>
+const counter = document.getElementById("counter");
+document.getElementById("add").onclick = () => {
+    counter.textContent = Number(counter.textContent) + 1;
+    console.log("计数", counter.textContent);
+};
+</script>
+</body>
+</html>

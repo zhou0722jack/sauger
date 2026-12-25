@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.18)
+project(demo C)
+add_executable(demo main.c)
+enable_testing()
+add_test(NAME answer COMMAND demo)

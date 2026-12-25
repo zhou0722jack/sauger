@@ -11,4 +11,5 @@ xcuserdata/
 __pycache__/
 .vendor/
 dist/iPad-*.png
+dist/SaugerDemo-*.zip
 Engine/assets/
