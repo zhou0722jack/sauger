@@ -11,9 +11,7 @@ import (
 	"hash/fnv"
 	"io"
 	"io/fs"
-
 	"path"
-
 	"runtime"
 	"runtime/debug"
 	"strings"
@@ -303,9 +301,14 @@ func run(ctx context.Context, base fs.FS, req Request, out *capture) error {
 	case "js":
 		// This QuickJS build prints uncaught exceptions but may return 0.
 		// Require normal completion of module evaluation before reporting success.
-		const marker = "__SAUGER_MODULE_COMPLETED__"
+		marker := fmt.Sprintf("__SAUGER_COMPLETED_%d__", time.Now().UnixNano())
 		module, _ := json.Marshal(entry)
-		data[".sauger-entry.js"] = &fstest.MapFile{Data: []byte("import " + string(module) + "; console.log('" + marker + "');")}
+		args, _ := json.Marshal(append([]string{entry}, req.Args...))
+		stdin, _ := json.Marshal(req.Stdin)
+		prelude := "globalThis.scriptArgs=" + string(args) + ";globalThis.stdin=" + string(stdin) + ";" +
+			"console.assert=(condition,...msg)=>{if(!condition)throw Error(msg.join(' ')||'Assertion failed')};"
+		data[".sauger-prelude.js"] = &fstest.MapFile{Data: []byte(prelude)}
+		data[".sauger-entry.js"] = &fstest.MapFile{Data: []byte("import '/.sauger-prelude.js'; import " + string(module) + "; console.log('" + marker + "');")}
 		err := call("wasmedge_quickjs", append([]string{"qjs", "/.sauger-entry.js"}, req.Args...), false)
 		if err != nil {
 			return err

@@ -73,6 +73,20 @@ final class TabletTests: XCTestCase {
         XCTAssertTrue(transcript.label.contains("?? README.md"),transcript.label)
         XCTAssertTrue(transcript.label.trimmingCharacters(in:.whitespacesAndNewlines).hasSuffix("1"),transcript.label)
         capture("terminal")
+        input.tap()
+        input.typeText("echo 'console.log(21*2)' > main.js")
+        app.buttons["terminal-run"].tap()
+        XCTAssertTrue(app.buttons["terminal-run"].wait(for:\.isEnabled,toEqual:true,timeout:10))
+        app.buttons["terminal-close"].tap()
+        let runner = app.buttons["project-runner"]
+        XCTAssertTrue(runner.waitForExistence(timeout:10))
+        runner.tap()
+        let run = app.buttons["run-source"]
+        XCTAssertTrue(run.wait(for:\.isEnabled,toEqual:true,timeout:20))
+        run.tap()
+        let output = app.staticTexts["runner-output"]
+        XCTAssertTrue(output.wait(for:\.label,toEqual:"42",timeout:30))
+        capture("runner")
     }
 
     @MainActor

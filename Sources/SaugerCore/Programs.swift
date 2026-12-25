@@ -94,6 +94,12 @@ struct ProgramRequest: Codable, Sendable {
         return Self(language:language,entry:entry,files:files,args:values,stdin:input ?? "")
     }
 
+    static func runFile(folder: URL, entry: String, tests: Bool, stdin: String) async throws -> CommandOutput {
+        let state = CommandState(workspace:try Workspace(folder),folder:".",author:GitAuthor())
+        let request = try prepare(tests ? "test-python" : "run",args:tests ? [] : [entry],state:state,input:stdin)
+        return try await request.execute()
+    }
+
     func execute() async throws -> CommandOutput {
         #if SAUGER_WASI
         try Task.checkCancellation()

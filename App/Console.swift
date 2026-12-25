@@ -52,7 +52,7 @@ struct Console: View {
             .navigationTitle(folder.lastPathComponent)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement:.cancellationAction) { Button("完成") { dismiss() } }
+                ToolbarItem(placement:.cancellationAction) { Button("完成") { dismiss() }.accessibilityIdentifier("terminal-close") }
                 ToolbarItem(placement:.primaryAction) {
                     if task != nil || sessionID != nil {
                         Button("停止",role:.destructive) { stop() }
@@ -98,12 +98,20 @@ struct Console: View {
         task = Task { @MainActor in
             defer { task = nil }
             do {
-                let result: ShellResult
+                var result: ShellResult
                 if let id = sessionID {
                     result = try await shell.poll(id,chars:poll ? "" : line+"\n",wait:800)
                 } else {
                     result = try await shell.start(line,cwd:folder,tty:true,wait:800) { changes in
                         await confirm(changes)
+                    }
+                }
+                if let cmd = line.split(whereSeparator:\.isWhitespace).first,
+                   sessionID == nil, ProgramRequest.commands.contains(String(cmd)) {
+                    while let id = result.sessionID {
+                        try Task.checkCancellation()
+                        transcript += result.output
+                        result = try await shell.poll(id,chars:"",wait:500)
                     }
                 }
                 try Task.checkCancellation()

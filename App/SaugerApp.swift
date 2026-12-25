@@ -262,6 +262,7 @@ private struct Approval: View {
 private struct Project: View {
     @EnvironmentObject var app: Session
     @State private var console = false
+    @State private var runner = false
     @State private var naming = false
     @State private var name = ""
     var body: some View {
@@ -309,6 +310,11 @@ private struct Project: View {
                 }
                 Section {
                     Button {
+                        runner = true
+                    } label: {
+                        Label("运行与测试",systemImage:"play.circle.fill").font(.headline)
+                    }.disabled(app.busy || app.folder == nil).accessibilityIdentifier("project-runner")
+                    Button {
                         console = true
                     } label: {
                         Label("打开项目终端",systemImage:"terminal.fill")
@@ -324,6 +330,9 @@ private struct Project: View {
             }.navigationTitle("项目")
                 .sheet(isPresented:$console) {
                     if let folder = app.folder { Console(folder:folder,author:app.author) }
+                }
+                .sheet(isPresented:$runner) {
+                    if let folder = app.folder { ProjectRunner(folder:folder) }
                 }
                 .onAppear { app.refreshProjects() }
                 .refreshable { app.refreshProjects() }

@@ -160,7 +160,7 @@ struct LocalTools {
         case "exec_command":
             let relative = args["workdir"] as? String ?? "."
             let cwd = try workspace.url(relative)
-            try await ask("运行内置命令 · \(relative)",str("cmd") + "\n\n仅在项目内执行。文件写入、暂存和提交会修改项目，输出将发送到当前中转站。")
+            try await ask("运行内置命令 · \(relative)",str("cmd") + "\n\n项目程序可读取当前目录的源码与文本快照。文件命令、暂存和提交会修改项目，输出将发送到当前中转站。")
             let result = try await shell.start(str("cmd"),cwd:cwd,tty:args["tty"] as? Bool ?? false,wait:wait) { diff in
                 await approve("确认提交全部已暂存更改",diff)
             }
