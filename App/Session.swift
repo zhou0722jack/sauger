@@ -18,7 +18,29 @@ final class Session: ObservableObject {
     @Published var projects: [ProjectStore.Project] = []
     @Published var creationReport = ""
     @Published var entries: [Entry] = []
-    @Published var draft = ""
+    @Published var draft = "" {
+        didSet {
+            draftJob?.cancel()
+            guard !loading, let id = currentID, !inFlight else { return }
+            draftJob = Task { [weak self] in
+                try? await Task.sleep(for:.milliseconds(300))
+                guard !Task.isCancelled, self?.currentID == id else { return }
+                self?.flushDraft()
+            }
+        }
+    }
+    @Published private(set) var conversations = [Conversation]()
+    @Published private(set) var currentID: String?
+    @Published var workerCount = 0
+    @Published var workers = [WorkerUpdate]()
+    @Published var inspector = true
+    @Published var showTeam = true
+    @Published var shelf = false
+    @Published var legacy = false
+    private var inFlight = false
+    private var loading = false
+    private var draftJob: Task<Void,Never>?
+    var currentTitle: String { conversations.first { $0.id == currentID }?.title ?? "新会话" }
     @Published var fullAccess = false
     @Published var live = ""
     @Published var task: Task<Void,Never>?
@@ -93,7 +115,7 @@ final class Session: ObservableObject {
             creationReport = ""
             reset()
         }
-        if openChat { tab = 0 }
+        if openChat { tab = 0; shelf = false }
     }
 
     private func activeProject() -> URL? {
@@ -108,26 +130,82 @@ final class Session: ObservableObject {
         }
     }
 
-    func reset() {
+    func flushDraft() {
+        guard !inFlight, !loading, let id = currentID else { return }
+        do { try journal?.saveDraft(draft,id:id) }
+        catch { self.error = error.localizedDescription }
+    }
+
+    private func loadConversation(_ state: ConversationState?) {
+        loading = true
+        defer { loading = false }
+        currentID = state?.id
+        workerCount = 0
+        workers = []
+        legacy = state?.legacy ?? false
+        showTeam = true
+        draftJob?.cancel()
+        turnID = UUID()
         fullAccess = false
-        history.removeAll()
+        history = state?.history ?? []
         estimatedTokens = 0
         lastUsage = nil
         contextNote = ""
         canCompact = false
-        draft = ""
+        draft = state?.draft ?? ""
         live = ""
-        entries.removeAll()
+        entries = state?.entries ?? []
         consent = false
+        updateContext()
+    }
+
+    func reset() {
+        flushDraft()
+        loadConversation(nil)
+        conversations = []
+        guard folder != nil, let journal else { return }
         do {
-            if let saved = try journal?.load(scope), !saved.isEmpty {
-                entries = saved + [Entry("本地历史","以下为新上下文，旧记录不会自动发送。")]
+            loadConversation(try journal.restore(scope:scope))
+            conversations = try journal.list(scope:scope)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func newChat() {
+        guard !busy, folder != nil, let journal else { return }
+        do {
+            let id = try journal.create(scope:scope)
+            switchChat(id)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func switchChat(_ id: String) {
+        guard !busy, let journal else { return }
+        do {
+            if currentID != id {
+                flushDraft()
+                loadConversation(try journal.restore(scope:scope,id:id))
+                conversations = try journal.list(scope:scope)
             }
+            tab = 0
+            shelf = false
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func manage(_ id: String, rename: String? = nil, delete: Bool = false) {
+        guard !busy, let journal, conversations.contains(where:{ $0.id == id }) else { return }
+        do {
+            if delete {
+                try journal.remove(id)
+                if currentID == id { loadConversation(nil); reset() }
+            } else if let rename { try journal.rename(id,title:rename) }
+            else { try journal.pin(id) }
+            conversations = try journal.list(scope:scope)
         } catch { self.error = error.localizedDescription }
     }
 
     func clear() {
-        do { try journal?.clear(scope); reset() }
+        guard !busy, let id = currentID else { return }
+        do { try journal?.clear(id); loadConversation(nil); reset() }
         catch { self.error = error.localizedDescription }
     }
 
@@ -157,7 +235,7 @@ final class Session: ObservableObject {
         defaults.set(customPatch,forKey:"custom")
         diagnostics = ""
         probe = ""
-        if changed { reset() }
+        if changed { let pending = draft; reset(); if draft.isEmpty { draft = pending } }
         else { updateContext() }
     }
 
@@ -182,7 +260,7 @@ final class Session: ObservableObject {
     }
 
     func compress() {
-        guard !busy, canCompact, consent else { return }
+        guard !busy, canCompact, let currentID else { return }
         task = Task {
             compacting = true
             defer { task = nil; compacting = false }
@@ -193,6 +271,7 @@ final class Session: ObservableObject {
                     return
                 }
                 try Task.checkCancellation()
+                try journal?.checkpoint(packed.items,id:currentID,finished:true,draft:draft)
                 history = packed.items
                 contextNote = packed.note
                 updateContext()
@@ -205,7 +284,8 @@ final class Session: ObservableObject {
 
     private func append(_ entry: Entry) {
         entries.append(entry)
-        do { try journal?.write(entry,scope:scope) }
+        guard let currentID else { return }
+        do { try journal?.write(entry,id:currentID) }
         catch { self.error = error.localizedDescription }
     }
 
@@ -280,6 +360,18 @@ final class Session: ObservableObject {
     private func receive(_ event: Activity, id: UUID) {
         guard id == turnID, task?.isCancelled == false else { return }
         switch event {
+        case .worker(let update):
+            if let index = workers.firstIndex(where: { $0.role == update.role }) { workers[index] = update }
+            else { workers.append(update) }
+            if update.phase != .running {
+                append(Entry("协作 · " + update.role.title,update.text))
+            }
+        case .checkpoint(let complete):
+            guard let currentID else { return }
+            do {
+                try journal?.checkpoint(complete,id:currentID,finished:false)
+                history = complete
+            } catch { self.error = error.localizedDescription }
         case .context(let note,let size):
             estimatedTokens = size
             if !note.isEmpty { contextNote = note }
@@ -298,6 +390,11 @@ final class Session: ObservableObject {
         let config: Connection
         do { config = try connection() }
         catch { tab = 3; self.error = error.localizedDescription; return }
+        guard let conversation = currentID, let journal else {
+            error = "本地会话不可用，请重新选择项目"
+            return
+        }
+        let count = workerCount
         let id = UUID()
         turnID = id
         let shell = Shell(root:folder,author:author)
@@ -310,11 +407,24 @@ final class Session: ObservableObject {
 
                 将发送你的消息、项目指令、模型读取的代码、图片及命令结果。仅对可信项目和中转站继续。记录保存在本机，可随时清除。
                 """
-                guard await ask(Review(title:"允许本次会话共享源码？",detail:details)) != nil else { return }
+                guard await ask(Review(title:"允许本次会话共享源码？",detail:details + "\n恢复的上下文也将发送至此地址。启用协作后，辅助 Agent 将使用同一模型并额外消耗额度。")) != nil else { return }
                 consent = true
             }
+            guard !Task.isCancelled else { return }
+            draftJob?.cancel()
+            do {
+                try journal.begin(prompt,id:conversation)
+                conversations = try journal.list(scope:scope)
+            } catch { self.error = error.localizedDescription; return }
+            inFlight = true
+            defer {
+                inFlight = false
+                if let list = try? journal.list(scope:scope) { conversations = list }
+            }
             draft = ""
-            append(Entry("你",prompt))
+            entries.append(Entry("你",prompt))
+            workers = []
+            if count > 0 { inspector = true; showTeam = true }
             lastUsage = nil
             contextNote = ""
             changes = ""
@@ -328,9 +438,12 @@ final class Session: ObservableObject {
                     emit:{ event in events.continuation.yield(event) },
                     fullAccess:{ @MainActor in self.fullAccess && self.turnID == id && self.folder == folder })
                 let relay = Relay { usage in events.continuation.yield(.usage(usage)) }
-                history = try await Agent(connection:config,relay:relay).turn(prompt,history:history,tools:tools)
+                let completed = try await Agent(connection:config,relay:relay).turn(prompt,history:history,tools:tools,workers:count)
                 events.continuation.finish()
                 await renderer.value
+                try Task.checkCancellation()
+                try journal.checkpoint(completed,id:conversation,finished:true,draft:draft)
+                history = completed
                 updateContext()
             } catch {
                 events.continuation.finish()
@@ -338,7 +451,12 @@ final class Session: ObservableObject {
                 updateContext()
                 contextNote = ""
                 if draft.isEmpty { draft = prompt }
-                append(Entry("已停止", (Task.isCancelled ? "用户取消" : error.localizedDescription) + "。已保留上轮上下文，本轮已完成的文件改动不会回滚。请先检查变更。"))
+                for i in workers.indices where workers[i].phase == .running {
+                    workers[i] = WorkerUpdate(role:workers[i].role,phase:.failed,text:"已停止")
+                }
+                do { try journal.checkpoint(history,id:conversation,finished:true,draft:draft) }
+                catch { self.error = error.localizedDescription }
+                append(Entry("已停止", (Task.isCancelled ? "用户取消" : error.localizedDescription) + "。已保留最近一次完整上下文，本轮已完成的文件改动不会回滚。请先检查变更。"))
             }
         }
     }

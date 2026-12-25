@@ -129,7 +129,7 @@ struct ContextBar: View {
             }.disabled(app.busy)
         }
         .font(.caption.weight(.medium)).lineLimit(1)
-        .padding(.horizontal,22).padding(.top,8)
+        .padding(.horizontal,3).padding(.top,5)
         .sheet(isPresented:$details) { ContextDetails() }
     }
 }
@@ -169,7 +169,7 @@ private struct ContextDetails: View {
                     }
                     Button("调整上下文设置") { dismiss(); app.tab = 3 }.disabled(app.busy)
                 } footer: {
-                    Text("压缩会用摘要替换发送给模型的旧上下文，本地消息不删除。重新打开应用后仅显示历史记录，需先进行新对话才能压缩。")
+                    Text("压缩会用摘要替换发送给模型的旧上下文，本地消息不删除。摘要将作为下次打开此会话时的上下文。")
                 }
             }
             .navigationTitle("上下文管理").navigationBarTitleDisplayMode(.inline)

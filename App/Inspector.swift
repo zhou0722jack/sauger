@@ -1,0 +1,109 @@
+import SwiftUI
+
+struct WorkerBadge: View {
+    let role: WorkerRole
+    var body: some View {
+        let color: Color = role == .explorer ? .cyan : role == .reviewer ? .orange : .purple
+        Image(systemName:role.icon).font(.system(size:13,weight:.semibold))
+            .frame(width:28,height:28).foregroundStyle(color)
+            .background(color.opacity(0.16),in:RoundedRectangle(cornerRadius:8))
+    }
+}
+
+struct Inspector: View {
+    @EnvironmentObject var app: Session
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        VStack(spacing:0) {
+            HStack(spacing:16) {
+                Button { app.showTeam = true } label: {
+                    Label("协作",systemImage:"person.2").foregroundStyle(app.showTeam ? .white : muted)
+                }
+                Button { app.showTeam = false } label: {
+                    Label("变更",systemImage:"arrow.triangle.branch").foregroundStyle(!app.showTeam ? .white : muted)
+                }
+                Spacer()
+                if !app.showTeam {
+                    Button("刷新",systemImage:"arrow.clockwise") { app.local("git") }
+                        .labelStyle(.iconOnly).disabled(app.busy || app.folder == nil)
+                }
+                Button {
+                    app.inspector = false
+                    dismiss()
+                } label: { Image(systemName:"xmark").frame(width:28,height:32) }.accessibilityLabel("关闭面板")
+            }.font(.subheadline).buttonStyle(.plain).padding(.horizontal,15).frame(height:51)
+            Divider()
+            if app.showTeam {
+                ScrollView {
+                    VStack(alignment:.leading,spacing:18) {
+                        TeamMenu().font(.subheadline)
+                        HStack {
+                            Image(systemName:"square.stack.3d.up.fill").foregroundStyle(mint).frame(width:28)
+                            Text("主 Agent").font(.subheadline.bold())
+                            Spacer()
+                            Text(app.workers.contains(where:{ $0.phase == .running }) ? "等待分析" : app.busy ? "处理中" : "就绪")
+                                .font(.caption).foregroundStyle(muted)
+                        }
+                        Text("主 Agent 汇总结果、修改文件并运行测试。辅助 Agent 只能读取和搜索项目。")
+                            .font(.caption).foregroundStyle(muted)
+                        Divider()
+                        if app.workers.isEmpty {
+                            ForEach(WorkerRole.allCases.prefix(app.workerCount)) { role in
+                                HStack { WorkerBadge(role:role); Text(role.title); Spacer(); Text("待开始").foregroundStyle(muted) }
+                                    .font(.subheadline)
+                            }
+                            Text(app.workerCount == 0 ? "在输入框选择协作方式，下一条任务即可开始。" : "将额外调用当前模型，每个辅助 Agent 最多请求 4 次。")
+                                .font(.caption).foregroundStyle(muted)
+                        } else {
+                            ForEach(app.workers) { worker in
+                                VStack(alignment:.leading,spacing:10) {
+                                    HStack {
+                                        WorkerBadge(role:worker.role)
+                                        Text(worker.role.title).font(.subheadline.weight(.medium))
+                                        Spacer()
+                                        switch worker.phase {
+                                        case .running: ProgressView().controlSize(.small)
+                                        case .done: Image(systemName:"checkmark.circle.fill").foregroundStyle(mint)
+                                        case .failed: Image(systemName:"exclamationmark.circle").foregroundStyle(.orange)
+                                        }
+                                    }
+                                    Text(worker.text).font(.callout).lineSpacing(3).textSelection(.enabled)
+                                }
+                                Divider()
+                            }
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading).padding(16)
+                }
+            } else { ChangeList() }
+        }.background(Color(white:0.105))
+    }
+}
+
+struct ChangeList: View {
+    @EnvironmentObject var app: Session
+    var body: some View {
+        if app.changes.isEmpty {
+            VStack(spacing:15) {
+                Image(systemName:"arrow.triangle.branch").font(.largeTitle).foregroundStyle(muted)
+                Text(app.folder == nil ? "请先打开项目" : "查看本地 Git 差异").font(.headline)
+                Button("读取工作树") { app.local("git") }.buttonStyle(.bordered)
+                    .disabled(app.folder == nil || app.busy)
+            }.frame(maxWidth:.infinity,maxHeight:.infinity)
+        } else {
+            ScrollView {
+                LazyVStack(alignment:.leading,spacing:0) {
+                    ForEach(Array(app.changes.components(separatedBy:"\n").enumerated()),id:\.offset) { _,line in
+                        let file = line.hasPrefix("diff --git") || line.hasPrefix("##")
+                        let added = line.hasPrefix("+")
+                        let deleted = line.hasPrefix("-")
+                        let color: Color = added ? mint : deleted ? .red : line.hasPrefix("@@") ? .cyan : .primary
+                        Text(line).font(.caption.monospaced()).textSelection(.enabled)
+                            .foregroundStyle(color).padding(.vertical,file ? 10 : 3)
+                            .padding(.horizontal,12).frame(maxWidth:.infinity,alignment:.leading)
+                            .background(file ? surface : (added || deleted ? color.opacity(0.115) : .clear))
+                    }
+                }
+            }
+        }
+    }
+}

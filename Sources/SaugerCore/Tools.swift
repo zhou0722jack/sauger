@@ -86,6 +86,8 @@ struct Review: Identifiable {
 }
 
 enum Activity {
+    case worker(WorkerUpdate)
+    case checkpoint([Object])
     case context(String,Int)
     case usage(TokenUsage)
     case delta(String)
@@ -101,6 +103,8 @@ struct LocalTools {
     let emit: (Activity) -> Void
     // Read again on every decision, including the staged-diff check inside a command.
     var fullAccess: () async -> Bool = { false }
+    var readOnly = false
+    static let workerTools: Set<String> = ["list_files","read_file","search_text","curr_time"]
 
     private func approve(_ title: String, _ detail: String) async -> Bool {
         guard !Task.isCancelled else { return false }
@@ -118,6 +122,7 @@ struct LocalTools {
     }
 
     func run(_ name: String, _ args: Object) async throws -> Any {
+        guard !readOnly || Self.workerTools.contains(name) else { throw Failure("协作 Agent 仅可读取和搜索") }
         func str(_ key: String) -> String { args[key] as? String ?? "" }
         func number(_ key: String, _ fallback: Int) -> Int { args[key] as? Int ?? fallback }
         let path = str("path")
