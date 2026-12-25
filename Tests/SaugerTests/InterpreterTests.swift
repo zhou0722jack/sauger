@@ -46,7 +46,7 @@ final class InterpreterTests: XCTestCase {
 
     func testUnsupportedAndUnsafe() async throws {
         let shell = Shell()
-        for cmd in ["cat ../x","cat .git/config","echo hello > .env","rm -rf .","echo $(foo)","x |","echo 'x","echo hi > ../outside","bash -c 'echo hi'","python --version","echo hello &"] {
+        for cmd in ["cat ../x","cat .git/config","echo hello > .env","rm -rf .","echo $(foo)","x |","echo 'x","echo hi > ../outside","bash --unsupported","python --version","echo hello &"] {
             let r = try await shell.start(cmd,cwd:root)
             XCTAssertNotEqual(r.exitCode,0,cmd)
             XCTAssertFalse(r.output.isEmpty,cmd)

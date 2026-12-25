@@ -29,23 +29,31 @@ import (
 // WASI receives a new in-memory snapshot per run. Never mount the app's
 // container or forward the device environment, credentials or network.
 type Request struct {
-	Language string
-	Entry    string
-	Sources  []string
-	Files    map[string]string
-	Args     []string
-	Stdin    string
+	Language    string
+	Entry       string
+	Sources     []string
+	Files       map[string]string
+	Args        []string
+	Stdin       string
+	Interactive bool
+	Writable    bool
+	BuildOnly   bool
+	console     *console
 }
 
 type Result struct {
-	Code   int
-	Output string
+	Code    int
+	Output  string
+	Changes map[string]string `json:",omitempty"`
 }
 
 type capture struct {
 	bytes.Buffer
-	stop      context.CancelFunc
-	truncated bool
+	stop        context.CancelFunc
+	truncated   bool
+	console     *console
+	writes      *overlay
+	interactive bool
 }
 
 func (s *capture) Write(b []byte) (int, error) {
@@ -56,14 +64,18 @@ func (s *capture) Write(b []byte) (int, error) {
 		s.stop()
 	}
 	_, err := s.Buffer.Write(b)
+	if s.console != nil {
+		s.console.append(b)
+	}
 	return n, err
 }
 
-// Provide a small writable overlay only for compiler intermediates.
+// Only the trusted compiler has direct access to intermediate object files.
 type files struct {
 	*sysfs.AdaptFS
 	data    fstest.MapFS
 	scratch bool
+	writes  *overlay
 }
 
 func (f *files) OpenFile(p string, flags sys.Oflag, mode fs.FileMode) (sys.File, sys.Errno) {
@@ -76,13 +88,20 @@ func (f *files) OpenFile(p string, flags sys.Oflag, mode fs.FileMode) (sys.File,
 		}
 		return &identified{file, inode(p)}, 0
 	}
-	if !f.scratch || (key != "program.o" && key != "program.wasm") {
+	if !f.scratch {
+		if f.writes == nil {
+			return nil, sys.EROFS
+		}
+		return f.writes.open(f.data, p, flags)
+	}
+	if !scratchPath(key) {
+
 		return nil, sys.EROFS
 	}
 	if f.data[key] == nil || flags&sys.O_TRUNC != 0 {
 		f.data[key] = &fstest.MapFile{Mode: 0600}
 	}
-	return &writer{data: f.data[key]}, 0
+	return &writer{data: f.data[key], key: key, writable: true, readable: true}, 0
 }
 
 // Clang uses (device, inode) to deduplicate include directories.
@@ -112,35 +131,52 @@ func (f *files) Lstat(p string) (wsys.Stat_t, sys.Errno) { return f.Stat(p) }
 
 type writer struct {
 	sys.UnimplementedFile
-	data *fstest.MapFile
-	pos  int64
+	data                           *fstest.MapFile
+	pos                            int64
+	key                            string
+	writes                         *overlay
+	writable, readable, appendMode bool
 }
 
 func (w *writer) Stat() (wsys.Stat_t, sys.Errno) {
-	return wsys.Stat_t{Mode: 0600, Size: int64(len(w.data.Data)), Nlink: 1}, 0
+	return wsys.Stat_t{Mode: 0600, Size: int64(len(w.data.Data)), Nlink: 1, Ino: inode(w.key)}, 0
 }
 func (w *writer) Seek(off int64, whence int) (int64, sys.Errno) {
+	if whence < 0 || whence > 2 {
+		return 0, sys.EINVAL
+	}
 	if whence == 1 {
 		off += w.pos
 	} else if whence == 2 {
 		off += int64(len(w.data.Data))
 	}
-	if off < 0 || off > 16<<20 {
+	if off < 0 || off > w.limit() {
 		return 0, sys.EINVAL
 	}
 	w.pos = off
 	return off, 0
 }
 func (w *writer) Pwrite(b []byte, off int64) (int, sys.Errno) {
-	if off < 0 || off > 16<<20 || len(b) > (16<<20)-int(off) {
+	if !w.writable {
+		return 0, sys.EBADF
+	}
+	if off < 0 || off > w.limit() || len(b) > int(w.limit()-off) {
 		return 0, sys.EINVAL
 	}
-	if extra := int(off) + len(b) - len(w.data.Data); extra > 0 {
-		w.data.Data = append(w.data.Data, make([]byte, extra)...)
+	if len(b) == 0 {
+		return 0, 0
+	}
+	if end := off + int64(len(b)); end > int64(len(w.data.Data)) {
+		if err := w.Truncate(end); err != 0 {
+			return 0, err
+		}
 	}
 	return copy(w.data.Data[off:], b), 0
 }
 func (w *writer) Write(b []byte) (int, sys.Errno) {
+	if w.appendMode {
+		w.pos = int64(len(w.data.Data))
+	}
 	n, err := w.Pwrite(b, w.pos)
 	w.pos += int64(n)
 	return n, err
@@ -167,6 +203,9 @@ func unpack(base fs.FS, file string, data fstest.MapFS) error {
 			return err
 		}
 		key := strings.TrimSuffix(strings.TrimPrefix(h.Name, "./"), "/")
+		if key == "" || key == "." {
+			continue
+		}
 		if !fs.ValidPath(key) {
 			return fmt.Errorf("invalid runtime asset %s", key)
 		}
@@ -207,6 +246,18 @@ func imports(ctx context.Context, r wazero.Runtime, m wazero.CompiledModule) err
 		if strings.HasPrefix(name, "sock_") {
 			b.NewFunctionBuilder().WithGoModuleFunction(api.GoModuleFunc(func(_ context.Context, _ api.Module, stack []uint64) {
 				stack[0] = 52 // WASI ENOSYS
+			}), d.ParamTypes(), d.ResultTypes()).Export(name)
+		} else if module == "wasi_unstable" && name == "fd_prestat_dir_name" {
+			// The v0 libc supplied with Clang requires distinct '/' and '.'
+			// preopens. wazero normalizes both to the same key, so the second
+			// one-byte alias below is presented as '.' to the legacy client.
+			fn := defs[name].GoFunction().(api.GoModuleFunction)
+			b.NewFunctionBuilder().WithGoModuleFunction(api.GoModuleFunc(func(c context.Context, mod api.Module, stack []uint64) {
+				fd, addr := stack[0], uint32(stack[1])
+				fn.Call(c, mod, stack)
+				if fd == 4 && stack[0] == 0 && stack[2] == 1 {
+					mod.Memory().WriteByte(addr, '.')
+				}
 			}), d.ParamTypes(), d.ResultTypes()).Export(name)
 		} else if module == "wasi_unstable" && (name == "fd_seek" || name == "fd_filestat_get" || name == "path_filestat_get") {
 			fn := defs[name].GoFunction().(api.GoModuleFunction)
@@ -249,7 +300,11 @@ func execute(ctx context.Context, binary []byte, data fstest.MapFS, args []strin
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	config := wazero.NewRuntimeConfigInterpreter().WithMemoryLimitPages(3072).WithCloseOnContextDone(true)
+	pages := uint32(3072)
+	if args[0] == "swift-frontend" || args[0] == "wasm-ld" || args[0] == "miri" {
+		pages = 8192
+	}
+	config := wazero.NewRuntimeConfigInterpreter().WithMemoryLimitPages(pages).WithCloseOnContextDone(true)
 	r := wazero.NewRuntimeWithConfig(ctx, config)
 	defer r.Close(context.Background())
 	m, err := r.CompileModule(ctx, binary)
@@ -260,10 +315,18 @@ func execute(ctx context.Context, binary []byte, data fstest.MapFS, args []strin
 		return err
 	}
 	fsys := &files{AdaptFS: &sysfs.AdaptFS{FS: data}, data: data, scratch: compiler}
+	var in io.Reader = strings.NewReader("")
+	if !compiler {
+		fsys.writes = out.writes
+		in = out.reader(ctx, stdin)
+	}
 	fc := wazero.NewFSConfig().(sysfs.FSConfig).WithSysFSMount(fsys, "/")
-	cfg := wazero.NewModuleConfig().WithFSConfig(fc).WithArgs(args...).WithStdin(strings.NewReader(stdin)).
-		WithStdout(out).WithStderr(out).WithEnv("PYTHONHOME", "/usr/local").WithEnv("PYTHONPATH", "/").
-		WithEnv("PYTHONDONTWRITEBYTECODE", "1").WithEnv("PYTHONUTF8", "1").WithEnv("PWD", "/").
+	if args[0] == "program" {
+		fc = fc.(sysfs.FSConfig).WithSysFSMount(fsys, "x")
+	}
+	cfg := wazero.NewModuleConfig().WithFSConfig(fc).WithArgs(args...).WithStdin(in).
+		WithStdout(out).WithStderr(out).WithEnv("PYTHONHOME", "/usr/local").WithEnv("PYTHONPATH", "/:/.sauger-lib").
+		WithEnv("PYTHONDONTWRITEBYTECODE", "1").WithEnv("PYTHONUTF8", "1").WithEnv("PYTHONUNBUFFERED", "1").WithEnv("PWD", "/").
 		WithSysWalltime().WithSysNanotime()
 	_, err = r.InstantiateModule(ctx, m, cfg)
 	return err
@@ -311,7 +374,7 @@ func run(ctx context.Context, base fs.FS, req Request, out *capture) error {
 		module, _ := json.Marshal(entry)
 		args, _ := json.Marshal(append([]string{entry}, req.Args...))
 		stdin, _ := json.Marshal(req.Stdin)
-		prelude := "globalThis.scriptArgs=" + string(args) + ";globalThis.stdin=" + string(stdin) + ";" +
+		prelude := "import * as std from 'std';globalThis.readline=globalThis.prompt=(p='')=>{std.out.puts(String(p));std.out.flush();return std.in.getline()};globalThis.scriptArgs=" + string(args) + ";globalThis.stdin=" + string(stdin) + ";" +
 			"console.assert=(condition,...msg)=>{if(!condition)throw Error(msg.join(' ')||'Assertion failed')};"
 		data[".sauger-prelude.js"] = &fstest.MapFile{Data: []byte(prelude)}
 		data[".sauger-entry.js"] = &fstest.MapFile{Data: []byte("import '/.sauger-prelude.js'; import " + string(module) + "; console.log('" + marker + "');")}
@@ -375,9 +438,12 @@ func run(ctx context.Context, base fs.FS, req Request, out *capture) error {
 		if program == nil {
 			return fmt.Errorf("linker did not write output")
 		}
+		if req.BuildOnly {
+			return nil
+		}
 		return execute(ctx, program.Data, data, append([]string{"program"}, req.Args...), req.Stdin, out, false)
 	default:
-		return fmt.Errorf("unsupported language")
+		return runExtra(ctx, base, req, out, data)
 	}
 }
 
@@ -388,18 +454,21 @@ func evaluate(ctx context.Context, base fs.FS, req Request, timeout time.Duratio
 	case slot <- struct{}{}:
 		defer func() { debug.FreeOSMemory(); <-slot }()
 	case <-ctx.Done():
-		return Result{130, "cancelled\n"}
+		return Result{Code: 130, Output: "cancelled\n"}
 	}
 	debug.SetMemoryLimit(950 << 20)
 	runtime.GOMAXPROCS(2)
 	defer func() {
 		if e := recover(); e != nil {
-			result = Result{125, fmt.Sprintf("runtime error: %v\n", e)}
+			result = Result{Code: 125, Output: fmt.Sprintf("runtime error: %v\n", e)}
 		}
 	}()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	out := &capture{stop: cancel}
+	out := &capture{stop: cancel, console: req.console, interactive: req.Interactive}
+	if req.Writable {
+		out.writes = newOverlay()
+	}
 	err := run(ctx, base, req, out)
 	result.Output = out.String()
 	var exit *wsys.ExitError
@@ -418,6 +487,15 @@ func evaluate(ctx context.Context, base fs.FS, req Request, timeout time.Duratio
 	case err != nil:
 		result.Code = 125
 		result.Output += "\n" + err.Error() + "\n"
+	}
+	if result.Code == 0 && out.writes != nil {
+		changed, err := out.writes.changes(req.Files)
+		if err != nil {
+			result.Code = 125
+			result.Output += "\n" + err.Error() + "\n"
+		} else {
+			result.Changes = changed
+		}
 	}
 	return
 }

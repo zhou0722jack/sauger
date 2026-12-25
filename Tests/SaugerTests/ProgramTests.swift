@@ -32,6 +32,29 @@ final class ProgramTests: XCTestCase {
     }
 
     #if SAUGER_WASI
+    func testLiveInputAndReviewedWriteback() async throws {
+        let ws = try Workspace(root)
+        let code = "name = input('Name? ')\nwith open('out.txt', 'w') as f: f.write(name)\nprint('ready')\n"
+        try code.write(to:ws.url("main.py"),atomically:true,encoding:.utf8)
+        let shell = Shell(root:root)
+        for approve in [false,true] {
+            var result = try await shell.start("run main.py",cwd:root,wait:20000) { detail in
+                detail.contains("out.txt") && approve
+            }
+            while result.sessionID != nil && !result.waiting {
+                result = try await shell.poll(XCTUnwrap(result.sessionID),chars:"",wait:10000)
+            }
+            XCTAssertTrue(result.waiting,result.text)
+            XCTAssertTrue(result.output.contains("Name?"),result.text)
+            result = try await shell.poll(XCTUnwrap(result.sessionID),chars:"Sauger\n",wait:10000)
+            while let id = result.sessionID { result = try await shell.poll(id,chars:"",wait:10000) }
+            XCTAssertEqual(result.exitCode,approve ? 0 : 1,result.text)
+            if approve { XCTAssertEqual(try ws.read("out.txt"),"Sauger") }
+            else { XCTAssertThrowsError(try ws.read("out.txt")) }
+        }
+        await shell.stopAll()
+    }
+
     private func execute(_ cmd: String, shell: Shell) async throws -> ShellResult {
         var reply = try await shell.start(cmd,cwd:root,wait:10000)
         while let id = reply.sessionID { reply = try await shell.poll(id,chars:"",wait:30000) }

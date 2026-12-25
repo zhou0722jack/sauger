@@ -35,7 +35,7 @@ enum Tools {
             function("view_image","Inspect a local PNG or JPEG.",["path":"string"]),
             customPatch ? ["type":"custom","name":"apply_patch","description":patch,"format":["type":"text"]] :
                 function("apply_patch",patch,["patch":"string"]),
-            function("exec_command","Run in-process commands, never Bash or external programs. Supports run main.py, run main.js, run main.c lib.c, run main.cpp (up to eight same-language sources, -- before runtime args), python -c, js -e, python -m unittest discover. WASI has a read-only snapshot of the relative workdir. Use a pipe or < for program stdin. No network, pip, Node or PTY. Builtins: pwd cd ls cat grep (literal) echo printf head tail wc sort uniq mkdir touch cp mv rm git (status/diff/log/branch/add/commit) true false exit sleep help. Text pipelines, &&, ||, ;, <, >, >> and read NAME. Use yield_time_ms=30000. If session_id is returned, poll write_stdin with empty chars until exit_code before reporting success. Fix errors with apply_patch then rerun.",
+            function("exec_command","Use Sauger in-app commands. run file.py|.js|.cjs|.go|.rs|.swift|.m|.mm, run main.c lib.c, run main.cpp (up to eight same-language sources), python -c, js -e, python -m unittest discover, node (QuickJS CommonJS subset). make, cmake, ctest support simple C/C++ targets. sh and bash are subsets. Supports pwd cd ls cat find grep sed awk echo printf read head tail wc sort uniq mkdir touch cp mv rm git help, globbing, pipes, && || ; < > >>. Static public URLs only for restricted curl; pip and npm install pure packages by explicit name/version only. No native child process, system SDK or PTY. Programs see project text snapshots; UTF-8 writes require approval after success. Poll session_id via write_stdin until exit_code; supply a line for waiting_for_input, or Ctrl-D for EOF. Prefer yield_time_ms=30000. Never claim tests passed without a final result.",
                      ["cmd":"string","workdir":"string","yield_time_ms":"integer","tty":"boolean","max_output_tokens":"integer"],
                      optional:["workdir","yield_time_ms","tty","max_output_tokens"]),
             function("write_stdin","Write characters to a running session. Empty chars polls output.",
@@ -165,9 +165,9 @@ struct LocalTools {
         case "exec_command":
             let relative = args["workdir"] as? String ?? "."
             let cwd = try workspace.url(relative)
-            try await ask("运行内置命令 · \(relative)",str("cmd") + "\n\n项目程序可读取当前目录的源码与文本快照。文件命令、暂存和提交会修改项目，输出将发送到当前中转站。")
+            try await ask("运行内置命令 · \(relative)",str("cmd") + "\n\n程序可读当前目录文本，文件和 Git 操作可能修改项目。curl 和安装依赖会联网，工具输出将发往中转站。")
             let result = try await shell.start(str("cmd"),cwd:cwd,tty:args["tty"] as? Bool ?? false,wait:wait) { diff in
-                await approve("确认提交全部已暂存更改",diff)
+                await approve(diff.hasPrefix("程序写入") ? "将程序输出写入项目？" : "确认提交全部已暂存更改",diff)
             }
             return result.text
         case "write_stdin":

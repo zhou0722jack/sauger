@@ -5,14 +5,51 @@ import Foundation
 struct CommandLine {
     struct Word {
         var pieces: [(String, Bool)] = []
+        var glob = false
+        var quoted = false
+        var constant: String? {
+            guard !pieces.contains(where: { $0.1 }) else { return nil }
+            return pieces.map(\.0).joined()
+        }
         func expand(_ vars: [String:String]) throws -> String {
             var result = ""
             for (part, variable) in pieces {
-                let text = variable ? vars[part, default:""] : part
+                let text: String
+                if variable && part.hasPrefix("(") {
+                    text = try Self.arithmetic(String(part.dropFirst()),vars)
+                } else { text = variable ? vars[part, default:""] : part }
                 guard result.utf8.count + text.utf8.count <= 65536 else { throw Failure("参数过长") }
                 result += text
             }
             return result
+        }
+
+        // Only simple integer operands are evaluated; no variable value is
+        // parsed as shell source, arithmetic or another variable reference.
+        private static func arithmetic(_ raw: String,_ vars:[String:String]) throws -> String {
+            func integer(_ operand:String) throws -> Int {
+                let name = operand.trimmingCharacters(in:.whitespaces)
+                if let number = Int(name) { return number }
+                let key = name.hasPrefix("$") ? String(name.dropFirst()) : name
+                guard !key.isEmpty,key.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }),
+                      let number = Int(vars[key] ?? "0") else { throw Failure("需要整数操作数") }
+                return number
+            }
+            let source = raw.trimmingCharacters(in:.whitespaces)
+            guard let op = source.dropFirst().firstIndex(where:{ "+-*/%".contains($0) }) else {
+                return try String(integer(source))
+            }
+            let x = try integer(String(source[..<op])), y = try integer(String(source[source.index(after:op)...]))
+            let value: (partialValue: Int,overflow:Bool)
+            switch source[op] {
+            case "+": value = x.addingReportingOverflow(y)
+            case "-": value = x.subtractingReportingOverflow(y)
+            case "*": value = x.multipliedReportingOverflow(by:y)
+            case "/": value = x.dividedReportingOverflow(by:y)
+            default: value = x.remainderReportingOverflow(dividingBy:y)
+            }
+            guard !value.overflow else { throw Failure("整数溢出或除以零") }
+            return String(value.partialValue)
         }
     }
     struct Step {
@@ -32,9 +69,28 @@ struct CommandLine {
 
     let steps: [Step]
 
-    init(_ text: String) throws {
+    init(_ text: String, scriptBody: Bool = false) throws {
         guard !text.contains("\0"), text.utf8.count <= 65536 else { throw Failure("无效命令或超出 64 KiB") }
         let tokens = try Self.lex(text)
+        var startOfStatement = true, structured = false
+        for token in tokens {
+            switch token {
+            case .op(let op): startOfStatement = [";","\n","&&","||"].contains(op)
+            case .word(let word):
+                if startOfStatement && !word.quoted && ["if","for","while","until","set"].contains(word.constant ?? "") {
+                    structured = true
+                }
+                startOfStatement = false
+            }
+        }
+        if !scriptBody && structured {
+            // Reparse structured statements in the script evaluator. The source
+            // is carried as a literal; variable values can never introduce syntax.
+            var synthetic = Command()
+            synthetic.words = ["sh","-c",text].map { Word(pieces:[($0,false)],quoted:true) }
+            steps = [Step(gate:";",pipeline:[synthetic])]
+            return
+        }
         var all = [Step](), pipeline = [Command]()
         var gate = ";", cmd = Command(), redir = ""
         for token in tokens {
@@ -100,6 +156,7 @@ struct CommandLine {
             if c == quote { quote = nil; continue }
             if quote == "'" { literal.append(c); continue }
             if c == "\\" {
+                word.quoted = true
                 guard i < chars.count else { throw Failure("转义不完整") }
                 let next = chars[i]
                 if quote == "\"" && !"\"\\$\n".contains(next) { literal.append("\\") }
@@ -108,21 +165,44 @@ struct CommandLine {
                 continue
             }
             if c == "$" {
-                guard i < chars.count, chars[i] != "(", chars[i] != "{" else { throw Failure("只支持 $变量名 和 $?") }
+                if i+1 < chars.count, chars[i] == "(", chars[i+1] == "(" {
+                    let start = i+2
+                    guard let end = chars[start...].firstIndex(of:")"),end+1 < chars.count,chars[end+1] == ")" else {
+                        throw Failure("算术表达式未闭合")
+                    }
+                    flushText()
+                    word.pieces.append(("(" + String(chars[start..<end]),true))
+                    active = true
+                    i = end+2
+                    continue
+                }
+                if i == chars.count || chars[i].isWhitespace || chars[i] == "\"" {
+                    literal.append(c)
+                    active = true
+                    continue
+                }
+                guard chars[i] != "(" else { throw Failure("不支持命令替换") }
+                let braces = chars[i] == "{"
+                if braces { i += 1 }
+                guard i < chars.count else { throw Failure("变量名不完整") }
                 let start = i
-                if chars[i] == "?" { i += 1 }
+                if "?#@*".contains(chars[i]) || (!braces && chars[i].isNumber) { i += 1 }
                 else {
                     while i < chars.count && (chars[i].isLetter || chars[i].isNumber || chars[i] == "_") { i += 1 }
                 }
                 guard i > start else { throw Failure("无效变量") }
                 flushText()
                 word.pieces.append((String(chars[start..<i]),true))
+                if braces {
+                    guard i < chars.count, chars[i] == "}" else { throw Failure("变量名缺少 }") }
+                    i += 1
+                }
                 active = true
                 continue
             }
             if c == "\u{60}" { throw Failure("不支持命令替换") }
             if quote == nil {
-                if c == "\"" || c == "'" { quote = c; active = true; continue }
+                if c == "\"" || c == "'" { quote = c; active = true; word.quoted = true; continue }
                 if !active && c == "#" {
                     while i < chars.count && chars[i] != "\n" { i += 1 }
                     continue
@@ -139,7 +219,8 @@ struct CommandLine {
                     continue
                 }
                 if c.isWhitespace { flush(); continue }
-                if "(){}*?[]".contains(c) { throw Failure("不支持通配、分组或子命令，字面字符请加引号") }
+                if "*?[".contains(c) { word.glob = true }
+                if "(){}".contains(c) { throw Failure("不支持分组或子命令，字面字符请加引号") }
             }
             literal.append(c)
             active = true

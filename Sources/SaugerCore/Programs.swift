@@ -1,4 +1,7 @@
 import Foundation
+#if os(iOS)
+import os
+#endif
 #if canImport(DeviceShell)
 import DeviceShell
 #endif
@@ -11,13 +14,22 @@ struct ProgramRequest: Codable, Sendable {
     let files: [String:String]
     let args: [String]
     let stdin: String
+    var interactive = false
+    var writable = false
+    var buildOnly = false
 
-    static let sourceTypes = ["py","js","mjs","c","cc","cpp","cxx"]
+    static let sourceTypes = ["py","js","mjs","cjs","c","cc","cpp","cxx","go","rs","swift","m","mm"]
     static let dependencies = Set(sourceTypes + ["h","hpp","hh","inc","json","csv","txt","tsv"])
-    static let commands = ["python","python3","js","qjs","quickjs","run","cc","clang","c++","clang++","test-python"]
+    static let commands = ["python","python3","js","qjs","quickjs","run","cc","clang","c++","clang++","test-python","go","rust","swift","objc","node"]
 
     static func language(for name: String) -> String? {
         switch (name as NSString).pathExtension.lowercased() {
+        case "go": return "go"
+        case "rs": return "rust"
+        case "swift": return "swift"
+        case "m": return "objc"
+        case "mm": return "objcpp"
+        case "cjs": return "node"
         case "py": return "python"
         case "js","mjs": return "js"
         case "c": return "c"
@@ -51,6 +63,10 @@ struct ProgramRequest: Codable, Sendable {
         var values = args
         var language: String
         switch command {
+        case "go":
+            language = "go"
+            if values.first == "run" { values.removeFirst() }
+        case "node","swift","rust","objc": language = command
         case "run": language = values.first.flatMap { Self.language(for:$0) } ?? ""
         case "python","python3": language = "python"
         case "js","qjs","quickjs": language = "js"
@@ -71,13 +87,13 @@ struct ProgramRequest: Codable, Sendable {
         } else {
             guard !values.isEmpty, !language.isEmpty else { throw Failure("用法：run main.py | main.js | main.c | main.cpp") }
             let source = values.removeFirst()
-            if (source == "-c" && language == "python") || (source == "-e" && language == "js") {
+            if (source == "-c" && language == "python") || (source == "-e" && ["node","js"].contains(language)) {
                 guard !values.isEmpty else { throw Failure("缺少代码") }
                 inline = values.removeFirst()
                 entry = language == "python" ? ".sauger-inline.py" : ".sauger-inline.js"
             } else {
                 let key = try state.path(source)
-                guard !source.hasPrefix("-"),Self.language(for:key) == language,
+                guard !source.hasPrefix("-"),(Self.language(for:key) == language || (language == "node" && key.hasSuffix(".js"))),
                       state.folder == "." || key.hasPrefix(state.folder+"/") else {
                     throw Failure("请指定当前工作目录内对应语言的入口文件。C/C++ 将直接编译运行，不支持 -o 等编译参数。")
                 }
@@ -99,24 +115,36 @@ struct ProgramRequest: Codable, Sendable {
         }
         guard values.count <= 128, (input?.utf8.count ?? 0) <= 1048576 else { throw Failure("参数或标准输入过长") }
         var files = try snapshot(state.workspace,folder:state.folder)
+        try Packages.inject(language:language,workspace:state.workspace,folder:state.folder,files:&files)
         if let inline { files[entry] = inline }
         guard language == "unittest" || files[entry] != nil else { throw Failure("找不到入口文件 \(entry)") }
         guard sources.allSatisfy({ files[$0] != nil }) else { throw Failure("缺少编译所需的源码文件") }
-        return Self(language:language,entry:entry,sources:sources,files:files,args:values,stdin:input ?? "")
+        return Self(language:language,entry:entry,sources:sources,files:files,args:values,stdin:input ?? "",interactive:input == nil && language != "unittest")
     }
 
-    static func runFile(folder: URL, entry: String, tests: Bool, stdin: String) async throws -> CommandOutput {
-        let state = CommandState(workspace:try Workspace(folder),folder:".",author:GitAuthor())
-        let request = try prepare(tests ? "test-python" : "run",args:tests ? [] : [entry],state:state,input:stdin)
-        return try await request.execute()
-    }
+    struct Response: Decodable { let Code: Int32; let Output: String; let Changes: [String:String]? }
 
-    func execute() async throws -> CommandOutput {
+    func perform(io:ProgramIO?) async throws -> Response {
         #if SAUGER_WASI
         try Task.checkCancellation()
+        #if os(iOS) && !targetEnvironment(simulator)
+        let reserve: Int
+        switch language {
+        case "swift": reserve = 4400
+        case "objc","objcpp","rust","go": reserve = 2050
+        case "cpp","c": reserve = 1350
+        case "python","unittest": reserve = 680
+        default: reserve = 180
+        }
+        let available = os_proc_available_memory() / 1_048_576
+        guard available == 0 || available >= reserve else {
+            throw Failure("当前应用可用内存约 \(available) MiB。此运行环境预计需要 \(reserve) MiB，已暂停启动。")
+        }
+        #endif
         let payload = String(decoding:try JSONEncoder().encode(self),as:UTF8.self)
-        let timeout: Int32 = ["c","cpp"].contains(language) ? 180 : 90
+        let timeout: Int32 = ["python","unittest","js","node"].contains(language) ? 90 : 180
         let id = sg_runtime_begin()
+        await io?.start(id)
         let result: Data = try await withTaskCancellationHandler(operation:{
             try await withCheckedThrowingContinuation { continuation in
                 DispatchQueue.global(qos:.userInitiated).async {
@@ -130,9 +158,7 @@ struct ProgramRequest: Codable, Sendable {
             }
         },onCancel:{ sg_runtime_cancel(id) })
         try Task.checkCancellation()
-        struct Response: Decodable { let Code: Int32; let Output: String }
-        let response = try JSONDecoder().decode(Response.self,from:result)
-        return CommandOutput(response.Output,response.Code)
+        return try JSONDecoder().decode(Response.self,from:result)
         #else
         throw Failure("当前构建没有链接 WASI 解释器")
         #endif

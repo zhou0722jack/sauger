@@ -43,7 +43,7 @@ struct Console: View {
                         .accessibilityIdentifier("terminal-input")
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .onSubmit { run() }
-                    if sessionID != nil { Button("轮询") { run(poll:true) }.disabled(task != nil) }
+                    if sessionID != nil { Button("EOF") { text = "\u{4}"; run() }.disabled(task != nil); Button("轮询") { run(poll:true) }.disabled(task != nil) }
                     Button("执行",systemImage:"return") { run() }.labelStyle(.iconOnly).disabled(task != nil)
                         .accessibilityIdentifier("terminal-run")
                 }.font(.body.monospaced()).padding()
@@ -64,7 +64,7 @@ struct Console: View {
                     ScrollView {
                         Text(review ?? "").font(.callout.monospaced()).textSelection(.enabled)
                             .frame(maxWidth:.infinity,alignment:.leading).padding()
-                    }.navigationTitle("提交全部已暂存更改？").navigationBarTitleDisplayMode(.inline)
+                    }.navigationTitle("确认本次更改？").navigationBarTitleDisplayMode(.inline)
                         .toolbar {
                             ToolbarItem(placement:.cancellationAction) { Button("取消") { decide(false) } }
                             ToolbarItem(placement:.confirmationAction) { Button("确认提交") { decide(true) } }
@@ -100,7 +100,7 @@ struct Console: View {
             do {
                 var result: ShellResult
                 if let id = sessionID {
-                    result = try await shell.poll(id,chars:poll ? "" : line+"\n",wait:800)
+                    result = try await shell.poll(id,chars:poll ? "" : (line == "\u{4}" ? line : line+"\n"),wait:800)
                 } else {
                     result = try await shell.start(line,cwd:folder,tty:true,wait:800) { changes in
                         await confirm(changes)
@@ -108,7 +108,7 @@ struct Console: View {
                 }
                 if let cmd = line.split(whereSeparator:\.isWhitespace).first,
                    sessionID == nil, ProgramRequest.commands.contains(String(cmd)) {
-                    while let id = result.sessionID {
+                    while let id = result.sessionID, !result.waiting {
                         try Task.checkCancellation()
                         transcript += result.output
                         result = try await shell.poll(id,chars:"",wait:500)

@@ -5,10 +5,11 @@ struct ShellResult {
     let exitCode: Int32?
     let output: String
     let truncated: Bool
+    var waiting = false
 
     var text: String {
         let label = sessionID.map { "session_id=\($0)" } ?? "exit_code=\(exitCode ?? -1)"
-        return label + (truncated ? " [输出已截断]" : "") + "\n" + output
+        return label + (truncated ? " [输出已截断]" : "") + "\n" + (waiting ? "[waiting_for_input]\n" : "") + output
     }
 }
 
@@ -70,13 +71,14 @@ private actor CommandIO {
     func snapshot(_ id: Int, _ expired: Bool) -> ShellResult? {
         guard expired || code != nil || reader != nil else { return nil }
         defer { output = ""; truncated = false }
-        return ShellResult(sessionID:code == nil ? id : nil,exitCode:code,output:output,truncated:truncated)
+        return ShellResult(sessionID:code == nil ? id : nil,exitCode:code,output:output,truncated:truncated,waiting:reader != nil)
     }
 }
 
 actor Shell {
     private struct Job {
         let io: CommandIO
+        let program: ProgramIO
         let task: Task<Void,Never>
     }
     private var jobs = [Int:Job]()
@@ -92,7 +94,7 @@ actor Shell {
     }
 
     func start(_ command: String, cwd: URL, tty: Bool = false, wait: Int = 1000,
-               confirm: ((String) async -> Bool)? = nil) async throws -> ShellResult {
+               stdin: String? = nil, confirm: ((String) async -> Bool)? = nil) async throws -> ShellResult {
         try Task.checkCancellation()
         guard enabled else { throw Failure("未启用本地命令") }
         guard jobs.count < 4 else { throw Failure("已达到四个会话上限") }
@@ -125,16 +127,19 @@ actor Shell {
         counter += 1
         let id = counter
         let io = CommandIO()
+        let program = ProgramIO(confirm:confirm)
+        state.programIO = program
         let job = Task {
             var code: Int32 = 0
             do {
                 for step in plan.steps {
                     if step.gate == "&&" && code != 0 || step.gate == "||" && code == 0 { continue }
-                    var pipe: String?
+                    var pipe: String? = stdin
                     for (index, cmd) in step.pipeline.enumerated() {
                         try Task.checkCancellation()
                         do {
                             let args = try state.arguments(cmd.words, status:code)
+                            await program.setStreaming(index == step.pipeline.count-1 && cmd.output == nil && ProgramRequest.commands.contains(args.first ?? ""))
                             let incoming = try cmd.input.map { try state.read($0.expand(state.vars)) } ?? pipe
                             let result: CommandOutput
                             if args.first == "read" {
@@ -167,7 +172,7 @@ actor Shell {
                 await io.finish(code)
             } catch { await io.finish(130) }
         }
-        jobs[id] = Job(io:io,task:job)
+        jobs[id] = Job(io:io,program:program,task:job)
         return try await poll(id,chars:"",wait:wait)
     }
 
@@ -180,13 +185,23 @@ actor Shell {
         guard let job = jobs[id] else { throw Failure("会话已结束") }
         do {
             try Task.checkCancellation()
-            if chars == "\u{3}" { job.task.cancel(); await job.io.finish(130) }
-            else { try await job.io.send(chars) }
+            if chars == "\u{3}" {
+                job.task.cancel()
+                await job.program.stop()
+                await job.io.finish(130)
+            } else if !chars.isEmpty {
+                let update = try await job.program.poll(chars)
+                if !update.output.isEmpty { await job.io.append(update.output) }
+                if !update.consumed { try await job.io.send(chars) }
+            }
             let deadline = ContinuousClock.now.advanced(by:.milliseconds(min(30000,max(0,wait))))
             while true {
                 try Task.checkCancellation()
                 guard jobs[id] != nil else { throw CancellationError() }
-                if let result = await job.io.snapshot(id,.now >= deadline) {
+                let update = try await job.program.poll()
+                if !update.output.isEmpty { await job.io.append(update.output) }
+                if var result = await job.io.snapshot(id,.now >= deadline || update.waiting) {
+                    if result.sessionID != nil && update.waiting { result.waiting = true }
                     if result.sessionID == nil { jobs[id] = nil }
                     return result
                 }
@@ -195,6 +210,7 @@ actor Shell {
         } catch {
             jobs[id] = nil
             job.task.cancel()
+            await job.program.stop()
             await job.io.finish(130)
             throw error
         }
@@ -205,6 +221,7 @@ actor Shell {
         jobs.removeAll()
         for job in pending.values {
             job.task.cancel()
+            await job.program.stop()
             await job.io.finish(130)
         }
         for job in pending.values { await job.task.value }

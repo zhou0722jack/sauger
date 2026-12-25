@@ -1,5 +1,4 @@
 import SwiftUI
-import WebKit
 
 struct ProjectRunner: View {
     let folder: URL
@@ -9,6 +8,12 @@ struct ProjectRunner: View {
     @State private var stdin = ""
     @State private var console = ""
     @State private var status: Int32?
+    @State private var waiting = false
+    @State private var response = ""
+    @State private var incoming: String?
+    @State private var review: String?
+    @State private var approval: CheckedContinuation<Bool,Never>?
+    @State private var shell: Shell?
     @State private var running: Task<Void,Never>?
     @State private var start = Date()
     @State private var elapsed: TimeInterval?
@@ -38,19 +43,26 @@ struct ProjectRunner: View {
                         .disabled(running != nil)
                 } header: { Text(folder.lastPathComponent) }
                 footer: {
-                    if entries.isEmpty { Text("请先在此项目中添加 .py、.js、.c、.cpp 或 .html 文件。") }
-                    else if web { Text("静态预览支持本地 HTML 和 CSS，禁用脚本及网络加载。") }
-                    else { Text("使用项目的只读文本快照。输出仅在本机显示。C/C++ 多文件编译请使用项目终端，复杂头文件会增加时间和内存占用。") }
+                    if entries.isEmpty { Text("请先添加 Python、JavaScript、C/C++、Go、Rust、Swift、Objective-C 或 HTML 文件。") }
+                    else if web { Text("预览会运行本地 JavaScript，并加载入口目录下的样式和图片。请只运行可信项目。") }
+                    else { Text("程序使用项目文本快照，成功后可确认保存修改。Swift 和 C++ 编译可能耗时较长并占用较多内存。") }
                 }
 
                 Section {
                     if running != nil {
                         HStack {
                             ProgressView()
-                            Text("执行中")
+                            Text(waiting ? "等待输入" : "执行中")
                             Spacer()
                             Text(start,style:.timer).monospacedDigit()
-                            Button("停止",role:.destructive) { running?.cancel() }
+                            Button("停止",role:.destructive) { stop() }
+                        }
+                        if waiting {
+                            TextField("输入一行",text:$response)
+                                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                                .onSubmit { sendInput(false) }
+                            Button("发送输入") { sendInput(false) }
+                            Button("结束输入（EOF）") { sendInput(true) }
                         }
                     } else if let status {
                         HStack {
@@ -76,12 +88,47 @@ struct ProjectRunner: View {
             }
             .onAppear { refresh() }
             .sheet(item:$preview) { page in
-                NavigationStack {
-                    LocalPreview(page:page).navigationTitle(page.name).navigationBarTitleDisplayMode(.inline)
-                        .toolbar { Button("关闭") { preview = nil } }
-                }
+                WebPreview(folder:folder, initial:page)
             }
-        }.onDisappear { running?.cancel() }
+            .sheet(isPresented:Binding(get:{review != nil},set:{ if !$0 { decide(false) } })) {
+                NavigationStack {
+                    ScrollView {
+                        Text(review ?? "").font(.callout.monospaced()).textSelection(.enabled)
+                            .frame(maxWidth:.infinity,alignment:.leading).padding()
+                    }.navigationTitle("保存程序生成的文件？").navigationBarTitleDisplayMode(.inline)
+                        .toolbar {
+                            ToolbarItem(placement:.cancellationAction) { Button("放弃") { decide(false) } }
+                            ToolbarItem(placement:.confirmationAction) { Button("写入项目") { decide(true) } }
+                        }
+                }.interactiveDismissDisabled()
+            }
+        }.onDisappear { stop() }
+    }
+
+    private func stop() {
+        running?.cancel()
+        decide(false)
+        if let shell { Task { await shell.stopAll() } }
+    }
+
+    private func sendInput(_ eof: Bool) {
+        incoming = eof ? "\u{4}" : response + "\n"
+        response = ""
+        waiting = false
+    }
+
+    private func decide(_ value: Bool) {
+        let pending = approval
+        approval = nil
+        review = nil
+        pending?.resume(returning:value)
+    }
+
+    @MainActor
+    private func confirm(_ changes: String) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        return await withCheckedContinuation { approval = $0; review = changes }
+
     }
 
     private func refresh() {
@@ -104,8 +151,10 @@ struct ProjectRunner: View {
         elapsed = nil
         console = ""
         status = nil
-        running = Task {
-            defer { running = nil; elapsed = Date().timeIntervalSince(start) }
+        incoming = nil
+        response = ""
+        running = Task { @MainActor in
+            defer { running = nil; waiting = false; shell = nil; elapsed = Date().timeIntervalSince(start) }
             do {
                 if web && !tests {
                     preview = try await Task.detached { [folder] in
@@ -113,78 +162,30 @@ struct ProjectRunner: View {
                     }.value
                     return
                 }
-                let result = try await ProgramRequest.runFile(folder:folder,entry:entry,tests:tests,stdin:content)
-                try Task.checkCancellation()
-                status = result.status
-                console = result.text
+                let runtime = Shell(root:folder)
+                shell = runtime
+                let command = tests ? "test-python" : "run '" + entry.replacingOccurrences(of:"'",with:"'\\''") + "'"
+                var result = try await runtime.start(command,cwd:folder,wait:300,
+                    stdin:content.isEmpty ? nil : content) { detail in await confirm(detail) }
+                while true {
+                    try Task.checkCancellation()
+                    console += result.output
+                    if result.truncated { console += "\n[输出已截断]\n" }
+                    guard let id = result.sessionID else { status = result.exitCode; break }
+                    if result.waiting && incoming == nil {
+                        waiting = true
+                        try await Task.sleep(for:.milliseconds(120))
+                    }
+                    let chars = incoming ?? ""
+                    incoming = nil
+                    result = try await runtime.poll(id,chars:chars,wait:250)
+                    waiting = result.waiting
+                }
+                await runtime.stopAll()
             } catch {
                 status = Task.isCancelled ? 130 : 125
                 console = Task.isCancelled ? "已停止" : error.localizedDescription
             }
         }
     }
-}
-
-private struct PreviewPage: Identifiable {
-    let id = UUID()
-    let name: String
-    let url: URL
-    let resources: [String:String]
-
-    init(folder: URL,name: String) throws {
-        self.name = name
-        let files = try ProgramRequest.snapshot(Workspace(folder),types:["html","htm","css"])
-        guard let html = files[name], let base = URL(string:"sauger-preview://project/") else {
-            throw Failure("预览文件不存在")
-        }
-        url = base.appendingPathComponent(name)
-        // Do not grant read access to file:// or to the project's other data.
-        var result = files.filter { $0.key.lowercased().hasSuffix(".css") }
-        result[name] = """
-        <!doctype html><meta charset="utf-8">
-        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline' sauger-preview:; img-src data:; base-uri 'none'; form-action 'none'">
-        <meta name="viewport" content="width=device-width,initial-scale=1">
-        """ + html
-        resources = result
-    }
-}
-
-private struct LocalPreview: UIViewRepresentable {
-    let page: PreviewPage
-
-    final class Content: NSObject, WKURLSchemeHandler, WKNavigationDelegate {
-        let page: PreviewPage
-        init(_ page: PreviewPage) { self.page = page }
-
-        func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
-            guard let url = task.request.url, url.host == "project",
-                  let item = page.resources[String(url.path.dropFirst())] else {
-                task.didFailWithError(URLError(.fileDoesNotExist))
-                return
-            }
-            let data = Data(item.utf8)
-            let mime = url.pathExtension.lowercased() == "css" ? "text/css" : "text/html"
-            task.didReceive(URLResponse(url:url,mimeType:mime,expectedContentLength:data.count,textEncodingName:"utf-8"))
-            task.didReceive(data)
-            task.didFinish()
-        }
-        func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
-        func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
-                     decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
-            decisionHandler(action.request.url == page.url && action.targetFrame?.isMainFrame == true ? .allow : .cancel)
-        }
-    }
-
-    func makeCoordinator() -> Content { Content(page) }
-    func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        config.defaultWebpagePreferences.allowsContentJavaScript = false
-        config.websiteDataStore = .nonPersistent()
-        config.setURLSchemeHandler(context.coordinator,forURLScheme:"sauger-preview")
-        let view = WKWebView(frame:.zero,configuration:config)
-        view.navigationDelegate = context.coordinator
-        view.load(URLRequest(url:page.url))
-        return view
-    }
-    func updateUIView(_ view: WKWebView,context: Context) {}
 }

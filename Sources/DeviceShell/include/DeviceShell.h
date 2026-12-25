@@ -7,3 +7,6 @@ char *sg_runtime_execute(unsigned long long id, const char *request, int seconds
 void sg_runtime_free(char *result);
 int sg_git_action(const char *path, const char *op, const char *arg,
                   const char *name, const char *email, char *text, size_t capacity);
+int sg_runtime_input(unsigned long long id, const char *text);
+char *sg_runtime_poll(unsigned long long id);
+char *sg_package_unpack(const char *kind, const char *digest, const void *data, int length);

@@ -51,6 +51,7 @@ extension CommandState {
             var recursive = false
             func collect(_ key: String) throws {
                 try Task.checkCancellation()
+                if key == Packages.lockName { return }
                 visited += 1
                 guard visited <= 3000, paths.count <= 1024, !key.contains("\n"), !key.contains("\r") else {
                     throw Failure("路径无效或文件过多")

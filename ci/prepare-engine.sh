@@ -2,8 +2,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 python3 ci/prepare-languages.py
+python3 ci/extra-languages.py
 base="$PWD/.vendor"
 cd Engine
+(
+  cd gorunner
+  go mod download
+  go mod verify
+  cp "$(go list -m -f '{{.Dir}}' github.com/traefik/yaegi)/LICENSE" "$base/engine-licenses/yaegi.txt"
+  GOOS=wasip1 GOARCH=wasm CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../assets/go.wasm .
+)
 go mod download
 go mod verify
 cp "$(go env GOROOT)/LICENSE" "$base/engine-licenses/go.txt"

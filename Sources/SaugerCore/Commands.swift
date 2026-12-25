@@ -17,35 +17,62 @@ struct CommandState {
     let author: GitAuthor
     var approvedDiff: String?
     var vars = [String:String]()
+    var programIO: ProgramIO? = nil
+    var scriptDepth = 0
+    var allowance: ScriptAllowance?
+    var scriptArgs: [String] = []
+    private(set) var staticCurl = false
+    private(set) var staticPackageCommand = false
     private let fm = FileManager.default
 
     static let help = """
     Sauger · 单进程命令
     pwd  cd  ls [-la]  cat  echo [-n]  printf  read [-r] NAME
-    grep [-inrFqv]  head/tail [-n N]  wc [-lwc]  sort  uniq
+    grep [-EinrFqv]  head/tail [-n N]  wc [-lwc]  sort  uniq
+    find [目录] [-name 模式] [-type f|d] [-maxdepth N]
+    sed [-nE] 's/原文/替换/g' / '2,5p' / '/模式/d'
+    awk [-F 分隔符] '/模式/ {print $1, $NF}'
+    curl [-fsS] https://公开白名单地址（仅直接 GET，不跟随跳转）
+    sh / bash 脚本子集：赋值、for、if/else、while、until、test、[ ]、set -e、简单整数运算
     mkdir [-p]  touch  cp  mv  rm (单个文本文件)
     true  false  exit [0-255]  sleep [0-10]  help
     git status / diff [--cached | --stat] / branch / log --oneline
     git add <文件...> / commit -m '提交说明'
     run main.py / main.js / main.c / main.cpp
     run main.c lib.c -- 参数（最多八个同语言源码文件）
+    go run main.go / rust main.rs / swift main.swift / objc main.m / node app.js
+    make test / cmake --build build / ctest
     python -c 'print(42)' / js -e 'console.log(42)'
     python -m unittest discover / test-python
-    使用管道或 < 文件提供标准输入。代码只能读取当前目录快照。
-    支持引号、$变量、$?、|、&&、||、;、<、>、>>。grep 按字面搜索。
-    路径相对于项目。无外部程序、系统终端、网络或脚本替换。
+    node app.js / node -e 'console.log(42)'（QuickJS 的 CommonJS 兼容层）
+    pip install six==1.17.0 / npm install is-number@7.0.0
+    pip 或 npm 支持 install、list、uninstall。仅纯 Python wheel 与 JS 包，依赖请逐个列出。
+    程序按需读入一行，或用管道、< 提供输入。成功后可保存文本更改。
+    支持引号、$变量、$?、*、?、[a-z]、**、|、&&、||、;、<、>、>>。
+    grep 默认正则，-F 按字面搜索。无外部进程或命令替换。
     """
 
     mutating func arguments(_ words: [CommandLine.Word], status: Int32) throws -> [String] {
         vars["?"] = String(status)
         vars["PWD"] = folder == "." ? "/" : "/"+folder
-        var total = 0
-        return try words.map {
-            let s = try $0.expand(vars)
-            total += s.utf8.count
-            guard total <= 65536 else { throw Failure("参数过长") }
-            return s
+        staticCurl = scriptDepth == 0 && words.first?.constant == "curl" && words.allSatisfy { $0.constant != nil && !$0.glob }
+        staticPackageCommand = scriptDepth == 0 && words.allSatisfy { $0.constant != nil && !$0.glob }
+        var total = 0, args = [String]()
+        for (index,word) in words.enumerated() {
+            let s = try word.expand(vars)
+            let values: [String]
+            if index > 0 && word.pieces.count == 1 && word.pieces[0].0 == "@" && word.pieces[0].1 {
+                values = scriptArgs
+            } else if index > 0 && word.glob && s != "[" && s != "[[" && args.first != "[[" {
+                values = try glob(s)
+            } else { values = [s] }
+            for value in values {
+                total += value.utf8.count
+                guard total <= 65536, args.count < 4096 else { throw Failure("参数过长") }
+                args.append(value)
+            }
         }
+        return args
     }
 
     func readVariable(_ args: [String]) throws -> String {
@@ -89,7 +116,7 @@ struct CommandState {
         try workspace.commit([.init(path:key,before:old,after:new)])
     }
 
-    private func source(_ files: [String], _ input: String?) throws -> String {
+    func source(_ files: [String], _ input: String?) throws -> String {
         if files.isEmpty {
             guard let input else { throw Failure("请提供文件或管道输入") }
             return input
@@ -103,14 +130,14 @@ struct CommandState {
         return text
     }
 
-    private func lines(_ text: String) -> [String] {
+    func lines(_ text: String) -> [String] {
         if text.isEmpty { return [] }
         var result = text.replacingOccurrences(of:"\r\n",with:"\n").components(separatedBy:"\n")
         if result.last == "" { result.removeLast() }
         return result
     }
 
-    private func joined(_ lines: [String]) -> String {
+    func joined(_ lines: [String]) -> String {
         lines.isEmpty ? "" : lines.joined(separator:"\n")+"\n"
     }
 
@@ -119,19 +146,22 @@ struct CommandState {
         while let a = rest.first, a.hasPrefix("-") {
             rest = rest.dropFirst()
             if a == "--" { break }
-            guard a.count > 1 && a.dropFirst().allSatisfy("inFrRqv".contains) else { throw Failure("不支持的 grep 选项") }
+            guard a.count > 1 && a.dropFirst().allSatisfy("EinFrRqv".contains) else { throw Failure("不支持的 grep 选项") }
             flags.formUnion(a.dropFirst())
         }
         guard let needle = rest.first else { throw Failure("缺少搜索文本") }
         rest = rest.dropFirst()
         let recursive = flags.contains("r") || flags.contains("R")
         let multiple = rest.count > 1 || recursive
-        var files = try rest.map(path)
+        let regex = try flags.contains("F") || needle.isEmpty ? nil : ShellRegex(needle,ignoreCase:flags.contains("i"))
+        var files = try rest.reversed().map(path)
         if recursive && files.isEmpty { files = [folder] }
         var hits = [String](), bytes = 0, scanned = 0
         func scan(_ data: String, name: String) throws {
             for (i,line) in lines(data).enumerated() {
-                let match = needle.isEmpty || line.range(of:needle,options:flags.contains("i") ? [.caseInsensitive] : []) != nil
+                let match: Bool
+                if let regex { match = try regex.matches(line) }
+                else { match = needle.isEmpty || line.range(of:needle,options:flags.contains("i") ? [.caseInsensitive] : []) != nil }
                 if match == flags.contains("v") { continue }
                 if flags.contains("q") { hits = [""]; return }
                 let hit = (multiple ? name + ":" : "") + (flags.contains("n") ? "\(i+1):" : "") + line
@@ -185,13 +215,40 @@ struct CommandState {
     }
 
     mutating func execute(_ words: [String],input: String?) async throws -> CommandOutput {
+        guard !words.isEmpty else { throw Failure("缺少命令") }
         let cmd = words[0]
         var args = Array(words.dropFirst())
+        if args.isEmpty, let equals = cmd.firstIndex(of:"="), validName(String(cmd[..<equals])) {
+            vars[String(cmd[..<equals])] = String(cmd[cmd.index(after:equals)...])
+            return CommandOutput()
+        }
+        if ["sh","bash"].contains(cmd) || (cmd == "run" && args.first?.hasSuffix(".sh") == true) {
+            return try await script(args,input:input)
+        }
+        let pythonPip = ["python","python3"].contains(cmd) && args.starts(with:["-m","pip"])
+        if pythonPip || ["pip","pip3","npm"].contains(cmd) {
+            guard staticPackageCommand, input == nil else {
+                throw Failure("包管理只接受直接输入的静态参数，不支持脚本、变量、通配符或重定向输入")
+            }
+            return try await Packages.command(pythonPip ? "pip" : cmd,
+                                              args:pythonPip ? Array(args.dropFirst(2)) : args,
+                                              workspace:workspace,folder:folder)
+        }
+        if ["make","cmake","ctest"].contains(cmd) {
+            return try await BuildDriver.command(cmd,args:args,state:self,input:input)
+        }
         if ProgramRequest.commands.contains(cmd) {
             let request = try ProgramRequest.prepare(cmd,args:args,state:self,input:input)
-            return try await request.execute()
+            return try await request.execute(io:programIO, workspace:workspace, folder:folder)
         }
         switch cmd {
+        case "find": return try find(args)
+        case "sed": return try sed(args,input:input)
+        case "awk": return try awk(args,input:input)
+        case "curl":
+            guard staticCurl else { throw Failure("curl 只接受直接输入的静态公开 HTTPS 地址") }
+            return try await ShellFetch.get(args)
+        case "test","[","[[": return try condition(words)
         case "help": return CommandOutput(Self.help + "\n")
         case "true": return CommandOutput()
         case "false": return CommandOutput("",1)
