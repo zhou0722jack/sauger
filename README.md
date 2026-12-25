@@ -1,16 +1,22 @@
 # Sauger
 
-面向 iPhone 的编程 Agent 原型。当前交付源码和桌面测试，尚未在 iOS SDK 上编译、签名或打包。完整目标见 [V1 计划](docs/v1-plan.md)。
+面向 iPhone 的编程 Agent 原型。已通过 GitHub Actions 构建 iOS 17+ ARM64 未签名 IPA，尚未在真机上验收。完整目标见 [V1 计划](docs/v1-plan.md)。
+
+## 下载与云构建
+
+登录有权访问仓库的 GitHub 账号，打开 [iOS build](https://github.com/zhou0722jack/sauger/actions/workflows/ios.yml)，选择成功的构建，在 Artifacts 区域下载 `Sauger-unsigned.ipa`。产物保留 14 天。可在工作流页面选择 **Run workflow** 手动重建。推送至 main 的源码、测试、工程配置或工作流变更也会触发构建。
+
+[构建流程](.github/workflows/ios.yml) 在 macOS 上运行 Swift 测试，使用 Release 配置编译 iPhone 应用，验证 ARM64 和 iOS 平台，打包并记录 SHA-256。仅在测试和检查全部通过后上传 IPA。工作流不读取个人中转站密钥，不使用开发者证书。安装前需要使用合适的签名和描述文件。签名本身不提供 RootHide、Bash、Git 或启动子进程的权限。
 
 ## 当前实现
 
 | 模块 | 已写入源码的功能 | 验证情况 |
 | --- | --- | --- |
-| [SwiftUI 客户端](App/SaugerApp.swift) | 会话、项目目录选择、Git 差异、设置、逐次审批和停止任务 | iOS 17+，仅检查过 Swift 语法 |
+| [SwiftUI 客户端](App/SaugerApp.swift) | 会话、项目目录选择、Git 差异、设置、逐次审批和停止任务 | Xcode 编译、链接和未签名打包通过 |
 | [中转站](Sources/SaugerCore/Relay.swift) | 自定义 HTTPS Responses 地址、Bearer Key、流式文本、最终响应解析、拒绝重定向 | 模拟网络测试通过，尚未连接个人中转站 |
 | [任务循环](Sources/SaugerCore/Agent.swift) | 一轮多次调用、串行工具执行、普通和自由格式结果回传、拒绝和重复 ID 处理 | 脚本模型配合真实文件与命令测试通过 |
 | [项目编辑](Sources/SaugerCore/Workspace.swift) | 目录、搜索、读取、多文件补丁、移动、冲突检查和失败时尝试恢复 | 临时工作区测试通过 |
-| [命令会话](Sources/SaugerCore/Shell.swift) | 分段输出、会话编号、标准输入、退出码、取消 | Windows Git Bash 管道测试通过 |
+| [命令会话](Sources/SaugerCore/Shell.swift) | 分段输出、会话编号、标准输入、退出码、取消 | Windows Git Bash 管道、macOS 管道及伪终端测试通过 |
 | [设备进程](Sources/DeviceShell/DeviceShell.c) | 在宿主权限内使用 posix_spawn 启动 Bash，支持管道和伪终端，合并标准输出和错误 | 未验证 RootHide 真机运行和无 JIT 依赖 |
 | [本地存储](App/Storage.swift) | 按端点保存 Keychain 密钥，SQLite 保存可见记录，书签记住项目目录 | 待验证钥匙串、文件提供器和重启恢复 |
 
