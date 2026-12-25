@@ -1,5 +1,4 @@
 import SwiftUI
-import UniformTypeIdentifiers
 
 private let mint = Color(red:0.38,green:0.91,blue:0.76)
 private let ink = Color(red:0.048,green:0.069,blue:0.094)
@@ -8,6 +7,7 @@ private let surface = Color(red:0.095,green:0.124,blue:0.159)
 @main
 struct SaugerApp: App {
     @StateObject private var session = Session()
+    @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
             TabView(selection:$session.tab) {
@@ -17,6 +17,9 @@ struct SaugerApp: App {
                 SettingsPage().tabItem { Label("设置",systemImage:"slider.horizontal.3") }.tag(3)
             }
             .tint(mint).preferredColorScheme(.dark)
+            .onChange(of:phase) { _, value in
+                if value == .active { session.refreshProjects() }
+            }
             .sheet(isPresented:Binding(get:{ session.review != nil },set:{ if !$0 { session.answer(nil) } })) {
                 if let review = session.review { Approval(item:review).id(review.id).interactiveDismissDisabled() }
             }
@@ -152,26 +155,73 @@ private struct Approval: View {
 
 private struct Project: View {
     @EnvironmentObject var app: Session
-    @State private var picker = false
+    @State private var naming = false
+    @State private var name = ""
     var body: some View {
         NavigationStack {
             List {
-                Section("工作目录") {
-                    Label(app.folder?.lastPathComponent ?? "尚未选择",systemImage:"folder.fill")
-                    Button("从“文件”选择目录") { picker = true }.disabled(app.busy)
+                Section {
+                    Button {
+                        name = ""
+                        naming = true
+                    } label: {
+                        Label("新建 Git 项目",systemImage:"plus.circle.fill").font(.headline)
+                    }.disabled(app.busy)
+                    if !app.creationReport.isEmpty {
+                        Text(app.creationReport).font(.footnote).textSelection(.enabled)
+                    }
+                } footer: {
+                    Text("文件 → 我的 iPhone → Sauger → 项目\n把已有项目文件夹复制到这里，再返回应用即可打开。")
+                }
+                Section("我的项目 · \(app.projects.count)") {
+                    if app.projects.isEmpty {
+                        Text("还没有项目。新建项目将创建 main 分支和 README.md。")
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    ForEach(app.projects) { project in
+                        Button {
+                            do { try app.select(project.id) }
+                            catch { app.error = error.localizedDescription }
+                        } label: {
+                            HStack(spacing:14) {
+                                Image(systemName:project.isRepository ? "arrow.triangle.branch" : "folder")
+                                    .frame(width:32,height:36)
+                                VStack(alignment:.leading,spacing:4) {
+                                    Text(project.id).font(.headline).foregroundStyle(.primary)
+                                    Text(project.isRepository ? "Git 仓库" : "本地目录")
+                                        .font(.caption).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if project.url == app.folder { Image(systemName:"checkmark.circle.fill") }
+                            }
+                        }.disabled(app.busy)
+                    }
+                }
+                if let folder = app.folder {
+                    Button("打开 \(folder.lastPathComponent) 的会话") { app.tab = 0 }
                 }
                 Section("本机运行环境") {
-                    Text(app.bash).font(.caption.monospaced())
+                    Text(app.bash == Shell.bundledPath ? "内置 Bash · RootHide Git" : app.bash)
+                        .font(.caption.monospaced())
                     Button("检查 Bash 与 Git") { app.local("check") }.disabled(app.busy || app.folder == nil)
                     Button("测试交互式终端") { app.local("pty") }.disabled(app.busy || app.folder == nil)
                     if !app.diagnostics.isEmpty { Text(app.diagnostics).font(.caption.monospaced()).textSelection(.enabled) }
                 }
-                Text("请使用已安装 Bash 和 Git 的受信任环境。目录访问权限和启动进程的权限需分别验证。")
+                Text("iOS 可能禁止应用启动子进程。即使命令不可用，仍可创建 Git 项目、浏览目录和编辑文件。")
                     .font(.footnote).foregroundStyle(.secondary)
             }.navigationTitle("项目")
-                .fileImporter(isPresented:$picker,allowedContentTypes:[.folder]) { result in
-                    do { try app.select(result.get()) }
-                    catch { app.error = error.localizedDescription }
+                .onAppear { app.refreshProjects() }
+                .refreshable { app.refreshProjects() }
+                .toolbar {
+                    Button("刷新",systemImage:"arrow.clockwise") { app.refreshProjects() }.disabled(app.busy)
+                }
+                .alert("新建 Git 项目",isPresented:$naming) {
+                    TextField("项目名称",text:$name).autocorrectionDisabled().textInputAutocapitalization(.never)
+                    Button("取消",role:.cancel) {}
+                    Button("创建") { app.createProject(name) }
+                        .disabled(name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                } message: {
+                    Text("项目保存在 Sauger 文稿中。默认分支为 main，不会推送到远端。")
                 }
         }
     }
@@ -238,6 +288,11 @@ private struct SettingsPage: View {
                     Text("\n密钥仅保存在当前设备的钥匙串。更换地址需绑定对应密钥。默认使用 JSON 函数补丁。")
                 }
                 Section("RootHide") {
+                    Button("使用内置 Bash 和 Git") {
+                        bash = Shell.bundledPath
+                        do { try app.saveBash(bash) }
+                        catch { app.error = error.localizedDescription }
+                    }
                     TextField("Bash 绝对路径",text:$bash)
                     Button("只保存 Bash 路径") {
                         do { try app.saveBash(bash); app.tab = 1 }

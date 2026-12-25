@@ -11,12 +11,13 @@
 
 // Use the host's normal process permissions. No credentials or relay settings
 // are inherited. A denied spawn is returned to the caller as an error.
-int sg_spawn(const char *bash, const char *path, const char *cwd, const char *command,
+int sg_spawn(const char *bash, const char *path, const char *runtime, const char *cwd, const char *command,
              int tty, int *input, int *output, int *pid) {
     int fd[4] = {-1, -1, -1, -1}; // child stdin, parent stdin, parent stdout, child stdout
     posix_spawn_file_actions_t actions = NULL;
     posix_spawnattr_t attrs = NULL;
     char *envPath = NULL, *home = NULL, *temp = NULL;
+    char *helpers = NULL, *templates = NULL, *term = NULL, *cert = NULL, *shell = NULL;
     int error = 0;
     if (tty) {
         struct winsize size = {.ws_row=32, .ws_col=100};
@@ -30,8 +31,14 @@ int sg_spawn(const char *bash, const char *path, const char *cwd, const char *co
     if (asprintf(&envPath, "PATH=%s", path) < 0 ||
         asprintf(&home, "HOME=%s", getenv("HOME") ?: cwd) < 0 ||
         asprintf(&temp, "TMPDIR=%s", getenv("TMPDIR") ?: "/tmp") < 0) { error=ENOMEM; goto done; }
+    if (*runtime && (asprintf(&helpers, "GIT_EXEC_PATH=%s/bin", runtime) < 0 ||
+                     asprintf(&templates, "GIT_TEMPLATE_DIR=%s/templates", runtime) < 0 ||
+                     asprintf(&term, "TERMINFO=%s/terminfo", runtime) < 0 ||
+                     asprintf(&cert, "GIT_SSL_CAINFO=%s/cacert.pem", runtime) < 0 ||
+                     asprintf(&shell, "SHELL=%s", bash) < 0)) { error=ENOMEM; goto done; }
     char *env[] = {envPath, home, temp, "LANG=en_US.UTF-8", "GIT_PAGER=cat",
-                   "GIT_TERMINAL_PROMPT=0", "TERM=xterm-256color", NULL};
+                   "GIT_TERMINAL_PROMPT=0", "TERM=xterm-256color",
+                   helpers, templates, term, cert, shell, NULL};
     char *argv[] = {(char *)bash,"--noprofile","--norc","-c",
         "cd -- \"$1\" || exit 125\nexec \"$0\" --noprofile --norc -c \"$2\"",
         (char *)bash, (char *)cwd, (char *)command, NULL};
@@ -51,6 +58,7 @@ done:
     if (actions) posix_spawn_file_actions_destroy(&actions);
     if (attrs) posix_spawnattr_destroy(&attrs);
     free(envPath); free(home); free(temp);
+    free(helpers); free(templates); free(term); free(cert); free(shell);
     return error;
 }
 

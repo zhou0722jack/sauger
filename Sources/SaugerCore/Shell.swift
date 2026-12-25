@@ -36,7 +36,8 @@ private final class Child {
         var readFD: Int32 = -1, writeFD: Int32 = -1, child: Int32 = 0
         let bin = URL(fileURLWithPath: bash).deletingLastPathComponent().path
         guard !bin.contains(":") else { throw Failure("Bash 路径不能包含冒号") }
-        let error = sg_spawn(bash, bin + ":/usr/bin:/bin:/usr/sbin:/sbin", cwd.path, command,
+        let runtime = bash == Shell.bundledPath ? Shell.runtime.path : ""
+        let error = sg_spawn(bash, bin + ":/usr/bin:/bin:/usr/sbin:/sbin", runtime, cwd.path, command,
                              tty ? 1 : 0, &writeFD, &readFD, &child)
         guard error == 0 else { throw Failure("无法启动 Bash · errno \(error) · 检查路径、运行环境与进程权限") }
         pid = child
@@ -111,12 +112,14 @@ private final class Child {
 }
 
 actor Shell {
+    static let runtime = Bundle.main.bundleURL.appendingPathComponent("Runtime", isDirectory:true)
+    static let bundledPath = runtime.appendingPathComponent("bin/bash").path
     #if os(Windows)
     static let defaultPath = "C:/Program Files/Git/bin/bash.exe"
     #elseif os(macOS)
     static let defaultPath = "/bin/bash"
     #else
-    static let defaultPath = "/usr/bin/bash"
+    static let defaultPath = bundledPath
     #endif
     let bash: String
     private var jobs: [Int:Child] = [:]

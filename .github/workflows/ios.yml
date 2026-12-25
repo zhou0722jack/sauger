@@ -8,6 +8,8 @@ on:
       - 'App/**'
       - 'Sources/**'
       - 'Tests/**'
+      - 'ci/**'
+      - 'Info.plist'
       - 'Package.swift'
       - 'Sauger.xcconfig'
       - 'Sauger.xcodeproj/**'
@@ -54,6 +56,9 @@ jobs:
           grep -Eiq 'platform[[:space:]]+IOS[[:space:]]*$' "$RUNNER_TEMP/platform.txt"
           printf 'Verified unsigned iOS ARM64 executable for `%s`.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Bundle ARM64 Bash, Git and shared libraries
+        run: python3 ci/runtime.py "$RUNNER_TEMP/Products/Release-iphoneos/Sauger.app/Runtime"
+
       - name: Package unsigned IPA
         shell: bash
         run: |
@@ -62,6 +67,13 @@ jobs:
           mkdir -p Payload
           ditto Products/Release-iphoneos/Sauger.app Payload/Sauger.app
           plutil -lint Payload/Sauger.app/Info.plist
+          for key in UIFileSharingEnabled LSSupportsOpeningDocumentsInPlace; do
+            test "$(plutil -extract "$key" raw Payload/Sauger.app/Info.plist)" = true
+          done
+          for tool in bash git git-remote-https; do
+            test -x "Payload/Sauger.app/Runtime/bin/$tool"
+            xcrun lipo "Payload/Sauger.app/Runtime/bin/$tool" -verify_arch arm64
+          done
           test -x Payload/Sauger.app/Sauger
           test ! -e Payload/Sauger.app/embedded.mobileprovision
           zip -qry Sauger-unsigned.ipa Payload

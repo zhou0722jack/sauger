@@ -4,9 +4,11 @@ import SwiftUI
 final class Session: ObservableObject {
     @Published var endpoint = UserDefaults.standard.string(forKey:"endpoint") ?? ""
     @Published var model = UserDefaults.standard.string(forKey:"model") ?? ""
-    @Published var bash = UserDefaults.standard.string(forKey:"bash") ?? Shell.defaultPath
+    @Published var bash = UserDefaults.standard.string(forKey:"customBash") ?? Shell.defaultPath
     @Published var customPatch = UserDefaults.standard.bool(forKey:"custom")
     @Published var folder: URL?
+    @Published var projects: [ProjectStore.Project] = []
+    @Published var creationReport = ""
     @Published var entries: [Entry] = []
     @Published var draft = ""
     @Published var live = ""
@@ -21,41 +23,79 @@ final class Session: ObservableObject {
     private var history: [Object] = []
     private var journal: Journal?
     private var activeShell: Shell?
-    private var access: URL?
+    private var store: ProjectStore?
     private var consent = false
     private var turnID = UUID()
     var busy: Bool { task != nil }
-    var scope: String { [folder?.path ?? "",endpoint,model].joined(separator:"\n") }
+    var scope: String { [folder?.lastPathComponent ?? "",endpoint,model].joined(separator:"\n") }
 
     init() {
         do { journal = try Journal() } catch { self.error = error.localizedDescription }
-        if let data = UserDefaults.standard.data(forKey:"folder") {
-            var stale = false
-            do {
-                let url = try URL(resolvingBookmarkData:data,options:[],relativeTo:nil,bookmarkDataIsStale:&stale)
-                try select(url)
-            } catch { self.error = "请重新选择项目目录" }
+        refreshProjects()
+        if folder == nil { tab = 1 }
+    }
+
+    func refreshProjects() {
+        guard !busy else { return }
+        do {
+            let documents = try FileManager.default.url(for:.documentDirectory,in:.userDomainMask,appropriateFor:nil,create:true)
+            let catalog = try ProjectStore(documents:documents)
+            store = catalog
+            projects = try catalog.projects()
+            let saved = UserDefaults.standard.string(forKey:"selectedProject")
+            let selected = projects.first { $0.id == saved }?.url
+            if selected != folder {
+                folder = selected
+                changes = ""
+                diagnostics = ""
+                creationReport = ""
+                reset()
+            }
+            if selected == nil { UserDefaults.standard.removeObject(forKey:"selectedProject") }
+        } catch {
+            self.error = error.localizedDescription
         }
     }
 
-    func select(_ url: URL) throws {
-        guard !busy else { return }
-        let granted = url.startAccessingSecurityScopedResource()
-        do {
-            _ = try Workspace(url)
-            let bookmark = try url.bookmarkData(options:.minimalBookmark,includingResourceValuesForKeys:nil,relativeTo:nil)
-            UserDefaults.standard.set(bookmark,forKey:"folder")
-        } catch {
-            if granted { url.stopAccessingSecurityScopedResource() }
-            throw error
+    func createProject(_ name: String) {
+        guard !busy, let store else { return }
+        creationReport = ""
+        task = Task {
+            defer { task = nil; refreshProjects() }
+            do {
+                let created = try await store.create(name,bash:bash)
+                try select(created.url.lastPathComponent,openChat:false)
+                creationReport = created.report
+            } catch {
+                if !Task.isCancelled { self.error = error.localizedDescription }
+            }
         }
-        access?.stopAccessingSecurityScopedResource()
-        access = granted ? url : nil
-        folder = url
-        changes = ""
-        diagnostics = ""
-        reset()
-        tab = 0
+    }
+
+    func select(_ name: String, openChat: Bool = true) throws {
+        guard let store else { throw Failure("项目目录不可用") }
+        let url = try store.open(name)
+        UserDefaults.standard.set(name,forKey:"selectedProject")
+        if folder != url {
+            folder = url
+            changes = ""
+            diagnostics = ""
+            creationReport = ""
+            reset()
+        }
+        if openChat { tab = 0 }
+    }
+
+    private func activeProject() -> URL? {
+        guard let folder, let store else { tab = 1; return nil }
+        do {
+            return try store.open(folder.lastPathComponent)
+        } catch {
+            refreshProjects()
+            tab = 1
+            self.error = error.localizedDescription
+            return nil
+        }
     }
 
     func reset() {
@@ -79,7 +119,8 @@ final class Session: ObservableObject {
     func saveBash(_ path: String) throws {
         guard !busy, path.hasPrefix("/"), !path.contains("\n") else { throw Failure("请在任务结束后填写 Bash 绝对路径") }
         bash = path
-        UserDefaults.standard.set(path,forKey:"bash")
+        if path == Shell.defaultPath { UserDefaults.standard.removeObject(forKey:"customBash") }
+        else { UserDefaults.standard.set(path,forKey:"customBash") }
         diagnostics = ""
     }
 
@@ -143,7 +184,7 @@ final class Session: ObservableObject {
     }
 
     func local(_ kind: String) {
-        guard !busy, let folder else { return }
+        guard !busy, let folder = activeProject() else { return }
         let command: String
         switch kind {
         case "git":
@@ -191,7 +232,7 @@ final class Session: ObservableObject {
     func send() {
         let prompt = draft.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !busy, !prompt.isEmpty else { return }
-        guard let folder else { tab = 1; return }
+        guard let folder = activeProject() else { return }
         let config: Connection
         do { config = try connection() }
         catch { tab = 3; self.error = error.localizedDescription; return }
