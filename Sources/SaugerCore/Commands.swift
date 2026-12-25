@@ -22,7 +22,7 @@ struct CommandState {
     var allowance: ScriptAllowance?
     var scriptArgs: [String] = []
     private(set) var staticCurl = false
-    private(set) var staticPackageCommand = false
+    private(set) var directLiteralCommand = false
     private let fm = FileManager.default
 
     static let help = """
@@ -38,6 +38,11 @@ struct CommandState {
     true  false  exit [0-255]  sleep [0-10]  help
     git status / diff [--cached | --stat] / branch / log --oneline
     git add <文件...> / commit -m '提交说明'
+    git branch [-a | 分支 | -d 分支] / switch 分支 / switch --track origin/分支
+    git stash push [-m 说明]（含未跟踪文件） / stash list / stash apply|pop|drop [序号]
+    git merge 或 git rebase，后接分支、--continue 或 --abort
+    git conflicts / git resolve --ours|--theirs|--working|--delete 文件
+    新增的 Git 写操作需直接输入固定参数并确认。GitHub 网络操作请使用应用界面。
     run main.py / main.js / main.c / main.cpp
     run main.c lib.c -- 参数（最多八个同语言源码文件）
     go run main.go / rust main.rs / swift main.swift / objc main.m / node app.js
@@ -56,7 +61,7 @@ struct CommandState {
         vars["?"] = String(status)
         vars["PWD"] = folder == "." ? "/" : "/"+folder
         staticCurl = scriptDepth == 0 && words.first?.constant == "curl" && words.allSatisfy { $0.constant != nil && !$0.glob }
-        staticPackageCommand = scriptDepth == 0 && words.allSatisfy { $0.constant != nil && !$0.glob }
+        directLiteralCommand = scriptDepth == 0 && words.allSatisfy { $0.constant != nil && !$0.glob }
         var total = 0, args = [String]()
         for (index,word) in words.enumerated() {
             let s = try word.expand(vars)
@@ -227,7 +232,7 @@ struct CommandState {
         }
         let pythonPip = ["python","python3"].contains(cmd) && args.starts(with:["-m","pip"])
         if pythonPip || ["pip","pip3","npm"].contains(cmd) {
-            guard staticPackageCommand, input == nil else {
+            guard directLiteralCommand, input == nil else {
                 throw Failure("包管理只接受直接输入的静态参数，不支持脚本、变量、通配符或重定向输入")
             }
             return try await Packages.command(pythonPip ? "pip" : cmd,
@@ -335,7 +340,11 @@ struct CommandState {
             let key = try path(args[0])
             try workspace.commit([.init(path:key,before:workspace.read(key),after:nil)])
         #if SAUGER_NATIVE_GIT
-        case "git": return try git(args)
+        case "git":
+            if let request = try LocalGitCommand.parse(args) {
+                return try await localGit(request)
+            }
+            return try git(args)
         #endif
         default: throw UnsupportedCommand(name:cmd)
         }

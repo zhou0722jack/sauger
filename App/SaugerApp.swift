@@ -74,6 +74,11 @@ struct Project: View {
                     } label: {
                         Label("新建 Git 项目",systemImage:"plus.circle.fill").font(.headline)
                     }.disabled(app.busy).accessibilityIdentifier("new-project")
+                    NavigationLink {
+                        GitHubSyncView(session:app,cloning:true)
+                    } label: {
+                        Label("从 GitHub 克隆",systemImage:"arrow.down.to.line.circle")
+                    }.disabled(app.busy).accessibilityIdentifier("github-clone")
                     if !app.creationReport.isEmpty {
                         Text(app.creationReport).font(.footnote).textSelection(.enabled)
                     }
@@ -106,6 +111,20 @@ struct Project: View {
                 }
                 if let folder = app.folder {
                     Button("打开 \(folder.lastPathComponent) 的会话") { app.tab = 0 }
+                    if app.projects.contains(where: { $0.url == folder && $0.isRepository }) {
+                        Section("Git · \(folder.lastPathComponent)") {
+                            NavigationLink {
+                                LocalGitView(session:app).id(app.folder)
+                            } label: {
+                                Label("分支、合并与储藏",systemImage:"arrow.triangle.branch")
+                            }.accessibilityIdentifier("local-git")
+                            NavigationLink {
+                                GitHubSyncView(session:app,cloning:false).id(app.folder)
+                            } label: {
+                                Label("GitHub 同步与 Actions",systemImage:"arrow.triangle.2.circlepath")
+                            }.accessibilityIdentifier("github-sync")
+                        }.disabled(app.busy)
+                    }
                 }
                 Section {
                     Button {
@@ -155,7 +174,17 @@ struct Changes: View {
     var body: some View {
         NavigationStack {
             ChangeList().background(ink).navigationTitle("变更").navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button("刷新",systemImage:"arrow.clockwise") { app.local("git") }.disabled(app.busy || app.folder == nil) }
+                .toolbar {
+                    ToolbarItem(placement:.topBarLeading) {
+                        NavigationLink {
+                            LocalGitView(session:app).id(app.folder)
+                        } label: { Label("分支",systemImage:"arrow.triangle.branch") }
+                            .disabled(app.busy || app.folder == nil)
+                    }
+                    ToolbarItem(placement:.topBarTrailing) {
+                        Button("刷新",systemImage:"arrow.clockwise") { app.local("git") }.disabled(app.busy || app.folder == nil)
+                    }
+                }
         }
     }
 }
@@ -273,6 +302,7 @@ struct SettingsPage: View {
                     if saved { Text(app.probe.isEmpty ? "已保存" : app.probe).font(.footnote) }
                 } footer: { Text("连接测试只发送合成内容，会向中转站发起两次模型请求，可能产生费用。") }
                 Section {
+                    NavigationLink("GitHub 账号") { GitHubAccountView() }
                     TextField("提交者姓名",text:$author)
                     TextField("提交邮箱",text:$email).keyboardType(.emailAddress)
                     Button(authorSaved ? "已保存 Git 身份" : "保存 Git 身份") {

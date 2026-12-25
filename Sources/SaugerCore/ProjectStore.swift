@@ -56,6 +56,20 @@ struct ProjectStore {
         return dest
     }
 
+    func clone(_ repository: GitHubProject, as name: String, token: String) throws -> URL {
+        try checkRoot()
+        let dest = try destination(name)
+        let scratch = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
+        try fm.createDirectory(at:scratch,withIntermediateDirectories:false)
+        defer { try? fm.removeItem(at:scratch) }
+        let checkout = scratch.appendingPathComponent("checkout",isDirectory:true)
+        _ = try GitOperations.remote(checkout,"clone",repository:repository.slug,token:token)
+        try Task.checkCancellation()
+        try checkRoot()
+        try fm.moveItem(at:checkout,to:dest)
+        return try open(dest.lastPathComponent)
+    }
+
     // Create only an unborn main branch. No identity, remote or commit is invented.
     private func initializeEmpty(at dir: URL) throws {
         let git = dir.appendingPathComponent(".git",isDirectory:true)

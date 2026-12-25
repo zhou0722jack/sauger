@@ -167,7 +167,8 @@ struct LocalTools {
             let cwd = try workspace.url(relative)
             try await ask("运行内置命令 · \(relative)",str("cmd") + "\n\n程序可读当前目录文本，文件和 Git 操作可能修改项目。curl 和安装依赖会联网，工具输出将发往中转站。")
             let result = try await shell.start(str("cmd"),cwd:cwd,tty:args["tty"] as? Bool ?? false,wait:wait) { diff in
-                await approve(diff.hasPrefix("程序写入") ? "将程序输出写入项目？" : "确认提交全部已暂存更改",diff)
+                await approve(diff.hasPrefix("程序写入") ? "将程序输出写入项目？" :
+                              diff.hasPrefix("本地 Git 操作") ? "确认本地 Git 操作" : "确认提交全部已暂存更改",diff)
             }
             return result.text
         case "write_stdin":

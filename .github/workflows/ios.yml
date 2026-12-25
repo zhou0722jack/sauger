@@ -61,6 +61,8 @@ jobs:
           SAUGER_LANGS="$PWD/assets" go test -count=1 -v -timeout 10m ./...
 
       - name: Run Swift core and in-process Git tests on macOS
+        env:
+          SAUGER_GIT_LIVE: '1'
         run: |
           lib="$PWD/.vendor/libgit2.xcframework/macos-arm64/libgit2.framework"
           swift test -Xswiftc -DSAUGER_WASI -Xlinker "$PWD/.vendor/engine-macosx.a" \

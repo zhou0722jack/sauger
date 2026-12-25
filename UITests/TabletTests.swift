@@ -53,6 +53,17 @@ final class TabletTests: XCTestCase {
         app.alerts.buttons["创建"].firstMatch.tap()
         let terminal = app.buttons["project-terminal"]
         XCTAssertTrue(terminal.wait(for:\.isEnabled,toEqual:true,timeout:15))
+        let git = app.descendants(matching:.any)["local-git"].firstMatch
+        XCTAssertTrue(git.waitForExistence(timeout:10))
+        git.tap()
+        XCTAssertTrue(app.textFields["新分支名称"].waitForExistence(timeout:15))
+        capture("git-branches")
+        app.navigationBars["本地 Git"].buttons.firstMatch.tap()
+        let sync = app.descendants(matching:.any)["github-sync"].firstMatch
+        XCTAssertTrue(sync.waitForExistence(timeout:10))
+        sync.tap()
+        XCTAssertTrue(app.textFields["github-repository"].waitForExistence(timeout:15))
+        capture("github-sync")
         chat.tap()
         XCTAssertTrue(access.waitForExistence(timeout:10))
         XCTAssertTrue(access.isEnabled)

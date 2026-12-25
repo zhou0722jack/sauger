@@ -17,7 +17,9 @@ enum RepositoryReport {
         else { throw Failure("本地 Git 需要项目内的 .git 目录。请检查项目是否完整。") }
         let capacity = 256 * 1024
         var chars = [CChar](repeating: 0, count: capacity)
-        let result = sg_git_action(root.path,op,arg,author.name,author.email,&chars,capacity)
+        let result = try GitOperations.withLock {
+            sg_git_action(root.path,op,arg,author.name,author.email,&chars,capacity)
+        }
         try Task.checkCancellation()
         let text = String(cString: chars)
         guard result == 0 else { throw Failure("Git 操作失败 · \(text)") }

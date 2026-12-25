@@ -8,7 +8,20 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 
-// All Git operations run through the linked library. No subprocesses or network.
+// Local operations share one repository validation and cleanup path.
+typedef int local_action(git_repository *, const char *, const char *, const char *,
+                         const char *, char *, size_t);
+extern local_action sg_branches, sg_merge, sg_rebase, sg_conflicts, sg_stash;
+
+static local_action *handler(const char *op) {
+    if (!strncmp(op,"stash-",6)) return sg_stash;
+    if (!strncmp(op,"merge",5) || !strcmp(op,"ff-only")) return sg_merge;
+    if (!strncmp(op,"rebase",6)) return sg_rebase;
+    if (!strncmp(op,"resolve-",8) || !strcmp(op,"conflicts")) return sg_conflicts;
+    if (!strcmp(op,"branches") || !strcmp(op,"create") || !strcmp(op,"switch") ||
+        !strcmp(op,"track") || !strcmp(op,"delete")) return sg_branches;
+    return NULL;
+}
 typedef struct {
     char *text;
     size_t used;
@@ -181,6 +194,31 @@ int sg_git_action(const char *path, const char *op, const char *arg, const char 
         chosen.st_dev != actual.st_dev || chosen.st_ino != actual.st_ino) {
         put(&r, "仓库工作区与所选项目不一致");
         rc = -1;
+        goto done;
+    }
+    if (!strcmp(op,"state")) {
+        int state = git_repository_state(repo);
+        put(&r, state == GIT_REPOSITORY_STATE_NONE ? "none" :
+                state == GIT_REPOSITORY_STATE_MERGE ? "merge" :
+                (state == GIT_REPOSITORY_STATE_REBASE || state == GIT_REPOSITORY_STATE_REBASE_MERGE ||
+                 state == GIT_REPOSITORY_STATE_REBASE_INTERACTIVE) ? "rebase" : "other");
+        goto done;
+    }
+    if (!strcmp(op,"current")) {
+        rc = git_reference_lookup(&head,repo,"HEAD");
+        if (rc < 0) goto failed;
+        const char *ref = git_reference_symbolic_target(head);
+        if (!ref || strncmp(ref,"refs/heads/",11) || strlen(ref) >= capacity) {
+            put(&r,"请先切换到本地分支");
+            rc = -1;
+        } else put(&r,ref + 11);
+        goto done;
+    }
+    local_action *action = handler(op);
+    if (action) {
+        git_error_clear();
+        rc = action(repo, op, arg, name, email, text, capacity);
+        if (rc < 0 && !*text) goto failed;
         goto done;
     }
     rc = git_repository_head(&head, repo);

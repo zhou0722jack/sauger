@@ -67,7 +67,7 @@ struct Console: View {
                     }.navigationTitle("确认本次更改？").navigationBarTitleDisplayMode(.inline)
                         .toolbar {
                             ToolbarItem(placement:.cancellationAction) { Button("取消") { decide(false) } }
-                            ToolbarItem(placement:.confirmationAction) { Button("确认提交") { decide(true) } }
+                            ToolbarItem(placement:.confirmationAction) { Button("确认执行") { decide(true) } }
                         }
                 }.interactiveDismissDisabled()
             }
