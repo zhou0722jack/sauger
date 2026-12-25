@@ -38,6 +38,10 @@ enum Packages {
         let version: String
         let digest: String
         let archive: Data
+        // Older lock files contain only direct packages, with no dependency metadata.
+        var dependencies: [String]? = nil
+        var direct: Bool? = nil
+        var extras: [String]? = nil
     }
 
     static func validate(_ kind: String, _ spec: String) throws -> (String,String?) {
@@ -71,7 +75,8 @@ enum Packages {
         guard records.count <= 32, Set(records.map { $0.kind+"/"+$0.name }).count == records.count else { throw Failure("重复或过多的依赖") }
         for record in records {
             let (name,version) = try validate(record.kind,record.name + (record.kind == "pip" ? "==" : "@") + record.version)
-            guard name == record.name, version == record.version, record.archive.count <= archiveLimit, record.digest.count <= 128 else {
+            guard name == record.name, version == record.version, record.archive.count <= archiveLimit, record.digest.count <= 128,
+                  (record.extras?.count ?? 0) <= 16, (record.dependencies?.count ?? 0) <= 128 else {
                 throw Failure("无效的依赖锁定记录")
             }
         }
@@ -139,10 +144,11 @@ enum Packages {
         return URLSession(configuration:config,delegate:RegistryDelegate(),delegateQueue:nil)
     }()
 
-    private static func get(_ url: URL, host: String) async throws -> Data {
+    static func get(_ url: URL, host: String, abbreviated: Bool = false) async throws -> Data {
         guard allowed(url,host:host) else { throw Failure("依赖源地址不允许") }
         var request = URLRequest(url:url)
-        request.setValue("Sauger/0.7",forHTTPHeaderField:"User-Agent")
+        if abbreviated { request.setValue("application/vnd.npm.install-v1+json",forHTTPHeaderField:"Accept") }
+        request.setValue("Sauger/1.0",forHTTPHeaderField:"User-Agent")
         #if canImport(FoundationNetworking)
         let (body, response) = try await session.data(for:request)
         #else
@@ -163,43 +169,6 @@ enum Packages {
         return body
     }
 
-    private static func download(_ kind: String,_ spec: String) async throws -> (Record,String) {
-        let (name,pin) = try validate(kind,spec)
-        let host = kind == "pip" ? "pypi.org" : "registry.npmjs.org"
-        let path = kind == "pip" ? "/pypi/" + name + (pin.map { "/" + $0 } ?? "") + "/json" :
-            "/" + name.replacingOccurrences(of:"/",with:"%2F") + "/" + (pin ?? "latest")
-        guard let url = URL(string:"https://"+host+path) else { throw Failure("依赖地址无效") }
-        let metadata = try await get(url,host:host)
-        guard let manifest = try JSONSerialization.jsonObject(with:metadata) as? Object else { throw Failure("依赖元数据无效") }
-        let archive: URL, digest: String, version: String, dependencies: [String]
-        if kind == "pip" {
-            guard let info = manifest["info"] as? Object, let release = info["version"] as? String,
-                  let entries = manifest["urls"] as? [Object],
-                  let wheel = entries.first(where:{ file in
-                      let filename = file["filename"] as? String ?? ""
-                      return file["yanked"] as? Bool != true &&
-                          (filename.hasSuffix("-py3-none-any.whl") || filename.hasSuffix("-py2.py3-none-any.whl"))
-                  }), let address = wheel["url"] as? String, let file = URL(string:address),
-                  let checksum = (wheel["digests"] as? Object)?["sha256"] as? String,checksum.count == 64
-            else { throw Failure("该版本没有兼容的纯 Python wheel") }
-            archive=file; digest=checksum; version=release
-            dependencies=(info["requires_dist"] as? [String] ?? []).filter { !$0.contains("extra ==") }
-        } else {
-            guard let release = manifest["version"] as? String,let dist = manifest["dist"] as? Object,
-                  let address = dist["tarball"] as? String,let file = URL(string:address),
-                  let checksum = dist["integrity"] as? String,checksum.hasPrefix("sha512-") else { throw Failure("npm 元数据缺少 SHA-512 或下载地址") }
-            archive=file; digest=checksum; version=release
-            dependencies=(manifest["dependencies"] as? Object ?? [:]).keys.sorted()
-        }
-        let (_,verified) = try validate(kind,name + (kind == "pip" ? "==" : "@") + version)
-        guard verified == version, pin == nil || pin == version else {throw Failure("依赖版本不匹配")}
-        let data = try await get(archive,host:kind == "pip" ? "files.pythonhosted.org" : host)
-        let record = Record(kind:kind,name:name,version:version,digest:digest,archive:data)
-        _ = try unpack(record)
-        let warning = dependencies.isEmpty ? "" : "\n另需按项目要求手动安装依赖：" + dependencies.prefix(12).joined(separator:", ")
-        return (record,warning)
-    }
-
     static func command(_ command: String,args: [String],workspace: Workspace,folder: String) async throws -> CommandOutput {
         let kind = command == "npm" ? "npm" : "pip"
         let (original,previous) = try read(workspace)
@@ -208,29 +177,80 @@ enum Packages {
         if op == "list" || op == "ls" {
             return CommandOutput(records.filter{$0.kind == kind}.map{$0.name+" "+$0.version+"\n"}.joined())
         }
-        guard ["install","i","uninstall","remove"].contains(op), args.count > 1,args.count <= 9 else {
-            throw Failure("用法：\(kind) install 包名、list 或 uninstall 包名")
+        guard ["install","i","uninstall","remove"].contains(op), args.count <= 33 else {
+            throw Failure("用法：npm install [包名]、pip install -r requirements.txt、list 或 uninstall 包名")
         }
-        let installing = op == "install" || op == "i"
         var messages = [String]()
-        for spec in args.dropFirst() {
-            try Task.checkCancellation()
-            let (name,pin) = try validate(kind,spec)
-            if let i = records.firstIndex(where:{$0.kind == kind && $0.name == name}) {
-                let record = records[i]
-                if installing && (pin == nil || pin == record.version) {
-                    _ = try unpack(record)
-                    messages.append("\(name) \(record.version) · 已锁定")
-                    continue
+        let requested = Array(args.dropFirst())
+        var installed = previous.filter { $0.kind == kind }
+        if kind == "npm" {
+            // Recover dependency declarations for pre-1.0 archives locally.
+            for index in installed.indices where installed[index].dependencies == nil {
+                let files = try unpack(installed[index])
+                installed[index].dependencies = try DependencyResolver.npmDependencies(object(files["package.json"] ?? ""))
+            }
+        }
+        if op == "install" || op == "i" {
+            var roots = try DependencyResolver.manifest(kind,args:requested,workspace:workspace,folder:folder)
+            let names = Set(roots.map(\.name))
+            if roots.isEmpty { return CommandOutput("没有适用的依赖\n") }
+            for old in installed where old.direct != false && !names.contains(old.name) {
+                let exact = (kind == "npm" ? "" : "==") + old.version
+                roots.append(try DependencyRequirement(kind:kind,name:old.name,spec:exact,extras:Set(old.extras ?? [])))
+            }
+            let direct = Set(roots.map(\.name))
+            let resolver = DependencyResolver(kind:kind,pinned:installed)
+            let graph = try await resolver.solve(roots)
+            records.removeAll { $0.kind == kind }
+            guard records.count + graph.count <= 32 else { throw Failure("依赖总数超过 32 个包") }
+            var total = records.reduce(0) { $0 + $1.archive.count }
+            var paths = Set<String>(), sources = 0
+            for name in graph.keys.sorted() {
+                try Task.checkCancellation()
+                guard let release = graph[name] else { throw Failure("依赖图不完整") }
+                var record: Record
+                if let old = release.locked { record = old }
+                else {
+                    guard let url = release.url else { throw Failure("缺少下载地址") }
+                    let data = try await get(url,host:kind == "pip" ? "files.pythonhosted.org" : "registry.npmjs.org")
+                    record = Record(kind:kind,name:name,version:release.version,digest:release.digest,archive:data,
+                                    dependencies:release.dependencies)
                 }
-                guard pin == nil || installing || pin == record.version else {throw Failure("未安装指定版本")}
-                records.remove(at:i)
-            } else if !installing {throw Failure("未安装 \(name)")}
-            if installing {
-                let (record,warning) = try await download(kind,spec)
+                record.direct = direct.contains(name)
+                record.extras = release.extras.isEmpty ? nil : release.extras.sorted()
+                total += record.archive.count
+                guard total <= 9 << 20 else { throw Failure("项目压缩依赖超过缓存限制") }
+                for (file,text) in try unpack(record) {
+                    let key = kind == "npm" ? name + "/" + file : file
+                    sources += text.utf8.count
+                    guard sources <= 12 << 20, paths.count < 2000, paths.insert(key).inserted else {
+                        throw Failure("依赖源码过大或文件冲突 · \(key)")
+                    }
+                }
                 records.append(record)
-                messages.append("\(name) \(record.version) · 已安装" + warning)
-            } else {messages.append("\(name) · 已移除")}
+                let note = release.locked == nil ? "已安装" : "已锁定"
+                messages.append("\(name) \(release.version) · \(note)" + (record.direct == true ? "" : "（间接依赖）"))
+            }
+        } else {
+            guard !requested.isEmpty else { throw Failure("请指定要移除的包") }
+            let targets = try Set(requested.map { spec -> String in
+                let (name,pin) = try validate(kind,spec)
+                guard installed.contains(where:{ $0.name == name && (pin == nil || pin == $0.version) }) else {
+                    throw Failure("未安装 \(spec)")
+                }
+                return name
+            })
+            var keep = Set<String>()
+            var stack = installed.filter { $0.direct != false && !targets.contains($0.name) }
+            while let parent = stack.popLast() {
+                guard keep.insert(parent.name).inserted else { continue }
+                for child in try DependencyResolver.requirements(kind,parent.dependencies ?? [],extras:Set(parent.extras ?? [])) {
+                    guard !targets.contains(child.name) else { throw Failure("\(parent.name) 仍依赖 \(child.name)") }
+                    if let item = installed.first(where:{ $0.name == child.name }) { stack.append(item) }
+                }
+            }
+            records.removeAll { $0.kind == kind && !keep.contains($0.name) }
+            messages = installed.filter { !keep.contains($0.name) }.map { "\($0.name) · 已移除" }
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys,.withoutEscapingSlashes]

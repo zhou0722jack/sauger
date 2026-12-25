@@ -28,6 +28,7 @@ struct PreviewPage: Identifiable {
         guard ["html","htm"].contains(entry.pathExtension.lowercased()),
               let base = URL(string:"\(Self.scheme)://project/") else { throw Failure("请选择 HTML 文件") }
         let html = try workspace.read(name)
+        let module = try Frontend.entry(html)
         self.name = name
         url = base.appendingPathComponent(entry.lastPathComponent)
         // The virtual root is the entry's own directory. No file:// or native paths.
@@ -35,14 +36,14 @@ struct PreviewPage: Identifiable {
         var pending = [directory.isEmpty ? "." : directory]
         let prefix = directory.isEmpty ? "" : directory + "/"
         var files: [String:Asset] = [:]
-        let markup = """
+        let header = """
         <!doctype html><meta charset="utf-8">
         <meta http-equiv="Content-Security-Policy" content="\(Self.policy)">
         <meta http-equiv="x-dns-prefetch-control" content="off">
         <meta name="viewport" content="width=device-width,initial-scale=1">
-        """ + html
-        files[entry.lastPathComponent] = Asset(mime:"text/html",data:Data(markup.utf8))
-        var total = markup.utf8.count, scanned = 0
+        """
+        var sources = [String:String]()
+        var total = header.utf8.count + html.utf8.count, scanned = 0, sourceBytes = 0
         while let dir = pending.popLast() {
             for path in try workspace.list(dir) {
                 try Task.checkCancellation()
@@ -52,6 +53,14 @@ struct PreviewPage: Identifiable {
                 if leaf.hasPrefix(".") || ["Pods","venv","DerivedData","__pycache__"].contains(leaf) { continue }
                 if path.hasSuffix("/") { pending.append(String(path.dropLast())); continue }
                 let ext = (leaf as NSString).pathExtension.lowercased()
+                let relative = String(path.dropFirst(prefix.count))
+                if module != nil && ["js","mjs","jsx","ts","tsx","vue","css","json"].contains(ext) {
+                    if let text = try? workspace.read(path) {
+                        sourceBytes += text.utf8.count
+                        guard sourceBytes <= 8 * 1024 * 1024 && sources.count < 1000 else { throw Failure("前端源码超过 8 MiB 或 1000 个文件") }
+                        sources[relative] = text
+                    }
+                }
                 guard let mime = Self.allowed[ext] else { continue }
                 let file = try workspace.url(path)
                 let attr = try file.resourceValues(forKeys:[.isRegularFileKey,.fileSizeKey])
@@ -62,9 +71,22 @@ struct PreviewPage: Identifiable {
                 let data = try Data(contentsOf:file)
                 guard data.count == size else { throw Failure("预览资源发生变化，请刷新") }
                 total += size
-                files[String(path.dropFirst(prefix.count))] = Asset(mime:mime,data:data)
+                files[relative] = Asset(mime:mime,data:data)
             }
         }
+        var markup = header + html
+        if let module {
+            let page = try Frontend.bundle(module,files:sources,assets:files.keys.filter { sources[$0] == nil })
+            let bundle = "__sauger_" + id.uuidString
+            markup = header + "<link rel=\"stylesheet\" href=\"./\(bundle).css\"><script defer src=\"./\(bundle).js\"></script>" + page.html
+            files[bundle + ".css"] = Asset(mime:"text/css",data:Data(page.css.utf8))
+            files[bundle + ".js"] = Asset(mime:"text/javascript",data:Data(page.code.utf8))
+            for (key,value) in Array(files) where key.hasPrefix("public/") {
+                let alias = String(key.dropFirst(7))
+                if files[alias] == nil { files[alias] = value }
+            }
+        }
+        files[entry.lastPathComponent] = Asset(mime:"text/html",data:Data(markup.utf8))
         resources = files
     }
 

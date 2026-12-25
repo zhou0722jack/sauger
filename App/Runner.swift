@@ -19,6 +19,13 @@ struct ProjectRunner: View {
     @State private var elapsed: TimeInterval?
     @State private var preview: PreviewPage?
     @State private var toolchains = false
+    @StateObject private var background = BackgroundRun()
+    @State private var direct = false
+    @State private var native = false
+    @State private var authorize = false
+    @State private var pendingTests = false
+    private var javascript: Bool { ["js","cjs","mjs"].contains((selected as NSString).pathExtension.lowercased()) }
+    private var useNode: Bool { javascript && native }
     private var web: Bool { ["html","htm"].contains((selected as NSString).pathExtension.lowercased()) }
 
     var body: some View {
@@ -29,28 +36,38 @@ struct ProjectRunner: View {
                         Text("选择文件").tag("")
                         ForEach(entries,id:\.self) { path in Text(path).tag(path) }
                     }.disabled(running != nil)
-                    if ["swift","m","mm","rs"].contains((selected as NSString).pathExtension.lowercased()) {
+                    if ["swift","m","mm","rs"].contains((selected as NSString).pathExtension.lowercased()) || selected.hasSuffix("Cargo.toml") {
                         Button("下载与管理工具链",systemImage:"arrow.down.circle") { toolchains = true }
                             .disabled(running != nil)
                     }
                     if !web {
+                        if javascript {
+                            Toggle("原生 Node.js 18 · 仅可信项目",isOn:$native)
+                                .accessibilityIdentifier("runner-native-node").disabled(running != nil)
+                        }
+                        if !useNode {
+                            Toggle("实时读写项目文件",isOn:$direct)
+                                .accessibilityIdentifier("runner-direct").disabled(running != nil)
+                        }
                         TextField("标准输入（可选，按行填写）",text:$stdin,axis:.vertical)
                             .lineLimit(1...6).font(.body.monospaced()).autocorrectionDisabled()
                             .textInputAutocapitalization(.never)
                             .disabled(running != nil)
                     }
                     Button {
-                        execute(tests:false)
+                        requestRun(tests:false)
                     } label: {
-                        Label(web ? "预览 HTML" : "运行文件",systemImage:web ? "safari" : "play.fill")
+                        Label(web ? "预览 HTML / Vite" : "运行文件",systemImage:web ? "safari" : "play.fill")
                     }.disabled(running != nil || selected.isEmpty).accessibilityIdentifier("run-source")
-                    Button("运行 Python 单元测试",systemImage:"checklist") { execute(tests:true) }
+                    Button("运行 Python 单元测试",systemImage:"checklist") { requestRun(tests:true) }
                         .disabled(running != nil)
                 } header: { Text(folder.lastPathComponent) }
                 footer: {
                     if entries.isEmpty { Text("请先添加 Python、JavaScript、C/C++、Go、Rust、Swift、Objective-C 或 HTML 文件。") }
                     else if web { Text("预览会运行本地 JavaScript，并加载入口目录下的样式和图片。请只运行可信项目。") }
-                    else { Text("程序使用项目文本快照，成功后可确认保存修改。Swift 和 C++ 编译可能耗时较长并占用较多内存。") }
+                    else if useNode { Text("原生 Node.js 可访问应用数据和网络，直接写入文件。只运行你信任的代码及依赖。").foregroundStyle(.orange) }
+                    else if direct { Text("程序可直接写入当前项目。运行失败或停止后，已写入的文件仍会保留。").foregroundStyle(.orange) }
+                    else { Text("程序使用项目文本快照，成功后可确认保存修改。可选择 Cargo.toml、go.mod 或 Package.swift 运行本地项目。") }
                 }
 
                 Section {
@@ -83,15 +100,27 @@ struct ProjectRunner: View {
                         .accessibilityLabel(console.trimmingCharacters(in:.whitespacesAndNewlines))
                         .accessibilityIdentifier("runner-output")
                 } header: { Text("输出与诊断") }
+                if !web { BackgroundRunControl(run:background,running:running != nil) }
             }
             .navigationTitle("运行与测试").navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement:.cancellationAction) { Button("完成") { dismiss() } }
+                ToolbarItem(placement:.cancellationAction) { Button("完成") { dismiss() }.disabled(running != nil) }
                 ToolbarItem(placement:.primaryAction) {
                     Button("刷新",systemImage:"arrow.clockwise") { refresh() }.disabled(running != nil)
                 }
             }
             .onAppear { refresh() }
+            .onChange(of:selected) { _,_ in direct = false; native = false }
+            .alert(useNode && !pendingTests ? "允许原生 Node.js 执行？" : "允许这次直接写入？",isPresented:$authorize) {
+                Button("取消",role:.cancel) {}
+                Button("信任并运行",role:.destructive) { execute(tests:pendingTests) }
+            } message: {
+                let label = pendingTests ? "Python 测试" : selected
+                let details = useNode && !pendingTests
+                    ? "代码及依赖可访问应用容器内的其他项目、聊天记录和网络。请只运行已审查的可信代码。"
+                    : "程序可直接修改项目文件，不再逐项确认。"
+                Text("\(folder.lastPathComponent) · \(label)\n\(details)失败或停止不会回滚文件。")
+            }
             .sheet(isPresented:$toolchains) { ToolchainView() }
             .sheet(item:$preview) { page in
                 WebPreview(folder:folder, initial:page)
@@ -108,7 +137,7 @@ struct ProjectRunner: View {
                         }
                 }.interactiveDismissDisabled()
             }
-        }.onDisappear { stop() }
+        }.interactiveDismissDisabled(running != nil).onDisappear { stop() }
     }
 
     private func stop() {
@@ -142,12 +171,33 @@ struct ProjectRunner: View {
         Task {
             do {
                 let available = try await Task.detached(priority:.userInitiated) { [folder] in
-                    try ProgramRequest.snapshot(Workspace(folder),types:Set(ProgramRequest.sourceTypes+["html","htm"])).keys.sorted()
+                    let types = Set(ProgramRequest.sourceTypes+["html","htm"])
+                    let workspace = try Workspace(folder)
+                    var pending = ["."], files = [String](), count = 0
+                    while let dir = pending.popLast() {
+                        for path in try workspace.list(dir) {
+                            count += 1
+                            guard count <= 8000 else { throw Failure("项目过大，请从终端选择子目录运行") }
+                            let name = (path as NSString).lastPathComponent
+                            if name.hasPrefix(".") || ["__pycache__","venv","Pods","DerivedData"].contains(name) { continue }
+                            if path.hasSuffix("/") { pending.append(String(path.dropLast())) }
+                            else if types.contains((name as NSString).pathExtension.lowercased()) ||
+                                LanguageProject.manifests[name] != nil { files.append(path) }
+                        }
+                    }
+                    return files.sorted()
                 }.value
                 entries = available
                 selected = available.contains(previous) ? previous : available.first ?? ""
             } catch { console = error.localizedDescription }
         }
+    }
+
+    private func requestRun(tests: Bool) {
+        if !web && (useNode && !tests || direct && !useNode) {
+            pendingTests = tests
+            authorize = true
+        } else { execute(tests:tests) }
     }
 
     private func execute(tests: Bool) {
@@ -168,14 +218,24 @@ struct ProjectRunner: View {
                     }.value
                     return
                 }
+                background.begin(tests:tests) { stop() }
+                defer { background.finish(success:status == 0 && !Task.isCancelled) }
+                if useNode && !tests {
+                    status = try await NativeNode.shared.run(folder:folder,entry:entry,input:content) { text in
+                        console = text
+                        background.update(waiting:false,outputBytes:text.utf8.count)
+                    }
+                    return
+                }
                 let runtime = Shell(root:folder)
                 shell = runtime
                 let command = tests ? "test-python" : "run '" + entry.replacingOccurrences(of:"'",with:"'\\''") + "'"
                 var result = try await runtime.start(command,cwd:folder,wait:300,
-                    stdin:content.isEmpty ? nil : content) { detail in await confirm(detail) }
+                    stdin:content.isEmpty ? nil : content,liveRoot:direct && !useNode && !web ? folder : nil) { detail in await confirm(detail) }
                 while true {
                     try Task.checkCancellation()
                     console += result.output
+                    background.update(waiting:result.waiting,outputBytes:console.utf8.count)
                     if result.truncated { console += "\n[输出已截断]\n" }
                     guard let id = result.sessionID else { status = result.exitCode; break }
                     if result.waiting && incoming == nil {
@@ -190,7 +250,8 @@ struct ProjectRunner: View {
                 await runtime.stopAll()
             } catch {
                 status = Task.isCancelled ? 130 : 125
-                console = Task.isCancelled ? "已停止" : error.localizedDescription
+                console += (console.isEmpty ? "" : "\n") + (Task.isCancelled ? "已停止" : error.localizedDescription)
+                await shell?.stopAll()
             }
         }
     }

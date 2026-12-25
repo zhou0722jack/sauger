@@ -26,19 +26,22 @@ import (
 	wsys "github.com/tetratelabs/wazero/sys"
 )
 
-// WASI receives a new in-memory snapshot per run. Never mount the app's
-// container or forward the device environment, credentials or network.
+// Only a manually approved invocation may get a filtered project volume.
+// The host path is never sent into WASI, the environment, or stdout.
 type Request struct {
-	Language    string
-	Entry       string
-	Sources     []string
-	Files       map[string]string
-	Args        []string
-	Stdin       string
-	Interactive bool
-	Writable    bool
-	BuildOnly   bool
-	console     *console
+	Language     string
+	Entry        string
+	Sources      []string
+	Files        map[string]string
+	Args         []string
+	Stdin        string
+	Interactive  bool
+	Writable     bool
+	LiveRoot     string
+	BuildOnly    bool
+	CompileFlags map[string][]string
+	ObjectsOnly  bool
+	console      *console
 }
 
 type Result struct {
@@ -53,6 +56,7 @@ type capture struct {
 	truncated   bool
 	console     *console
 	writes      *overlay
+	live        *liveVolume
 	interactive bool
 }
 
@@ -76,9 +80,13 @@ type files struct {
 	data    fstest.MapFS
 	scratch bool
 	writes  *overlay
+	live    *liveVolume
 }
 
 func (f *files) OpenFile(p string, flags sys.Oflag, mode fs.FileMode) (sys.File, sys.Errno) {
+	if f.live != nil && !virtualAsset(p) {
+		return f.live.open(p, flags)
+	}
 	key := strings.TrimPrefix(path.Clean("/"+p), "/")
 
 	if flags&(sys.O_CREAT|sys.O_TRUNC|sys.O_RDWR|sys.O_WRONLY) == 0 {
@@ -123,6 +131,9 @@ func (i *identified) Stat() (wsys.Stat_t, sys.Errno) {
 	return st, e
 }
 func (f *files) Stat(p string) (wsys.Stat_t, sys.Errno) {
+	if f.live != nil && !virtualAsset(p) {
+		return f.live.stat(p)
+	}
 	st, e := f.AdaptFS.Stat(p)
 	st.Ino = inode(p)
 	return st, e
@@ -318,9 +329,14 @@ func execute(ctx context.Context, binary []byte, data fstest.MapFS, args []strin
 	var in io.Reader = strings.NewReader("")
 	if !compiler {
 		fsys.writes = out.writes
+		fsys.live = out.live
 		in = out.reader(ctx, stdin)
 	}
-	fc := wazero.NewFSConfig().(sysfs.FSConfig).WithSysFSMount(fsys, "/")
+	var mount sys.FS = fsys
+	if len(args) > 1 && args[0] == "qjs" && args[1] == "/.sauger-node.js" {
+		mount = &nodeFS{FS: fsys, ctx: ctx}
+	}
+	fc := wazero.NewFSConfig().(sysfs.FSConfig).WithSysFSMount(mount, "/")
 	if args[0] == "program" {
 		fc = fc.(sysfs.FSConfig).WithSysFSMount(fsys, "x")
 	}
@@ -414,7 +430,11 @@ func run(ctx context.Context, base fs.FS, req Request, out *capture) error {
 				return fmt.Errorf("missing source: %s", source)
 			}
 			delete(data, "program.o")
-			if err := call("clang", append(args, "/"+source), true); err != nil {
+			invocation, err := compilerInvocation(args, source, lang, req.CompileFlags[source])
+			if err != nil {
+				return err
+			}
+			if err := call("clang", invocation, true); err != nil {
 				return err
 			}
 			object := data["program.o"]
@@ -425,6 +445,12 @@ func run(ctx context.Context, base fs.FS, req Request, out *capture) error {
 			data[key] = object
 			link = append(link, "/"+key)
 			debug.FreeOSMemory()
+		}
+		if req.ObjectsOnly {
+			if !req.BuildOnly {
+				return fmt.Errorf("objects cannot be executed")
+			}
+			return nil
 		}
 		link = append(link, "-lc")
 		if lang == "c++" {
@@ -466,7 +492,17 @@ func evaluate(ctx context.Context, base fs.FS, req Request, timeout time.Duratio
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	out := &capture{stop: cancel, console: req.console, interactive: req.Interactive}
-	if req.Writable {
+	if req.LiveRoot != "" {
+		volume, e := openVolume(req.LiveRoot)
+		if e != nil || req.Writable {
+			if volume != nil {
+				volume.close()
+			}
+			return Result{Code: 125, Output: "invalid live project authorization\n"}
+		}
+		defer volume.close()
+		out.live = volume
+	} else if req.Writable {
 		out.writes = newOverlay()
 	}
 	err := run(ctx, base, req, out)

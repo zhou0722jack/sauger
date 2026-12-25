@@ -65,6 +65,8 @@ struct Project: View {
     @State private var runner = false
     @State private var naming = false
     @State private var editor = false
+    @State private var server = false
+    @State private var database = false
     @State private var name = ""
     var body: some View {
         NavigationStack {
@@ -136,6 +138,10 @@ struct Project: View {
                     }
                 }
                 Section {
+                    Button("HTTP 开发服务器",systemImage:"network") { server = true }
+                        .disabled(app.busy || app.folder == nil).accessibilityIdentifier("project-http")
+                    Button("SQLite 数据库",systemImage:"cylinder.split.1x2") { database = true }
+                        .disabled(app.busy || app.folder == nil).accessibilityIdentifier("project-sqlite")
                     Button("运行单进程自检") { app.local("check") }.disabled(app.busy || app.folder == nil)
                     Button("检查 Git 仓库") { app.local("native") }.disabled(app.busy || app.folder == nil)
                     if !app.diagnostics.isEmpty { Text(app.diagnostics).font(.callout.monospaced()).textSelection(.enabled) }
@@ -150,6 +156,12 @@ struct Project: View {
                 }
                 .sheet(isPresented:$console) {
                     if let folder = app.folder { Console(folder:folder,author:app.author) }
+                }
+                .sheet(isPresented:$server) {
+                    if let folder = app.folder { DevelopmentServerView(root:folder) }
+                }
+                .sheet(isPresented:$database,onDismiss:{ app.changes = "" }) {
+                    if let folder = app.folder { DatabaseView(root:folder) }
                 }
                 .sheet(isPresented:$runner) {
                     if let folder = app.folder { ProjectRunner(folder:folder) }

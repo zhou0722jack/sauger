@@ -33,7 +33,7 @@ struct CommandState {
     sed [-nE] 's/原文/替换/g' / '2,5p' / '/模式/d'
     awk [-F 分隔符] '/模式/ {print $1, $NF}'
     curl [-fsS] https://公开白名单地址（仅直接 GET，不跟随跳转）
-    sh / bash 脚本子集：赋值、for、if/else、while、until、test、[ ]、set -e、简单整数运算
+    sh / bash 脚本子集：函数、local、return、source、$(命令)、for、if/elif、while、until、break/continue、set -euo pipefail、整数运算
     mkdir [-p]  touch  cp  mv  rm (单个文本文件)
     true  false  exit [0-255]  sleep [0-10]  help
     git status / diff [--cached | --stat] / branch / log --oneline
@@ -46,15 +46,17 @@ struct CommandState {
     run main.py / main.js / main.c / main.cpp
     run main.c lib.c -- 参数（最多八个同语言源码文件）
     go run main.go / rust main.rs / swift main.swift / objc main.m / node app.js
+    本地清单项目：go run . / go run ./cmd/app / cargo run / swift run
     make test / cmake --build build / ctest
     python -c 'print(42)' / js -e 'console.log(42)'
     python -m unittest discover / test-python
     node app.js / node -e 'console.log(42)'（QuickJS 的 CommonJS 兼容层）
     pip install six==1.17.0 / npm install is-number@7.0.0
-    pip 或 npm 支持 install、list、uninstall。仅纯 Python wheel 与 JS 包，依赖请逐个列出。
+    pip install -r requirements.txt / npm install（读取 package.json）
+    pip 和 npm 支持递归安装纯 Python wheel 与 JS 依赖、list、uninstall。含比较符的版本范围请加单引号。
     程序按需读入一行，或用管道、< 提供输入。成功后可保存文本更改。
     支持引号、$变量、$?、*、?、[a-z]、**、|、&&、||、;、<、>、>>。
-    grep 默认正则，-F 按字面搜索。无外部进程或命令替换。
+    grep 默认正则，-F 按字面搜索。无外部进程。
     """
 
     mutating func arguments(_ words: [CommandLine.Word], status: Int32) throws -> [String] {
@@ -227,6 +229,7 @@ struct CommandState {
             vars[String(cmd[..<equals])] = String(cmd[cmd.index(after:equals)...])
             return CommandOutput()
         }
+        if cmd.hasPrefix("./") && cmd.hasSuffix(".sh") { return try await script([cmd] + args,input:input) }
         if ["sh","bash"].contains(cmd) || (cmd == "run" && args.first?.hasSuffix(".sh") == true) {
             return try await script(args,input:input)
         }

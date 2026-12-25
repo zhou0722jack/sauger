@@ -94,7 +94,8 @@ actor Shell {
     }
 
     func start(_ command: String, cwd: URL, tty: Bool = false, wait: Int = 1000,
-               stdin: String? = nil, confirm: ((String) async -> Bool)? = nil) async throws -> ShellResult {
+               stdin: String? = nil, liveRoot: URL? = nil,
+               confirm: ((String) async -> Bool)? = nil) async throws -> ShellResult {
         try Task.checkCancellation()
         guard enabled else { throw Failure("未启用本地命令") }
         guard jobs.count < 4 else { throw Failure("已达到四个会话上限") }
@@ -129,7 +130,7 @@ actor Shell {
         counter += 1
         let id = counter
         let io = CommandIO()
-        let program = ProgramIO(confirm:confirm)
+        let program = ProgramIO(liveRoot:liveRoot,confirm:confirm)
         state.programIO = program
         let job = Task {
             var code: Int32 = 0

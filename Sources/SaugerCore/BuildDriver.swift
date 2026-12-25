@@ -8,12 +8,27 @@ enum BuildDriver {
         let words: [String]
         var buildOnly = false
         var stdin: String?
+        var flags = [String:[String]]()
+        var objectsOnly = false
+
+        func launch(label: String, args: [String], stdin: String? = nil) throws -> Self {
+            guard !objectsOnly else { throw Failure("无法执行静态库或对象文件") }
+            return Self(label:label, words:words+["--"]+args, stdin:stdin, flags:flags)
+        }
     }
 
     static func command(_ cmd: String, args: [String], state: CommandState, input: String?) async throws -> CommandOutput {
         var local = state
         guard local.scriptDepth < 2 else { throw Failure("不支持递归构建") }
         local.scriptDepth += 1
+        var args = args
+        if cmd == "make", args.first == "-C" {
+            guard args.count > 1 else { throw Failure("make -C 需要目录名") }
+            try check(args[1])
+            local.folder = try local.path(args[1])
+            try local.requireDirectory(local.folder)
+            args.removeFirst(2)
+        }
         let jobs: [Job]
         switch cmd {
         case "make":
@@ -30,9 +45,11 @@ enum BuildDriver {
             try Task.checkCancellation()
             let source = try job.stdin.map { try local.read($0) } ?? input
             let result: CommandOutput
-            if job.buildOnly {
-                var request = try ProgramRequest.prepare("run",args:Array(job.words.dropFirst()),state:local,input:nil)
-                request.buildOnly = true
+            if job.buildOnly || !job.flags.isEmpty {
+                var request = try ProgramRequest.prepare("run",args:Array(job.words.dropFirst()),state:local,input:source)
+                request.buildOnly = job.buildOnly
+                request.compileFlags = job.flags
+                request.objectsOnly = job.objectsOnly
                 result = try await request.execute(io:local.programIO,workspace:local.workspace,folder:local.folder)
             } else {
                 result = try await local.execute(job.words,input:source)
@@ -40,7 +57,8 @@ enum BuildDriver {
             log += "[\(job.label)]\n" + result.text
             if !log.hasSuffix("\n") { log += "\n" }
             if result.status != 0 { return CommandOutput(log,result.status) }
-            if job.buildOnly { log += "编译和链接已通过（仅内存验证，未执行或保存二进制）。\n" }
+            if job.objectsOnly { log += "对象文件编译已通过（仅内存验证，不导出静态库）。\n" }
+            else if job.buildOnly { log += "编译和链接已通过（仅内存验证，未执行或保存二进制）。\n" }
             if log.utf8.count > 1_048_576 { throw Failure("构建日志超过 1 MiB") }
         }
         return CommandOutput(log)
@@ -53,10 +71,48 @@ enum BuildDriver {
         else { throw Failure("无效的构建路径或目标 \(name.prefix(100))") }
     }
 
+    static func normalized(_ file: String, base: String = ".") throws -> String {
+        guard !file.isEmpty, !file.hasPrefix("/"), !file.hasPrefix("-") else { throw Failure("非法构建路径") }
+        var components = base == "." ? [] : base.split(separator:"/").map(String.init)
+        for c in file.split(separator:"/") {
+            if c == "." { continue }
+            if c == ".." {
+                guard !components.isEmpty else { throw Failure("构建路径超出项目目录") }
+                components.removeLast()
+            } else { components.append(String(c)) }
+        }
+        let value = components.isEmpty ? "." : components.joined(separator:"/")
+        try check(value)
+        return value
+    }
+
+    static func flags(_ raw:[String], state: CommandState) throws -> [String] {
+        guard raw.count <= 64 else { throw Failure("编译选项过多") }
+        return try raw.map { flag in
+            guard flag.utf8.count <= 1024,!flag.contains("\n") else { throw Failure("编译选项过长") }
+            if flag.hasPrefix("-I") {
+                let path = try normalized(String(flag.dropFirst(2)))
+                try state.requireDirectory(state.path(path))
+                return "-I" + path
+            }
+            if flag.hasPrefix("-D") || flag.hasPrefix("-U") {
+                let key = flag.dropFirst(2).prefix(while:{ $0 != "=" })
+                guard !key.isEmpty, key.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }) else {
+                    throw Failure("无效宏名称")
+                }
+                return flag
+            }
+            guard ["-std=c++11","-std=c++14","-std=c++17","-std=gnu++17","-std=c99","-std=c11","-std=gnu11","-std=gnu99",
+                   "-O0","-O1","-O2","-O3","-Os","-Oz","-Wall","-Wextra","-Werror","-Wpedantic","-pedantic","-w"].contains(flag)
+            else { throw Failure("内置编译器暂不支持选项 \(flag.prefix(80))") }
+            return flag
+        }
+    }
+
     static func sources(_ paths: [String], state: CommandState) throws -> [String] {
         var result = [String]()
-        for file in paths {
-            try check(file)
+        for path in paths {
+            let file = try normalized(path)
             _ = try state.read(file)
             if ["h","hpp","hh","inc"].contains((file as NSString).pathExtension.lowercased()) { continue }
             guard let lang = ProgramRequest.language(for:file), ["c","cpp"].contains(lang),
@@ -107,7 +163,7 @@ enum BuildDriver {
                 guard let end = text[index...].firstIndex(of:close) else { throw Failure("未闭合的变量引用") }
                 key = String(text[index..<end])
                 index = text.index(after:end)
-            } else if make && "@^<".contains(open) {
+            } else if make && "@^<*+".contains(open) {
                 key = String(open)
             } else { throw Failure("不支持的构建表达式") }
             guard let value = vars[key] else { throw Failure("未知构建变量 \(key.prefix(80))") }
@@ -116,149 +172,5 @@ enum BuildDriver {
         }
         guard out.utf8.count <= 65536 else { throw Failure("构建变量展开过长") }
         return out
-    }
-}
-
-struct MakePlan {
-    struct Rule {
-        let dependencies: [String]
-        var recipes = [String]()
-    }
-
-    let state: CommandState
-    private var rules = [String:Rule]()
-    private var vars = ["CC":"cc", "CXX":"c++", "CFLAGS":"", "CXXFLAGS":"", "CPPFLAGS":"", "LDFLAGS":"", "LDLIBS":""]
-    private var binaries = [String:[String]]()
-    private var objects = [String:[String]]()
-    private var visiting = Set<String>()
-    private var done = Set<String>()
-    private var jobs = [BuildDriver.Job]()
-    private var executed = Set<String>()
-    private var dry = false
-    private var variablesSize = 0
-
-    init(state: CommandState) { self.state = state }
-
-    mutating func parse(_ arguments: [String]) throws -> [BuildDriver.Job] {
-        var args = arguments[...]
-        var file = "Makefile"
-        if let first = args.first,first == "-f" {
-            args = args.dropFirst()
-            guard let path = args.popFirst() else { throw Failure("make -f 需要文件名") }
-            try BuildDriver.check(path)
-            file = path
-        } else if !FileManager.default.fileExists(atPath:try state.workspace.url(state.path(file)).path) {
-            file = "makefile"
-        }
-        if args.first == "-n" { dry = true; args = args.dropFirst() }
-        var previous = "", first = ""
-        for raw in try BuildDriver.lines(state.read(file)) {
-            let line = String(raw.prefix(while: { $0 != "#" })).trimmingCharacters(in:.whitespaces)
-            if line.isEmpty { continue }
-            if raw.hasPrefix("\t") {
-                guard !previous.isEmpty else { throw Failure("命令缺少对应目标") }
-                rules[previous]?.recipes.append(line.hasPrefix("@") ? String(line.dropFirst()) : line)
-                continue
-            }
-            previous = ""
-            if let eq = line.firstIndex(of:"=") {
-                let left = line[..<eq].trimmingCharacters(in:.whitespaces)
-                let op = left.last
-                let key = (op == ":" || op == "?" || op == "+") ? String(left.dropLast()).trimmingCharacters(in:.whitespaces) : left
-                guard !key.isEmpty,key.allSatisfy({$0.isLetter || $0.isNumber || $0 == "_"}) else { throw Failure("无效 Makefile 变量") }
-                if op == "?", vars[key]?.isEmpty == false { continue }
-                let rhs = line[line.index(after:eq)...].trimmingCharacters(in:.whitespaces)
-                let value = try BuildDriver.expand(rhs,vars,make:true)
-                let joined = op == "+" ? (vars[key] ?? "") + " " + value : value
-                variablesSize += joined.utf8.count
-                guard joined.utf8.count <= 65536, variablesSize <= 1_048_576 else { throw Failure("构建变量过长") }
-                vars[key] = joined
-                continue
-            }
-            let pair = try BuildDriver.expand(line,vars,make:true).split(separator:":",omittingEmptySubsequences:false)
-            guard pair.count == 2 else { throw Failure("无法识别 Makefile 规则 \(line.prefix(80))") }
-            let target = pair[0].trimmingCharacters(in:.whitespaces)
-            if target == ".PHONY" { continue }
-            try BuildDriver.check(target)
-            guard !target.contains(" "),!target.contains("%"),rules[target] == nil,rules.count < 256 else { throw Failure("仅支持不重复的单目标规则") }
-            let dependencies = pair[1].split(whereSeparator:\.isWhitespace).map(String.init)
-            try dependencies.forEach(BuildDriver.check)
-            rules[target] = Rule(dependencies:dependencies)
-            previous = target
-            if first.isEmpty { first = target }
-        }
-        guard !first.isEmpty else { throw Failure("没有可构建目标") }
-        for target in (args.isEmpty ? [first] : Array(args)) { try visit(target) }
-        if dry { return jobs }
-        return jobs.filter { !($0.buildOnly && executed.contains($0.label)) }
-    }
-
-    private mutating func visit(_ name: String) throws {
-        try BuildDriver.check(name)
-        if done.contains(name) { return }
-        guard visiting.count < 32,visiting.insert(name).inserted else { throw Failure("构建目标循环引用或超过深度限制") }
-        guard let rule = rules[name] else {
-            _ = try state.read(name)
-            visiting.remove(name)
-            done.insert(name)
-            return
-        }
-        for dep in rule.dependencies { try visit(dep) }
-        var env = vars
-        env["@"] = name
-        env["^"] = rule.dependencies.joined(separator:" ")
-        env["<"] = rule.dependencies.first ?? ""
-        for line in rule.recipes {
-            let expanded = try BuildDriver.expand(line,env,make:true)
-            let (args,stdin) = try BuildDriver.words(expanded)
-            guard let cmd = args.first else { throw Failure("缺少命令") }
-            if dry {
-                jobs.append(.init(label:name,words:["echo",expanded]))
-            } else if ["cc","gcc","clang","c++","g++","clang++"].contains(cmd) {
-                guard stdin == nil else { throw Failure("编译命令不接受标准输入") }
-                try compile(args,target:name)
-            } else if cmd.hasPrefix("./") {
-                let key = String(cmd.dropFirst(2))
-                guard let sources = binaries[key] else { throw Failure("未声明的可执行目标 \(key)") }
-                executed.insert(key)
-                jobs.append(.init(label:name,words:["run"]+sources+["--"]+args.dropFirst(),stdin:stdin))
-            } else {
-                guard ["echo","printf","true","false","cat","ls","grep","test","python","python3","test-python","js","qjs","run"].contains(cmd),
-                      !(cmd == "run" && args.dropFirst().first?.hasSuffix(".sh") == true),
-                      !(["python","python3"].contains(cmd) && args.dropFirst().starts(with:["-m","pip"])) else {
-                    throw Failure("不支持的 Makefile 指令 \(cmd)，已停止")
-                }
-                jobs.append(.init(label:name,words:args,stdin:stdin))
-            }
-            guard jobs.count <= 64 else { throw Failure("构建步骤过多") }
-        }
-        visiting.remove(name)
-        done.insert(name)
-    }
-
-    private mutating func compile(_ args: [String], target: String) throws {
-        var rest = args.dropFirst(), paths = [String](), output = target, object = false
-        while let word = rest.popFirst() {
-            if word == "-o" {
-                guard let file = rest.popFirst() else { throw Failure("缺少编译目标名") }
-                output = file.hasPrefix("./") ? String(file.dropFirst(2)) : file
-                try BuildDriver.check(output)
-            } else if word == "-c" { object = true }
-            else if ["-std=c++17","-O0","-I."].contains(word) { continue }
-            else if word.hasPrefix("-") { throw Failure("内置编译器暂不支持选项 \(word)") }
-            else {
-                paths += objects[word] ?? [word]
-                guard paths.count <= 64 else { throw Failure("编译输入文件过多") }
-            }
-        }
-        let sources = try BuildDriver.sources(paths,state:state)
-        guard (["c++","g++","clang++"].contains(args[0]) ? "cpp" : "c") == ProgramRequest.language(for:sources[0]) else {
-            throw Failure("编译器与文件类型不匹配")
-        }
-        if object { objects[output] = sources }
-        else {
-            binaries[output] = sources
-            jobs.append(.init(label:output,words:["run"]+sources,buildOnly:true))
-        }
     }
 }

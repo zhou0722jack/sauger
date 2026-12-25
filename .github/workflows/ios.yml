@@ -63,6 +63,7 @@ jobs:
       - name: Run Swift core and in-process Git tests on macOS
         env:
           SAUGER_GIT_LIVE: '1'
+          SAUGER_PACKAGE_LIVE: '1'
         run: |
           lib="$PWD/.vendor/libgit2.xcframework/macos-arm64/libgit2.framework"
           swift test -Xswiftc -DSAUGER_WASI -Xlinker "$PWD/.vendor/engine-macosx.a" \
@@ -125,8 +126,10 @@ jobs:
               assert (marker in exe) == expected, name
           binaries = [f for f in app.rglob("*") if f.is_file() and f.read_bytes()[:4] in
                       (bytes.fromhex("cffaedfe"), bytes.fromhex("cafebabe"))]
-          assert binaries == [app / "Sauger"], binaries
-          print("Only the app executable is bundled:", binaries)
+          node = app / "Frameworks/NodeMobile.framework/NodeMobile"
+          assert set(binaries) == {app / "Sauger", node}, binaries
+          assert int.from_bytes(node.read_bytes()[12:16], "little") == 6
+          print("App executable and in-process NodeMobile dylib:", binaries)
           PY
           for key in UIFileSharingEnabled LSSupportsOpeningDocumentsInPlace; do
             test "$(plutil -extract "$key" raw Payload/Sauger.app/Info.plist)" = true

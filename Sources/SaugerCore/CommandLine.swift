@@ -7,8 +7,9 @@ struct CommandLine {
         var pieces: [(String, Bool)] = []
         var glob = false
         var quoted = false
+        var rangeExpanded = false
         var constant: String? {
-            guard !pieces.contains(where: { $0.1 }) else { return nil }
+            guard !rangeExpanded,!pieces.contains(where: { $0.1 }) else { return nil }
             return pieces.map(\.0).joined()
         }
         func expand(_ vars: [String:String]) throws -> String {
@@ -16,7 +17,11 @@ struct CommandLine {
             for (part, variable) in pieces {
                 let text: String
                 if variable && part.hasPrefix("(") {
-                    text = try Self.arithmetic(String(part.dropFirst()),vars)
+                    text = try BashArithmetic.evaluate(String(part.dropFirst()),vars)
+                } else if variable && part.hasPrefix("{") {
+                    text = try BashParameter.expand(String(part.dropFirst()),vars)
+                } else if variable && part.hasPrefix("$(") {
+                    throw Failure("命令替换仅在内置脚本环境中执行")
                 } else { text = variable ? vars[part, default:""] : part }
                 guard result.utf8.count + text.utf8.count <= 65536 else { throw Failure("参数过长") }
                 result += text
@@ -24,33 +29,6 @@ struct CommandLine {
             return result
         }
 
-        // Only simple integer operands are evaluated; no variable value is
-        // parsed as shell source, arithmetic or another variable reference.
-        private static func arithmetic(_ raw: String,_ vars:[String:String]) throws -> String {
-            func integer(_ operand:String) throws -> Int {
-                let name = operand.trimmingCharacters(in:.whitespaces)
-                if let number = Int(name) { return number }
-                let key = name.hasPrefix("$") ? String(name.dropFirst()) : name
-                guard !key.isEmpty,key.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" }),
-                      let number = Int(vars[key] ?? "0") else { throw Failure("需要整数操作数") }
-                return number
-            }
-            let source = raw.trimmingCharacters(in:.whitespaces)
-            guard let op = source.dropFirst().firstIndex(where:{ "+-*/%".contains($0) }) else {
-                return try String(integer(source))
-            }
-            let x = try integer(String(source[..<op])), y = try integer(String(source[source.index(after:op)...]))
-            let value: (partialValue: Int,overflow:Bool)
-            switch source[op] {
-            case "+": value = x.addingReportingOverflow(y)
-            case "-": value = x.subtractingReportingOverflow(y)
-            case "*": value = x.multipliedReportingOverflow(by:y)
-            case "/": value = x.dividedReportingOverflow(by:y)
-            default: value = x.remainderReportingOverflow(dividingBy:y)
-            }
-            guard !value.overflow else { throw Failure("整数溢出或除以零") }
-            return String(value.partialValue)
-        }
     }
     struct Step {
         let gate: String
@@ -77,7 +55,10 @@ struct CommandLine {
             switch token {
             case .op(let op): startOfStatement = [";","\n","&&","||"].contains(op)
             case .word(let word):
-                if startOfStatement && !word.quoted && ["if","for","while","until","set"].contains(word.constant ?? "") {
+                if word.rangeExpanded || word.pieces.contains(where: { $0.1 && $0.0.hasPrefix("$(") }) ||
+                    (startOfStatement && !word.quoted &&
+                     (["if","for","while","until","set","function","source",".","unset","export","!","seq"].contains(word.constant ?? "")
+                      || word.constant?.hasSuffix("()") == true || word.constant?.hasPrefix("((") == true)) {
                     structured = true
                 }
                 startOfStatement = false
@@ -125,7 +106,8 @@ struct CommandLine {
             pipeline.append(cmd)
             all.append(Step(gate:gate,pipeline:pipeline))
         } else if !pipeline.isEmpty || ["&&","||"].contains(gate) { throw Failure("操作符后缺少命令") }
-        guard !all.isEmpty, all.reduce(0, { $0 + $1.pipeline.count }) <= 64 else { throw Failure("请输入 1 到 64 条命令") }
+        let limit = scriptBody ? 512 : 64
+        guard !all.isEmpty, all.reduce(0, { $0 + $1.pipeline.count }) <= limit else { throw Failure("请输入 1 到 \(limit) 条命令") }
         for step in all {
             for (i,c) in step.pipeline.enumerated() {
                 if i > 0 && c.input != nil || i+1 < step.pipeline.count && c.output != nil {
@@ -159,7 +141,7 @@ struct CommandLine {
                 word.quoted = true
                 guard i < chars.count else { throw Failure("转义不完整") }
                 let next = chars[i]
-                if quote == "\"" && !"\"\\$\n".contains(next) { literal.append("\\") }
+                if quote == "\"" && !"\"\\$`\n".contains(next) { literal.append("\\") }
                 if next != "\n" { literal.append(next); active = true }
                 i += 1
                 continue
@@ -167,13 +149,15 @@ struct CommandLine {
             if c == "$" {
                 if i+1 < chars.count, chars[i] == "(", chars[i+1] == "(" {
                     let start = i+2
-                    guard let end = chars[start...].firstIndex(of:")"),end+1 < chars.count,chars[end+1] == ")" else {
+                    i = start
+                    let expression = try BashDelimiter.take(chars, &i)
+                    guard i < chars.count, chars[i] == ")" else {
                         throw Failure("算术表达式未闭合")
                     }
                     flushText()
-                    word.pieces.append(("(" + String(chars[start..<end]),true))
+                    word.pieces.append(("(" + expression,true))
                     active = true
-                    i = end+2
+                    i += 1
                     continue
                 }
                 if i == chars.count || chars[i].isWhitespace || chars[i] == "\"" {
@@ -181,9 +165,24 @@ struct CommandLine {
                     active = true
                     continue
                 }
-                guard chars[i] != "(" else { throw Failure("不支持命令替换") }
+                if chars[i] == "(" {
+                    i += 1
+                    flushText()
+                    word.pieces.append(("$(" + (try BashDelimiter.take(chars,&i)),true))
+                    active = true
+                    continue
+                }
                 let braces = chars[i] == "{"
-                if braces { i += 1 }
+                if braces {
+                    i += 1
+                    guard let end = chars[i...].firstIndex(of:"}") else { throw Failure("变量名缺少 }") }
+                    let name = String(chars[i..<end])
+                    flushText()
+                    word.pieces.append((BashParameter.simple(name) ? name : "{"+name,true))
+                    i = end + 1
+                    active = true
+                    continue
+                }
                 guard i < chars.count else { throw Failure("变量名不完整") }
                 let start = i
                 if "?#@*".contains(chars[i]) || (!braces && chars[i].isNumber) { i += 1 }
@@ -193,14 +192,15 @@ struct CommandLine {
                 guard i > start else { throw Failure("无效变量") }
                 flushText()
                 word.pieces.append((String(chars[start..<i]),true))
-                if braces {
-                    guard i < chars.count, chars[i] == "}" else { throw Failure("变量名缺少 }") }
-                    i += 1
-                }
                 active = true
                 continue
             }
-            if c == "\u{60}" { throw Failure("不支持命令替换") }
+            if c == "\u{60}" {
+                flushText()
+                word.pieces.append(("$(" + (try BashDelimiter.backticks(chars,&i)),true))
+                active = true
+                continue
+            }
             if quote == nil {
                 if c == "\"" || c == "'" { quote = c; active = true; word.quoted = true; continue }
                 if !active && c == "#" {
@@ -220,7 +220,38 @@ struct CommandLine {
                 }
                 if c.isWhitespace { flush(); continue }
                 if "*?[".contains(c) { word.glob = true }
-                if "(){}".contains(c) { throw Failure("不支持分组或子命令，字面字符请加引号") }
+                if c == "(", !active, i < chars.count, chars[i] == "(" {
+                    i += 1
+                    let body = try BashDelimiter.take(chars,&i)
+                    guard i < chars.count, chars[i] == ")" else { throw Failure("未闭合的算术命令") }
+                    i += 1
+                    tokens.append(.word(Word(pieces:[( "((" + body + "))",false)])))
+                    continue
+                }
+                if c == "(", i < chars.count, chars[i] == ")" {
+                    if active { literal += "()" }
+                    else if case .word(var previous)? = tokens.last, previous.constant != nil {
+                        previous.pieces.append(("()",false))
+                        tokens[tokens.count - 1] = .word(previous)
+                    } else { throw Failure("函数名无效") }
+                    i += 1
+                    continue
+                }
+                if c == "{", !active, i < chars.count, !chars[i].isWhitespace,
+                   let end = chars[i...].firstIndex(of:"}"), end+1 == chars.count || chars[end+1].isWhitespace || ";|&".contains(chars[end+1]),
+                   let values = try BashRange.values(String(chars[i..<end])) {
+                    guard tokens.count + values.count < 4096 else { throw Failure("花括号展开过长") }
+                    for value in values { tokens.append(.word(Word(pieces:[(value,false)],quoted:true,rangeExpanded:true))) }
+                    i = end + 1
+                    continue
+                }
+                if c == "{" || c == "}" {
+                    flush()
+                    tokens.append(.word(Word(pieces:[(String(c), false)])))
+                    if c == "{" { tokens.append(.op(";")) }
+                    continue
+                }
+                if "()".contains(c) { throw Failure("不支持分组，字面字符请加引号") }
             }
             literal.append(c)
             active = true

@@ -44,7 +44,13 @@ actor ProgramIO {
     private var stream = true
     private var last = ContinuousClock.now
 
-    init(confirm: ((String) async -> Bool)? = nil) { self.confirm = confirm }
+    // Only the manual runner constructs this capability after explicit consent.
+    // Shell commands and model "full access" still default to reviewed snapshots.
+    nonisolated let liveRoot: URL?
+    init(liveRoot: URL? = nil, confirm: ((String) async -> Bool)? = nil) {
+        self.liveRoot = liveRoot
+        self.confirm = confirm
+    }
     var writable: Bool { confirm != nil }
     func start(_ token: UInt64) {
         id = token
@@ -115,10 +121,37 @@ actor ProgramIO {
 }
 
 extension ProgramRequest {
-    func execute(io: ProgramIO?, workspace: Workspace, folder: String) async throws -> CommandOutput {
+    func authorized(for io: ProgramIO?, workspace: Workspace, folder: String) async throws -> Self {
         var request = self
+        request.liveRoot = nil
         if io == nil { request.interactive = false }
         request.writable = await io?.writable ?? false
+        if let root = io?.liveRoot {
+            let fm = FileManager.default
+            guard folder == ".", root.isFileURL,
+                  try fm.attributesOfItem(atPath:root.path)[.type] as? FileAttributeType == .typeDirectory,
+                  root.standardizedFileURL.resolvingSymlinksInPath().path == workspace.root.path
+            else { throw Failure("实时文件授权只适用于已确认的项目根目录") }
+            #if !os(Windows)
+            // Fail before a compiler can see any unsafe snapshot entries.
+            for key in files.keys where !key.hasPrefix(".sauger-") && !key.hasPrefix("node_modules/") {
+                let path = try workspace.url(key)
+                if fm.fileExists(atPath:path.path) {
+                    let info = try fm.attributesOfItem(atPath:path.path)
+                    guard info[.type] as? FileAttributeType == .typeRegular,
+                          (info[.referenceCount] as? NSNumber)?.intValue == 1
+                    else { throw Failure("实时运行拒绝链接或特殊文件 · " + key) }
+                }
+            }
+            #endif
+            request.liveRoot = workspace.root.path
+            request.writable = false
+        }
+        return request
+    }
+
+    func execute(io: ProgramIO?, workspace: Workspace, folder: String) async throws -> CommandOutput {
+        let request = try await authorized(for:io,workspace:workspace,folder:folder)
         let response = try await request.perform(io:io)
         var output = await io?.finish(response.Output) ?? response.Output
         try Task.checkCancellation()

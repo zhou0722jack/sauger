@@ -1,4 +1,8 @@
 #pragma once
+#include "Frontend.h"
+#if defined(__APPLE__)
+int sg_node_host(const char *script, const char *directory);
+#endif
 #include <stdint.h>
 #include <stddef.h>
 unsigned long long sg_runtime_begin(void);

@@ -94,7 +94,106 @@ final class BuildTests: XCTestCase {
         XCTAssertFalse(failure.text.contains("never"))
     }
 
+    private func nestedProject() throws {
+        for dir in ["client","lib","include"] {
+            try FileManager.default.createDirectory(at:root.appendingPathComponent(dir),withIntermediateDirectories:true)
+        }
+        try put("include/math_demo.h","int plusOffset(int);\n")
+        try put("client/main.c","#include <stdio.h>\n#include <math_demo.h>\n#ifdef OFFSET\n#error leaked private flag\n#endif\nint main(void){printf(\"%d\\n\",plusOffset(40)); return 0;}\n")
+        try put("lib/math.c","#include <math_demo.h>\nint plusOffset(int x){return x+OFFSET;}\n")
+        try put("shared.mk","AR := ar\nCPPFLAGS = -Iinclude\n")
+        try put("Makefile","""
+        include shared.mk
+        OFFSET ?= 2
+        LIBSRC := $(wildcard lib/*.c)
+        OBJ = $(LIBSRC:.c=.o)
+        .PHONY: all run
+        all: demo
+        lib/%.o: lib/%.c
+        \t$(CC) $(CPPFLAGS) -DOFFSET=$(OFFSET) -c $< -o $@
+        libmath.a: $(OBJ)
+        \t$(AR) rcs $@ $^
+        demo: client/main.c libmath.a
+        \t$(CC) $(CPPFLAGS) $^ -o $@
+        run: demo
+        \t./demo
+        """)
+        try put("CMakeLists.txt","""
+        project(demo C)
+        include(config.cmake)
+        add_subdirectory(lib)
+        add_subdirectory(client)
+        enable_testing()
+        add_test(NAME math.check COMMAND demo)
+        add_test(NAME skip COMMAND demo a)
+        """)
+        try put("config.cmake","set(CMAKE_C_STANDARD 11)\nset(VALUE 2)\n")
+        try put("lib/CMakeLists.txt","""
+        add_library(math STATIC math.c)
+        target_include_directories(math PUBLIC ${CMAKE_SOURCE_DIR}/include)
+        target_compile_definitions(math PRIVATE OFFSET=${VALUE})
+        """)
+        try put("client/CMakeLists.txt","""
+        add_executable(demo)
+        target_sources(demo PRIVATE main.c)
+        target_link_libraries(demo PRIVATE math)
+        target_compile_options(demo PRIVATE -Wall)
+        """)
+    }
+
+    func testMakePatternsAndArchives() throws {
+        try nestedProject()
+        var plan = try MakePlan(state:state)
+        let jobs = try plan.parse(["run","OFFSET=7"])
+        XCTAssertEqual(jobs.count,1)
+        let run = try XCTUnwrap(jobs.first)
+        XCTAssertEqual(run.words,["run","client/main.c","lib/math.c","--"])
+        XCTAssertEqual(run.flags["lib/math.c"],["-Iinclude","-DOFFSET=7"])
+        XCTAssertEqual(run.flags["client/main.c"],["-Iinclude"])
+        var library = try MakePlan(state:state)
+        XCTAssertTrue(try XCTUnwrap(library.parse(["libmath.a"]).first).objectsOnly)
+        var dryRun = try MakePlan(state:state)
+        XCTAssertEqual(try dryRun.parse(["-n","run"]).count,4)
+    }
+
+    func testCMakeSubdirectoriesAndPublicUsage() throws {
+        try nestedProject()
+        var plan = try CMakePlan(state:state)
+        let jobs = try plan.parse("ctest",["-R","^math","-E","^skip$"])
+        XCTAssertEqual(jobs.count,1)
+        XCTAssertEqual(jobs[0].words,["run","client/main.c","lib/math.c","--"])
+        XCTAssertEqual(jobs[0].flags["lib/math.c"],["-std=c11","-Iinclude","-DOFFSET=2"])
+        XCTAssertEqual(jobs[0].flags["client/main.c"],["-std=c11","-Wall","-Iinclude"])
+        var library = try CMakePlan(state:state)
+        XCTAssertTrue(try XCTUnwrap(library.parse("cmake",["--build","build","--target","math"]).first).objectsOnly)
+        try put("CMakeLists.txt","add_executable(check main.c)\nadd_library(dep STATIC add.c)\nadd_dependencies(check dep)")
+        var ordered = try CMakePlan(state:state)
+        XCTAssertEqual(try ordered.parse("cmake",["--build","build","-t","check"]).map(\.label),["dep","check"])
+    }
+
+    func testRejectUnsafeBuildExpressions() throws {
+        for file in ["A=$(A)\nx:\n\techo $(A)", "include Makefile", "x:\n\tcc -I../ main.c", "x:\n\tcc -load main.c"] {
+            try put("Makefile",file)
+            var plan = try MakePlan(state:state)
+            XCTAssertThrowsError(try plan.parse([]),file)
+        }
+        for file in ["add_subdirectory(..)","add_subdirectory(.)","add_executable(a main.c)\nadd_dependencies(a a)",
+                     "add_executable(a main.c)\ntarget_compile_options(a PRIVATE -load)"] {
+            try put("CMakeLists.txt",file)
+            var plan = try CMakePlan(state:state)
+            XCTAssertThrowsError(try plan.parse("cmake",[]),file)
+        }
+    }
+
     #if SAUGER_WASI
+    func testNestedBuildsExecute() async throws {
+        try nestedProject()
+        for (cmd,args) in [("make",["run"]),("ctest",["-R","^math"])] {
+            let result = try await BuildDriver.command(cmd,args:args,state:state,input:nil)
+            XCTAssertEqual(result.status,0,result.text)
+            XCTAssertTrue(result.text.contains("42"),result.text)
+        }
+    }
     func testActualCompilationAndCTest() async throws {
         try put("Makefile",make)
         let built = try await BuildDriver.command("make",args:[],state:state,input:nil)

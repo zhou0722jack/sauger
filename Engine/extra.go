@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"path"
 	"runtime/debug"
 	"strings"
 	"testing/fstest"
@@ -19,6 +20,13 @@ func runExtra(ctx context.Context, base fs.FS, req Request, out *capture, data f
 	case "node":
 		return runNode(ctx, base, req, out, data)
 	case "rust":
+		edition := "2021"
+		if path.Base(req.Entry) == "Cargo.toml" {
+			var e error
+			if edition, e = cargoProject(&req, data); e != nil {
+				return e
+			}
+		}
 		if err := unpack(base, "rustlibs.tar.gz", data); err != nil {
 			return err
 		}
@@ -26,14 +34,21 @@ func runExtra(ctx context.Context, base fs.FS, req Request, out *capture, data f
 		if err != nil {
 			return err
 		}
-		args := []string{"miri", "--sysroot", "/sysroot", req.Entry, "--target", "x86_64-unknown-linux-gnu", "--edition", "2021", "-Zmiri-ignore-leaks", "--color=never", "--"}
+		args := []string{"miri", "--sysroot", "/sysroot", req.Entry, "--target", "x86_64-unknown-linux-gnu", "--edition", edition, "-Zmiri-ignore-leaks", "--color=never", "--"}
 		return execute(ctx, binary, data, append(args, req.Args...), req.Stdin, out, false)
 	case "go":
+		target := "/" + req.Entry
+		if path.Base(req.Entry) == "go.mod" {
+			var e error
+			if target, e = goProject(&req, data); e != nil {
+				return e
+			}
+		}
 		binary, err := fs.ReadFile(base, "go.wasm")
 		if err != nil {
 			return err
 		}
-		return execute(ctx, binary, data, append([]string{"go", "/" + req.Entry}, req.Args...), req.Stdin, out, false)
+		return execute(ctx, binary, data, append([]string{"go", target}, req.Args...), req.Stdin, out, false)
 	}
 	return fmt.Errorf("unsupported language: %s", req.Language)
 }
@@ -60,6 +75,14 @@ func runFrontend(ctx context.Context, base fs.FS, req Request, out *capture, dat
 	var compiler, linker string
 	var args, link []string
 	if req.Language == "swift" {
+		var libs []swiftModule
+		if path.Base(req.Entry) == "Package.swift" {
+			var err error
+			libs, err = swiftProject(&req)
+			if err != nil {
+				return err
+			}
+		}
 		sdk := fstest.MapFS{}
 		if err := unpack(base, "swift-sysroot-core.tar.gz", sdk); err != nil {
 			return err
@@ -77,7 +100,39 @@ func runFrontend(ctx context.Context, base fs.FS, req Request, out *capture, dat
 		const lib = "/sysroot/swift/lib/swift_static"
 		const wasi = "/sysroot/wasi-sysroot/lib/wasm32-wasip1"
 		args = []string{"swift-frontend", "-frontend", "-c", "-primary-file", "/" + req.Entry, "-target", "wasm32-unknown-wasip1", "-disable-objc-interop", "-sdk", "/sysroot/wasi-sysroot", "-resource-dir", lib, "-use-static-resource-dir", "-module-cache-path", "/build/module-cache", "-no-color-diagnostics", "-empty-abi-descriptor", "-module-name", "main", "-o", "/program.o"}
+		var objects []string
+		if len(libs) > 0 {
+			for _, m := range libs {
+				moduleFile := "/tmp/" + m.name + ".swiftmodule"
+				object := "/tmp/" + m.name + ".o"
+				flags := append([]string{"swift-frontend", "-frontend", "-c", "-whole-module-optimization", "-parse-as-library", "-I", "/tmp"}, args[5:len(args)-4]...)
+				flags = append(flags, "-module-name", m.name, "-emit-module-path", moduleFile, "-o", object)
+				for _, s := range m.inputs {
+					flags = append(flags, "/"+s)
+				}
+				if err := frontend(ctx, base, compiler, data, flags, out); err != nil {
+					return err
+				}
+				debug.FreeOSMemory()
+				if data[moduleFile[1:]] == nil || data[object[1:]] == nil {
+					return fmt.Errorf("Swift 库 %s 未生成编译产物", m.name)
+				}
+				objects = append(objects, object)
+			}
+			args = append(args, "-I", "/tmp")
+		}
+		if len(req.Sources) > 0 || hasMainAttribute(string(data[req.Entry].Data)) {
+			inputs := []string{"-whole-module-optimization", "/" + req.Entry}
+			if path.Base(req.Entry) != "main.swift" || hasMainAttribute(string(data[req.Entry].Data)) {
+				inputs = append(inputs, "-parse-as-library")
+			}
+			for _, source := range req.Sources {
+				inputs = append(inputs, "/"+source)
+			}
+			args = append(append(args[:3:3], inputs...), args[5:]...)
+		}
 		link = []string{"wasm-ld", "-m", "wasm32", "-L" + lib + "/wasi", "-L" + wasi, wasi + "/crt1-command.o", lib + "/wasi/wasm32/swiftrt.o", "/program.o", "-lswiftSwiftOnoneSupport", "-lswiftCore", "-lswift_Concurrency", "-lswift_StringProcessing", "-lswift_RegexParser", "-ldl", "-lc++", "-lc++abi", "-lm", "-lwasi-emulated-mman", "-lwasi-emulated-signal", "-lwasi-emulated-process-clocks", "--threads=1", "--global-base=4096", "--table-base=4096", "-z", "stack-size=131072", "-lc", lib + "/clang/lib/wasip1/libclang_rt.builtins-wasm32.a", "-o", "/program.wasm"}
+		link = append(link, objects...)
 	} else {
 		if err := unpack(base, "objc-sys.tar.gz", data); err != nil {
 			return err

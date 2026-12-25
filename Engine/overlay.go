@@ -116,6 +116,9 @@ func (o *overlay) open(data fstest.MapFS, p string, flags sys.Oflag) (sys.File, 
 }
 
 func (f *files) Mkdir(p string, _ fs.FileMode) sys.Errno {
+	if f.live != nil {
+		return f.live.mkdir(p)
+	}
 	if f.scratch && scratchPath(p) {
 		key := strings.TrimPrefix(p, "/")
 		if f.data[key] != nil {

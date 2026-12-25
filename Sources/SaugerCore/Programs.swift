@@ -6,7 +6,7 @@ import os
 import DeviceShell
 #endif
 
-// Only the snapshot crosses the runtime boundary. Never pass a host path.
+// liveRoot is optional host-side authorization. Never pass it into the guest.
 struct ProgramRequest: Codable, Sendable {
     let language: String
     let entry: String
@@ -17,10 +17,13 @@ struct ProgramRequest: Codable, Sendable {
     var interactive = false
     var writable = false
     var buildOnly = false
+    var liveRoot: String? = nil
+    var compileFlags = [String:[String]]()
+    var objectsOnly = false
 
     static let sourceTypes = ["py","js","mjs","cjs","c","cc","cpp","cxx","go","rs","swift","m","mm"]
     static let dependencies = Set(sourceTypes + ["h","hpp","hh","inc","json","csv","txt","tsv"])
-    static let commands = ["python","python3","js","qjs","quickjs","run","cc","clang","c++","clang++","test-python","go","rust","swift","objc","node"]
+    static let commands = ["python","python3","js","qjs","quickjs","run","cc","clang","c++","clang++","test-python","go","rust","swift","objc","node","cargo"]
 
     static func language(for name: String) -> String? {
         switch (name as NSString).pathExtension.lowercased() {
@@ -60,6 +63,7 @@ struct ProgramRequest: Codable, Sendable {
     }
 
     static func prepare(_ command: String, args: [String], state: CommandState, input: String?) throws -> ProgramRequest {
+        if let project = try LanguageProject.prepare(command,args:args,state:state,input:input) { return project }
         var values = args
         var language: String
         switch command {
@@ -114,7 +118,12 @@ struct ProgramRequest: Codable, Sendable {
             if !values.isEmpty { values.removeFirst() }
         }
         guard values.count <= 128, (input?.utf8.count ?? 0) <= 1048576 else { throw Failure("参数或标准输入过长") }
-        var files = try snapshot(state.workspace,folder:state.folder)
+        var files = [String:String]()
+        if state.programIO?.liveRoot != nil && ["js","node","python"].contains(language) {
+            if inline == nil && !entry.isEmpty { files[entry] = try state.workspace.read(entry) }
+        } else {
+            files = try snapshot(state.workspace,folder:state.folder)
+        }
         try Packages.inject(language:language,workspace:state.workspace,folder:state.folder,files:&files)
         if let inline { files[entry] = inline }
         guard language == "unittest" || files[entry] != nil else { throw Failure("找不到入口文件 \(entry)") }
