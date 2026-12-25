@@ -1,0 +1,181 @@
+import Foundation
+
+enum Tools {
+    static func function(_ name: String, _ help: String, _ args: [String:String] = [:],
+                         optional: [String] = []) -> Object {
+        let fields = args.mapValues { type -> Object in
+            if type == "questions" {
+                let string = ["type":"string"]
+                let choice: Object = ["type":"object","properties":["label":string,"description":string],
+                                      "required":["label","description"],"additionalProperties":false]
+                let options: Object = ["type":"array","items":choice,"minItems":2,"maxItems":3]
+                let question: Object = ["type":"object","required":["id","header","question","options"],
+                    "properties":["id":string,"header":string,"question":string,"options":options] as Object,
+                    "additionalProperties":false]
+                return ["type":"array","items":question,"minItems":1,"maxItems":3]
+            }
+            if type == "plan" {
+                return ["type":"array","items":["type":"object","properties":[
+                    "step":["type":"string"], "status":["type":"string","enum":["pending","in_progress","completed"] as [String]] as Object
+                ], "required":["step","status"],"additionalProperties":false] as Object]
+            }
+            return ["type":type]
+        }
+        return ["type":"function","name":name,"description":help,"strict":false,
+                "parameters":["type":"object","properties":fields,"additionalProperties":false,
+                              "required":args.keys.filter { !optional.contains($0) }.sorted()] as Object]
+    }
+
+    static func specs(customPatch: Bool) -> [Object] {
+        let patch = "Edit UTF-8 files relative to project. Use *** Begin Patch, *** Add File: path (+ lines), *** Delete File: path, or *** Update File: path with optional *** Move to: path and @@ hunks (space context, - old, + new), then *** End Patch. Each directive on its own line."
+        return [
+            function("list_files", "List a project directory. Use . for root.", ["path":"string"]),
+            function("read_file", "Read numbered lines. Offset starts at 1.", ["path":"string","offset":"integer","limit":"integer"],optional:["offset","limit"]),
+            function("search_text","Find literal text in project UTF-8 files.",["query":"string"]),
+            function("view_image","Inspect a local PNG or JPEG.",["path":"string"]),
+            customPatch ? ["type":"custom","name":"apply_patch","description":patch,"format":["type":"text"]] :
+                function("apply_patch",patch,["patch":"string"]),
+            function("exec_command","Run Bash after approval. Relative workdir. Running processes return session_id. Use write_stdin to continue.",
+                     ["cmd":"string","workdir":"string","yield_time_ms":"integer","tty":"boolean","max_output_tokens":"integer"],
+                     optional:["workdir","yield_time_ms","tty","max_output_tokens"]),
+            function("write_stdin","Write characters to a running session. Empty chars polls output.",
+                     ["session_id":"integer","chars":"string","yield_time_ms":"integer","max_output_tokens":"integer"],
+                     optional:["chars","yield_time_ms","max_output_tokens"]),
+            function("update_plan","Update task steps. At most one in_progress.",["plan":"plan","explanation":"string"],optional:["explanation"]),
+            function("request_user_input","Ask one to three questions with choices and wait for answers.",["questions":"questions"]),
+            function("send_message_to_user_async","Show progress to the user.",["message":"string"]),
+            function("environment_info","Get the current OS and selected shell."),
+            function("curr_time","Return current ISO 8601 time."),
+            function("sleep","Pause briefly, at most 10 seconds.",["duration_ms":"integer"])
+        ]
+    }
+
+    static func validate(_ args: Object, against spec: Object) throws {
+        guard let parameters = spec["parameters"] as? Object,
+              let fields = parameters["properties"] as? [String:Object],
+              let required = parameters["required"] as? [String],
+              required.allSatisfy({ args[$0] != nil }) else { throw Failure("工具参数缺失") }
+        for (key,value) in args {
+            let valid: Bool
+            switch fields[key]?["type"] as? String {
+            case "string": valid = value is String
+            case "integer": valid = value is Int && (value as? NSNumber).map { String(cString: $0.objCType) != "c" } == true
+            case "boolean": valid = (value as? NSNumber).map { String(cString: $0.objCType) == "c" } ?? false
+            case "array": valid = value is [Object]
+            default: valid = false
+            }
+            if !valid { throw Failure("无效的工具参数 \(key)") }
+        }
+    }
+}
+
+struct Review: Identifiable {
+    let id = UUID()
+    let title: String
+    let detail: String
+    var needsText = false
+    var options: [String] = []
+}
+
+enum Activity {
+    case delta(String)
+    case message(String)
+    case tool(String, String)
+    case plan(String)
+}
+
+struct LocalTools {
+    let workspace: Workspace
+    let shell: Shell
+    let review: (Review) async -> String?
+    let emit: (Activity) -> Void
+
+    private func ask(_ title: String, _ detail: String, text: Bool = false) async throws -> String {
+        guard let answer = await review(Review(title: title, detail: detail, needsText: text)) else {
+            throw Failure("用户拒绝了本次操作，请勿重试")
+        }
+        try Task.checkCancellation()
+        return answer
+    }
+
+    func run(_ name: String, _ args: Object) async throws -> Any {
+        func str(_ key: String) -> String { args[key] as? String ?? "" }
+        func number(_ key: String, _ fallback: Int) -> Int { args[key] as? Int ?? fallback }
+        let path = str("path")
+        let wait = number("yield_time_ms",1000)
+        switch name {
+        case "list_files": return try workspace.list(path).joined(separator:"\n")
+        case "read_file":
+            let lines = try workspace.read(path).components(separatedBy:"\n")
+            let start = max(1,number("offset",1))-1
+            return lines.enumerated().dropFirst(min(start,lines.count)).prefix(min(800,max(1,number("limit",200))))
+                .map { "\($0.offset+1)  \($0.element)" }.joined(separator:"\n")
+        case "search_text": return try workspace.search(str("query"))
+        case "view_image":
+            let file = try workspace.url(path)
+            let meta = try file.resourceValues(forKeys: [.fileSizeKey,.isRegularFileKey])
+            guard meta.isRegularFile == true, let size = meta.fileSize, size <= 3_000_000 else { throw Failure("图片超过 3 MB 或文件不可用") }
+            let data = try Data(contentsOf:file)
+            let mime: String
+            if data.starts(with: [137,80,78,71,13,10,26,10]) { mime = "image/png" }
+            else if data.starts(with: [255,216,255]) { mime = "image/jpeg" }
+            else { throw Failure("仅支持 PNG 和 JPEG") }
+            _ = try await ask("发送图片给模型",path)
+            return [["type":"input_image","image_url":"data:\(mime);base64," + data.base64EncodedString()]]
+        case "apply_patch":
+            let patch = str("patch")
+            let changes = try workspace.prepare(patch)
+            _ = try await ask("审阅 \(changes.count) 项文件变更", patch)
+            try workspace.commit(changes)
+            return "已写入 " + changes.map(\.path).joined(separator:", ")
+        case "exec_command":
+            let relative = args["workdir"] as? String ?? "."
+            let cwd = try workspace.url(relative)
+            _ = try await ask("运行 Bash · \(relative)",str("cmd") + "\n\n命令可能访问项目外的文件或网络。输出将发送到当前中转站。")
+            return try await shell.start(str("cmd"), cwd: cwd, tty: args["tty"] as? Bool ?? false, wait: wait).text
+        case "write_stdin":
+            let id = number("session_id",-1)
+            if !str("chars").isEmpty { _ = try await ask("向会话 \(id) 输入",str("chars")) }
+            return try await shell.poll(id, chars:str("chars"), wait:wait).text
+        case "update_plan":
+            let plan = args["plan"] as? [Object] ?? []
+            guard !plan.isEmpty, plan.filter({ $0["status"] as? String == "in_progress" }).count <= 1 else { throw Failure("计划格式有误") }
+            let result = try plan.map { item -> String in
+                guard let step = item["step"] as? String, let state = item["status"] as? String,
+                      let icon = ["pending":"○","in_progress":"◉","completed":"✓"][state] else { throw Failure("计划状态有误") }
+                return icon + " " + step
+            }
+            emit(.plan(result.joined(separator:"\n")))
+            return "计划已更新"
+        case "request_user_input":
+            let questions = args["questions"] as? [Object] ?? []
+            guard (1...3).contains(questions.count) else { throw Failure("问题数量无效") }
+            var answers = [String:[String:[String]]]()
+            for q in questions {
+                try Task.checkCancellation()
+                guard let id = q["id"] as? String, answers[id] == nil,
+                      let header = q["header"] as? String, let question = q["question"] as? String,
+                      let options = q["options"] as? [[String:String]], (2...3).contains(options.count),
+                      options.allSatisfy({ $0["label"] != nil && $0["description"] != nil })
+                else { throw Failure("问题格式无效") }
+                let detail = question + "\n\n" + options.map {
+                    ($0["label"] ?? "") + "  " + ($0["description"] ?? "")
+                }.joined(separator:"\n")
+                let request = Review(title:header,detail:detail,needsText:true,options:options.compactMap { $0["label"] })
+                guard let response = await review(request) else { throw Failure("用户拒绝回答") }
+                answers[id] = ["answers":[response]]
+            }
+            return try json(["answers":answers])
+        case "send_message_to_user_async": emit(.message(str("message"))); return "已展示"
+        case "environment_info":
+            return "\(ProcessInfo.processInfo.operatingSystemVersionString) · Bash \(shell.bash) · cwd . · requires approval"
+        case "curr_time": return ISO8601DateFormatter().string(from:Date())
+        case "sleep":
+            let ms = number("duration_ms",0)
+            guard (1...10000).contains(ms) else { throw Failure("等待范围为 1 到 10000 毫秒") }
+            try await Task.sleep(nanoseconds:UInt64(ms)*1_000_000)
+            return "已等待 \(ms) 毫秒"
+        default: throw Failure("当前版本不支持 \(name)")
+        }
+    }
+}

@@ -1,0 +1,90 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 77;
+	objects = {
+		100000000000000000000001 = {
+			isa = PBXProject;
+			attributes = { BuildIndependentTargetsInParallel = YES; LastUpgradeCheck = 1600; };
+			buildConfigurationList = 100000000000000000000010;
+			developmentRegion = "zh-Hans";
+			knownRegions = ("zh-Hans", en, Base);
+			mainGroup = 100000000000000000000002;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 100000000000000000000003;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (100000000000000000000007,);
+		};
+		100000000000000000000002 = {
+			isa = PBXGroup;
+			children = (100000000000000000000004,100000000000000000000005,100000000000000000000016,100000000000000000000003,);
+			sourceTree = "<group>";
+		};
+		100000000000000000000003 = {
+			isa = PBXGroup;
+			children = (100000000000000000000006,);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		100000000000000000000004 = {isa = PBXFileSystemSynchronizedRootGroup; path = App; sourceTree = "<group>"; };
+		100000000000000000000005 = {isa = PBXFileSystemSynchronizedRootGroup; path = Sources; sourceTree = "<group>"; };
+		100000000000000000000006 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Sauger.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		100000000000000000000007 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 100000000000000000000011;
+			buildPhases = (100000000000000000000008,100000000000000000000009,10000000000000000000000A,);
+			buildRules = ();
+			dependencies = ();
+			fileSystemSynchronizedGroups = (100000000000000000000004,100000000000000000000005,);
+			name = Sauger;
+			productName = Sauger;
+			productReference = 100000000000000000000006;
+			productType = "com.apple.product-type.application";
+		};
+		100000000000000000000008 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		100000000000000000000009 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		10000000000000000000000A = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		100000000000000000000010 = {isa = XCConfigurationList; buildConfigurations = (100000000000000000000012,100000000000000000000013,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		100000000000000000000011 = {isa = XCConfigurationList; buildConfigurations = (100000000000000000000014,100000000000000000000015,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		100000000000000000000012 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				ENABLE_TESTABILITY = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+			};
+			name = Debug;
+		};
+		100000000000000000000013 = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CLANG_ENABLE_MODULES = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 5.0;
+				SWIFT_COMPILATION_MODE = wholemodule;
+			};
+			name = Release;
+		};
+		100000000000000000000014 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 100000000000000000000016;
+			buildSettings = {};
+			name = Debug;
+		};
+		100000000000000000000015 = {
+			isa = XCBuildConfiguration;
+			baseConfigurationReference = 100000000000000000000016;
+			buildSettings = {};
+			name = Release;
+		};
+		100000000000000000000016 = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Sauger.xcconfig; sourceTree = SOURCE_ROOT; };
+	};
+	rootObject = 100000000000000000000001;
+}

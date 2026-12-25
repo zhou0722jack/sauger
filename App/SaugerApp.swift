@@ -1,0 +1,264 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+private let mint = Color(red:0.38,green:0.91,blue:0.76)
+private let ink = Color(red:0.048,green:0.069,blue:0.094)
+private let surface = Color(red:0.095,green:0.124,blue:0.159)
+
+@main
+struct SaugerApp: App {
+    @StateObject private var session = Session()
+    var body: some Scene {
+        WindowGroup {
+            TabView(selection:$session.tab) {
+                Chat().tabItem { Label("会话",systemImage:"bubble.left.and.text.bubble.right") }.tag(0)
+                Project().tabItem { Label("项目",systemImage:"folder") }.tag(1)
+                Changes().tabItem { Label("变更",systemImage:"arrow.triangle.branch") }.tag(2)
+                SettingsPage().tabItem { Label("设置",systemImage:"slider.horizontal.3") }.tag(3)
+            }
+            .tint(mint).preferredColorScheme(.dark)
+            .sheet(isPresented:Binding(get:{ session.review != nil },set:{ if !$0 { session.answer(nil) } })) {
+                if let review = session.review { Approval(item:review).id(review.id).interactiveDismissDisabled() }
+            }
+            .alert("Sauger",isPresented:Binding(get:{ session.error != nil },set:{ if !$0 { session.error = nil } })) {
+                Button("知道了") { session.error = nil }
+            } message: { Text(session.error ?? "") }
+            .environmentObject(session)
+        }
+    }
+}
+
+private struct Chat: View {
+    @EnvironmentObject var app: Session
+    @State private var confirming = false
+    var body: some View {
+        NavigationStack {
+            VStack(spacing:0) {
+                HStack(spacing:8) {
+                    Button { app.tab = 1 } label: {
+                        Label(app.folder?.lastPathComponent ?? "选择项目",systemImage:"folder.fill")
+                    }
+                    Spacer()
+                    Button(app.model.isEmpty ? "连接模型" : app.model) { app.tab = 3 }
+                        .foregroundStyle(.secondary)
+                }.lineLimit(1).font(.caption.monospaced()).padding(.horizontal,18).padding(.vertical,12)
+                Divider()
+                if app.entries.isEmpty {
+                    Spacer()
+                    VStack(alignment:.leading,spacing:14) {
+                        Image(systemName:"terminal.fill").font(.system(size:42)).foregroundStyle(mint)
+                        Text("从哪里开始？").font(.largeTitle.bold())
+                        Text("选择项目和模型，然后描述你想做的修改。").font(.subheadline).foregroundStyle(.secondary)
+                        ForEach(["梳理这个项目的目录结构","检查尚未提交的改动","运行测试并找出失败原因"],id:\.self) { prompt in
+                            Button { app.draft = prompt } label: {
+                                HStack {
+                                    Text(prompt).foregroundStyle(.white)
+                                    Spacer()
+                                    Image(systemName:"arrow.up.left")
+                                }.padding(15).background(surface,in:RoundedRectangle(cornerRadius:14))
+                            }
+                        }
+                    }.padding(22)
+                    Spacer()
+                } else {
+                    ScrollViewReader { reader in
+                        ScrollView {
+                            LazyVStack(alignment:.leading,spacing:20) {
+                                ForEach(app.entries) { entry in EntryRow(item:entry) }
+                                if !app.live.isEmpty { Text(app.live).textSelection(.enabled) }
+                                if app.busy { ProgressView().controlSize(.small) }
+                                Color.clear.frame(height:2).id("end")
+                            }.padding(18).frame(maxWidth:.infinity,alignment:.leading)
+                        }.scrollDismissesKeyboard(.interactively)
+                            .onChange(of:app.entries.count,initial:true) { _,_ in reader.scrollTo("end",anchor:.bottom) }
+                            .onChange(of:app.live) { _,_ in reader.scrollTo("end",anchor:.bottom) }
+                    }
+                }
+                HStack(alignment:.bottom) {
+                    TextField("描述任务…",text:$app.draft,axis:.vertical)
+                        .lineLimit(1...5).padding(.vertical,11).padding(.leading,8)
+                    Button { if app.busy { app.stop() } else { app.send() } } label: {
+                        Image(systemName:app.busy ? "stop.fill" : "arrow.up")
+                            .bold().frame(width:42,height:42).foregroundStyle(ink)
+                            .background(app.busy ? Color.orange : mint,in:Circle())
+                    }.accessibilityLabel(app.busy ? "停止" : "发送")
+                    .disabled(!app.busy && app.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                }.padding(8).background(surface,in:RoundedRectangle(cornerRadius:24))
+                    .overlay(RoundedRectangle(cornerRadius:24).stroke(.white.opacity(0.1)))
+                    .padding(14)
+            }.background(ink).navigationTitle("Sauger").navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement:.topBarTrailing) {
+                        Button("清空",systemImage:"trash") { confirming = true }.disabled(app.busy || app.entries.isEmpty)
+                    }
+                }
+                .confirmationDialog("清空当前项目与模型的会话记录？",isPresented:$confirming,titleVisibility:.visible) {
+                    Button("清空记录",role:.destructive) { app.clear() }
+                }
+        }
+    }
+}
+
+private struct EntryRow: View {
+    let item: Entry
+    var body: some View {
+        if item.title == "你" {
+            Text(item.text).padding(13).background(surface,in:RoundedRectangle(cornerRadius:16))
+                .frame(maxWidth:.infinity,alignment:.trailing).textSelection(.enabled)
+        } else if ["Sauger","计划","已停止","本地历史"].contains(item.title) {
+            VStack(alignment:.leading,spacing:6) {
+                Text(item.title).font(.caption.bold()).foregroundStyle(item.title == "已停止" ? .orange : mint)
+                Text(item.text).lineSpacing(4).textSelection(.enabled)
+            }
+        } else {
+            DisclosureGroup {
+                Text(item.text).font(.caption.monospaced()).textSelection(.enabled)
+                    .frame(maxWidth:.infinity,alignment:.leading).padding(.top,8)
+            } label: {
+                Label(item.title,systemImage:"terminal").font(.subheadline.monospaced())
+            }.padding(12).background(surface,in:RoundedRectangle(cornerRadius:12))
+        }
+    }
+}
+
+private struct Approval: View {
+    @EnvironmentObject var app: Session
+    let item: Review
+    @State private var answer = ""
+    var body: some View {
+        NavigationStack {
+            VStack(spacing:16) {
+                ScrollView {
+                    Text(item.detail).font(.callout.monospaced()).textSelection(.enabled)
+                        .frame(maxWidth:.infinity,alignment:.leading)
+                }
+                if item.needsText {
+                    ForEach(item.options.indices,id:\.self) { index in
+                        Button(item.options[index]) { app.answer(item.options[index]) }
+                            .buttonStyle(.bordered)
+                    }
+                    TextField("输入回答",text:$answer,axis:.vertical).textFieldStyle(.roundedBorder)
+                }
+                HStack {
+                    Button("拒绝",role:.destructive) { app.answer(nil) }
+                    Spacer()
+                    Button(item.needsText ? "回复" : "允许这一次") { app.answer(answer) }
+                        .buttonStyle(.borderedProminent).foregroundStyle(ink)
+                }.controlSize(.large)
+            }.padding().navigationTitle(item.title).navigationBarTitleDisplayMode(.inline)
+        }.tint(mint)
+    }
+}
+
+private struct Project: View {
+    @EnvironmentObject var app: Session
+    @State private var picker = false
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("工作目录") {
+                    Label(app.folder?.lastPathComponent ?? "尚未选择",systemImage:"folder.fill")
+                    Button("从“文件”选择目录") { picker = true }.disabled(app.busy)
+                }
+                Section("本机运行环境") {
+                    Text(app.bash).font(.caption.monospaced())
+                    Button("检查 Bash 与 Git") { app.local("check") }.disabled(app.busy || app.folder == nil)
+                    Button("测试交互式终端") { app.local("pty") }.disabled(app.busy || app.folder == nil)
+                    if !app.diagnostics.isEmpty { Text(app.diagnostics).font(.caption.monospaced()).textSelection(.enabled) }
+                }
+                Text("请使用已安装 Bash 和 Git 的受信任环境。目录访问权限和启动进程的权限需分别验证。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }.navigationTitle("项目")
+                .fileImporter(isPresented:$picker,allowedContentTypes:[.folder]) { result in
+                    do { try app.select(result.get()) }
+                    catch { app.error = error.localizedDescription }
+                }
+        }
+    }
+}
+
+private struct Changes: View {
+    @EnvironmentObject var app: Session
+    var body: some View {
+        NavigationStack {
+            Group {
+                if app.changes.isEmpty {
+                    ContentUnavailableView("查看工作树",systemImage:"arrow.triangle.branch",
+                        description:Text("选择项目后刷新，查看 Git 状态、已暂存和未暂存的差异。"))
+                } else {
+                    ScrollView([.horizontal,.vertical]) {
+                        LazyVStack(alignment:.leading,spacing:4) {
+                            ForEach(Array(app.changes.components(separatedBy:"\n").enumerated()),id:\.offset) { _,line in
+                                Text(line).font(.caption.monospaced())
+                                    .foregroundStyle(line.hasPrefix("+") ? mint : line.hasPrefix("-") ? .orange : .white)
+                            }
+                        }.textSelection(.enabled).padding()
+                    }
+                }
+            }.navigationTitle("变更")
+                .toolbar { Button("刷新",systemImage:"arrow.clockwise") { app.local("git") }.disabled(app.busy || app.folder == nil) }
+        }
+    }
+}
+
+private struct SettingsPage: View {
+    @EnvironmentObject var app: Session
+    @State private var url = ""
+    @State private var model = ""
+    @State private var key = ""
+    @State private var bash = ""
+    @State private var custom = false
+    @State private var saved = false
+    private var target: URL? { try? Connection.resolve(url) }
+
+    func save(test: Bool) {
+        do {
+            let address = try Connection.resolve(url)
+            let secret = try key.isEmpty ? Vault.read(address) : key
+            let config = try Connection(url,model:model,key:secret,customPatch:custom)
+            try app.configure(config,path:bash)
+            key = ""
+            saved = true
+            if test { app.checkRelay() }
+        } catch { app.error = error.localizedDescription }
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("https://relay.example/v1",text:$url).keyboardType(.URL)
+                        .onChange(of:url) { _,_ in key = ""; saved = false }
+                    SecureField("API Key · 留空使用该地址已保存的密钥",text:$key)
+                    TextField("模型 ID",text:$model)
+                    Toggle("自由格式补丁",isOn:$custom)
+                } header: { Text("Responses API") }
+                footer: {
+                    Text(target?.absoluteString ?? "输入 HTTPS 中转站地址") +
+                    Text("\n密钥仅保存在当前设备的钥匙串。更换地址需绑定对应密钥。默认使用 JSON 函数补丁。")
+                }
+                Section("RootHide") {
+                    TextField("Bash 绝对路径",text:$bash)
+                    Button("只保存 Bash 路径") {
+                        do { try app.saveBash(bash); app.tab = 1 }
+                        catch { app.error = error.localizedDescription }
+                    }
+                }
+                Section {
+                    Button("保存") { save(test:false) }
+                    Button("保存并测试工具回传") { save(test:true) }
+                    if saved { Text(app.probe.isEmpty ? "已保存" : app.probe).font(.footnote) }
+                    Button("删除该地址的密钥",role:.destructive) {
+                        do {
+                            try Vault.remove(Connection.resolve(url))
+                            key = ""; saved = false; app.reset()
+                        } catch { app.error = error.localizedDescription }
+                    }
+                } footer: { Text("测试只发送合成内容，会向中转站发起两次模型请求，可能产生费用。") }
+            }.disabled(app.busy).autocorrectionDisabled().textInputAutocapitalization(.never)
+                .navigationTitle("设置").onAppear {
+                    url = app.endpoint; model = app.model; bash = app.bash; custom = app.customPatch
+                }
+        }
+    }
+}

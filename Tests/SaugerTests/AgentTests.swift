@@ -1,0 +1,134 @@
+import XCTest
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+@testable import SaugerCore
+
+private final class Script: Transport {
+    var steps: [([Object]) throws -> [Object]]
+    init(_ steps: [([Object]) throws -> [Object]]) { self.steps = steps }
+
+    func send(_ request: URLRequest, delta: @escaping (String) -> Void) async throws -> [Object] {
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? Object)
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"),"Bearer demo")
+        XCTAssertEqual(body["store"] as? Bool, false)
+        XCTAssertFalse(steps.isEmpty)
+        guard !steps.isEmpty else { throw Failure("unexpected request") }
+        let items = try steps.removeFirst()(XCTUnwrap(body["input"] as? [Object]))
+        var stream = EventStream()
+        let response: Object = ["type":"response.completed","response":["status":"completed","output":items] as Object]
+        _ = try stream.line("data: " + json(response),delta:delta)
+        return try XCTUnwrap(stream.line("",delta:delta))
+    }
+}
+
+private func call(_ name: String, _ id: String, _ args: Object) throws -> Object {
+    ["type":"function_call","call_id":id,"name":name,"arguments":try json(args)]
+}
+
+private func say(_ text: String) -> [Object] {
+    [["type":"message","role":"assistant","content":[["type":"output_text","text":text]]]]
+}
+
+final class AgentTests: XCTestCase {
+    func testToolContract() async throws {
+        let specs = Tools.specs(customPatch:false)
+        let names = specs.compactMap { $0["name"] as? String }
+        XCTAssertEqual(names.count,Set(names).count)
+        let exec = try XCTUnwrap(specs.first { $0["name"] as? String == "exec_command" })
+        try Tools.validate(object(#"{"cmd":"ls","tty":true,"yield_time_ms":1}"#),against:exec)
+        XCTAssertThrowsError(try Tools.validate(["cmd":"ls","unexpected":false],against:exec))
+        XCTAssertThrowsError(try Tools.validate(["cmd":123],against:exec))
+        let stdin = try XCTUnwrap(specs.first { $0["name"] as? String == "write_stdin" })
+        try Tools.validate(["session_id":1],against:stdin)
+        let question: Object = ["id":"mode","header":"模式","question":"选择一种模式",
+            "options":[["label":"A","description":"first"],["label":"B","description":"second"]]]
+        let tools = LocalTools(workspace:try Workspace(FileManager.default.temporaryDirectory),shell:Shell(),
+                               review:{ $0.options.last },emit:{_ in})
+        let answer = try await tools.run("request_user_input",["questions":[question]])
+        XCTAssertEqual(answer as? String,#"{"answers":{"mode":{"answers":["B"]}}}"#)
+    }
+
+    func testURLAndSSE() throws {
+        for (value,expected) in [("","/v1/responses"),("/v1/","/v1/responses"),("/proxy/v1/responses","/proxy/v1/responses")] {
+            XCTAssertEqual(try Connection.resolve("https://example.org"+value).path,expected)
+        }
+        for url in ["http://example.org","https://name:secret@example.org","https://example.org?key=secret"] {
+            XCTAssertThrowsError(try Connection.resolve(url))
+        }
+        var s = EventStream()
+        var out = ""
+        for line in [": ping","",#"data: {"type":"response.output_text.delta","#,
+                     #"data: "delta":"你好"}"#,"",#"data: {"type":"response.function_call_arguments.delta","delta":"{"}"#,""] {
+            XCTAssertNil(try s.line(line){out += $0})
+        }
+        XCTAssertEqual(out,"你好")
+        _ = try s.line("data: [DONE]"){ _ in }
+        XCTAssertThrowsError(try s.line(""){_ in})
+    }
+
+    func testProbe() async throws {
+        let mock = Script([{ _ in [try call("probe_echo","abc",[:])] }, { input in
+            XCTAssertEqual(input.last?["call_id"] as? String,"abc")
+            return say(try XCTUnwrap(input.last?["output"] as? String))
+        }])
+        let agent = Agent(connection:try Connection("https://example.org",model:"test",key:"demo"),relay:mock)
+        let report = try await agent.probe()
+        XCTAssertTrue(report.contains("通过"))
+    }
+
+    func testRepair() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:dir) }
+        let w = try Workspace(dir)
+        try "no\n".write(to: w.url("value.txt"),atomically:true,encoding:.utf8)
+        let test: Object = ["cmd":"grep -q yes value.txt","yield_time_ms":5000]
+        let mock = Script([
+            { _ in [try call("read_file","1",["path":"value.txt"]),try call("exec_command","2",test)] },
+            { input in
+                XCTAssertEqual(input.suffix(2).compactMap { $0["call_id"] as? String }, ["1","2"])
+                XCTAssertTrue((input.last?["output"] as? String)?.contains("exit_code=1") == true)
+                return [["type":"custom_tool_call","name":"apply_patch","call_id":"3",
+                         "input":"*** Begin Patch\n*** Update File: value.txt\n@@\n-no\n+yes\n*** End Patch"]]
+            },
+            { input in
+                XCTAssertEqual(input.last?["type"] as? String,"custom_tool_call_output")
+                return [try call("exec_command","4",test)]
+            },
+            { input in
+                XCTAssertTrue((input.last?["output"] as? String)?.contains("exit_code=0") == true)
+                return say("ok")
+            }
+        ])
+        let agent = Agent(connection:try Connection("https://example.org",model:"test",key:"demo",customPatch:true),relay:mock)
+        var count = 0
+        let tools = LocalTools(workspace:w,shell:Shell(),review:{_ in count += 1; return ""},emit:{_ in})
+        let result = try await agent.turn("repair",tools:tools)
+        XCTAssertEqual(result.reply,"ok")
+        XCTAssertEqual(count,3)
+        XCTAssertEqual(try w.read("value.txt"),"yes\n")
+    }
+
+    func testDeniedAndDuplicate() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:dir) }
+        let w = try Workspace(dir)
+        let patch = try call("apply_patch","1",["patch":"*** Begin Patch\n*** Add File: b\n+v\n*** End Patch"])
+        let mock = Script([{_ in [patch]},{ input in
+            XCTAssertTrue((input.last?["output"] as? String)?.contains("拒绝") == true)
+            return [patch]
+        }])
+        var count = 0
+        let tools = LocalTools(workspace:w,shell:Shell(),review:{ _ in count += 1; return nil },emit:{_ in})
+        let agent = Agent(connection:try Connection("https://example.org",model:"test",key:"demo"),relay:mock)
+        do {
+            _ = try await agent.turn("write",tools:tools)
+            XCTFail("duplicate should be blocked")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("重复")) }
+        XCTAssertEqual(count,1)
+        XCTAssertThrowsError(try w.read("b"))
+    }
+}

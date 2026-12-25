@@ -1,0 +1,235 @@
+import SwiftUI
+
+@MainActor
+final class Session: ObservableObject {
+    @Published var endpoint = UserDefaults.standard.string(forKey:"endpoint") ?? ""
+    @Published var model = UserDefaults.standard.string(forKey:"model") ?? ""
+    @Published var bash = UserDefaults.standard.string(forKey:"bash") ?? Shell.defaultPath
+    @Published var customPatch = UserDefaults.standard.bool(forKey:"custom")
+    @Published var folder: URL?
+    @Published var entries: [Entry] = []
+    @Published var draft = ""
+    @Published var live = ""
+    @Published var task: Task<Void,Never>?
+    @Published var review: Review?
+    @Published var error: String?
+    @Published var changes = ""
+    @Published var diagnostics = ""
+    @Published var probe = ""
+    @Published var tab = 0
+    private var reply: CheckedContinuation<String?,Never>?
+    private var history: [Object] = []
+    private var journal: Journal?
+    private var activeShell: Shell?
+    private var access: URL?
+    private var consent = false
+    private var turnID = UUID()
+    var busy: Bool { task != nil }
+    var scope: String { [folder?.path ?? "",endpoint,model].joined(separator:"\n") }
+
+    init() {
+        do { journal = try Journal() } catch { self.error = error.localizedDescription }
+        if let data = UserDefaults.standard.data(forKey:"folder") {
+            var stale = false
+            do {
+                let url = try URL(resolvingBookmarkData:data,options:[],relativeTo:nil,bookmarkDataIsStale:&stale)
+                try select(url)
+            } catch { self.error = "请重新选择项目目录" }
+        }
+    }
+
+    func select(_ url: URL) throws {
+        guard !busy else { return }
+        let granted = url.startAccessingSecurityScopedResource()
+        do {
+            _ = try Workspace(url)
+            let bookmark = try url.bookmarkData(options:.minimalBookmark,includingResourceValuesForKeys:nil,relativeTo:nil)
+            UserDefaults.standard.set(bookmark,forKey:"folder")
+        } catch {
+            if granted { url.stopAccessingSecurityScopedResource() }
+            throw error
+        }
+        access?.stopAccessingSecurityScopedResource()
+        access = granted ? url : nil
+        folder = url
+        changes = ""
+        diagnostics = ""
+        reset()
+        tab = 0
+    }
+
+    func reset() {
+        history.removeAll()
+        draft = ""
+        live = ""
+        entries.removeAll()
+        consent = false
+        do {
+            if let saved = try journal?.load(scope), !saved.isEmpty {
+                entries = saved + [Entry("本地历史","以下为新上下文，旧记录不会自动发送。")]
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func clear() {
+        do { try journal?.clear(scope); reset() }
+        catch { self.error = error.localizedDescription }
+    }
+
+    func saveBash(_ path: String) throws {
+        guard !busy, path.hasPrefix("/"), !path.contains("\n") else { throw Failure("请在任务结束后填写 Bash 绝对路径") }
+        bash = path
+        UserDefaults.standard.set(path,forKey:"bash")
+        diagnostics = ""
+    }
+
+    func configure(_ config: Connection, path: String) throws {
+        guard !busy else { throw Failure("请先停止当前任务") }
+        guard path.hasPrefix("/"), !path.contains("\n") else { throw Failure("请输入 Bash 的绝对路径") }
+        try Vault.save(config.key,for:config.endpoint)
+        endpoint = config.endpoint.absoluteString
+        model = config.model
+        customPatch = config.customPatch
+        try saveBash(path)
+        let defaults = UserDefaults.standard
+        defaults.set(endpoint,forKey:"endpoint")
+        defaults.set(model,forKey:"model")
+        defaults.set(customPatch,forKey:"custom")
+        diagnostics = ""
+        probe = ""
+        reset()
+    }
+
+    func connection() throws -> Connection {
+        let url = try Connection.resolve(endpoint)
+        return try Connection(endpoint,model:model,key:Vault.read(url),customPatch:customPatch)
+    }
+
+    private func append(_ entry: Entry) {
+        entries.append(entry)
+        do { try journal?.write(entry,scope:scope) }
+        catch { self.error = error.localizedDescription }
+    }
+
+    private func ask(_ item: Review) async -> String? {
+        guard !Task.isCancelled else { return nil }
+        return await withCheckedContinuation { pending in
+            reply = pending
+            review = item
+        }
+    }
+
+    func answer(_ value: String?) {
+        review = nil
+        let continuation = reply
+        reply = nil
+        continuation?.resume(returning:value)
+    }
+
+    func stop() {
+        task?.cancel()
+        answer(nil)
+        if let shell = activeShell { Task { await shell.stopAll() } }
+    }
+
+    func checkRelay() {
+        guard !busy else { return }
+        probe = "正在验证模型和工具回传…"
+        task = Task {
+            defer { task = nil }
+            do { probe = try await Agent(connection:connection()).probe() }
+            catch { probe = Task.isCancelled ? "已停止" : error.localizedDescription }
+        }
+    }
+
+    func local(_ kind: String) {
+        guard !busy, let folder else { return }
+        let command: String
+        switch kind {
+        case "git":
+            command = "git --no-pager status -sb && git --no-pager diff --no-ext-diff --no-textconv && git --no-pager diff --cached --no-ext-diff --no-textconv"
+        case "pty":
+            command = #"test -t 0 && read -r line && test "$line" = sauger && printf 'PTY_OK\n'"#
+        default:
+            command = "set -o pipefail && printf 'Shell OK\\n' && command -v git && git --version && git --exec-path && git status --short && git diff --stat | cat"
+        }
+        let shell = Shell(bash:bash)
+        activeShell = shell
+        task = Task {
+            defer { task = nil; activeShell = nil }
+            do {
+                guard await ask(Review(title:"在本机执行",detail:command + "\n\n仅用于你信任的项目。结果不会发送给中转站。")) != nil else { return }
+                let tty = kind == "pty"
+                var result = try await shell.start(command,cwd:folder,tty:tty,wait:tty ? 200 : 10000)
+                var text = result.text
+                if tty, let id = result.sessionID {
+                    result = try await shell.poll(id,chars:"sauger\n",wait:5000)
+                    text += "\n" + result.text
+                }
+                if result.sessionID != nil { text += "\n已超时，停止进程。" }
+                if kind == "git" { changes = text } else { diagnostics = text }
+            } catch {
+                if !Task.isCancelled {
+                    if kind == "git" { changes = error.localizedDescription }
+                    else { diagnostics = error.localizedDescription }
+                }
+            }
+            await shell.stopAll()
+        }
+    }
+
+    private func receive(_ event: Activity, id: UUID) {
+        guard id == turnID, task?.isCancelled == false else { return }
+        switch event {
+        case .delta(let fragment): live += fragment
+        case .message(let text): live = ""; append(Entry("Sauger",text))
+        case .tool(let name,let detail): append(Entry(name,detail))
+        case .plan(let text): append(Entry("计划",text))
+        }
+    }
+
+    func send() {
+        let prompt = draft.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !busy, !prompt.isEmpty else { return }
+        guard let folder else { tab = 1; return }
+        let config: Connection
+        do { config = try connection() }
+        catch { tab = 3; self.error = error.localizedDescription; return }
+        let id = UUID()
+        turnID = id
+        let shell = Shell(bash:bash)
+        activeShell = shell
+        task = Task {
+            defer { live = ""; task = nil; activeShell = nil }
+            if !consent {
+                let details = """
+                \(folder.lastPathComponent) → \(config.endpoint.absoluteString)
+
+                将发送你的消息、项目指令、模型读取的代码、图片及命令结果。仅对可信项目和中转站继续。记录保存在本机，可随时清除。
+                """
+                guard await ask(Review(title:"允许本次会话共享源码？",detail:details)) != nil else { return }
+                consent = true
+            }
+            draft = ""
+            append(Entry("你",prompt))
+            changes = ""
+            let events = AsyncStream<Activity>.makeStream()
+            let renderer = Task {
+                for await event in events.stream { receive(event,id:id) }
+            }
+            do {
+                let tools = LocalTools(workspace:try Workspace(folder),shell:shell,
+                    review:{ item in await self.ask(item) },
+                    emit:{ event in events.continuation.yield(event) })
+                history = try await Agent(connection:config).turn(prompt,history:history,tools:tools)
+                events.continuation.finish()
+                await renderer.value
+            } catch {
+                events.continuation.finish()
+                await renderer.value
+                history = []
+                append(Entry("已停止", (Task.isCancelled ? "用户取消" : error.localizedDescription) + "。下次任务会重新读取项目，已完成的文件更改仍保留。"))
+            }
+        }
+    }
+}
