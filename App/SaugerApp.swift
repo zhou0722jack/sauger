@@ -239,6 +239,7 @@ private struct Approval: View {
 
 private struct Project: View {
     @EnvironmentObject var app: Session
+    @State private var console = false
     @State private var naming = false
     @State private var name = ""
     var body: some View {
@@ -284,31 +285,24 @@ private struct Project: View {
                 if let folder = app.folder {
                     Button("打开 \(folder.lastPathComponent) 的会话") { app.tab = 0 }
                 }
-                Section("本机运行环境") {
-                    Label(app.shellEnabled ? "本地工具与 Bash" : "本地工具模式",systemImage:"checkmark.circle.fill")
-                        .foregroundStyle(mint)
-                    Text("可直接浏览、搜索和修改文件，查看 Git 状态与差异。")
-                        .font(.subheadline).foregroundStyle(.secondary)
-                    Button("检查本地 Git（无需 Bash）") { app.local("native") }.disabled(app.busy || app.folder == nil)
-                    if !app.diagnostics.isEmpty { Text(app.diagnostics).font(.caption.monospaced()).textSelection(.enabled) }
-                }
                 Section {
-                    DisclosureGroup("高级选项 · Bash 与 RootHide Git") {
-                        Text(app.bash == Shell.bundledPath ? "内置 Bash · RootHide Git" : app.bash)
-                            .font(.caption.monospaced())
-                        Button("检查并启用 Bash") { app.local("check") }.disabled(app.busy || app.folder == nil)
-                        if app.shellEnabled {
-                            Button("测试交互式终端") { app.local("pty") }.disabled(app.busy || app.folder == nil)
-                            Button("仅使用本地工具") { app.useNativeTools() }.disabled(app.busy)
-                        }
-                        if !app.shellDiagnostic.isEmpty {
-                            Text(app.shellDiagnostic).font(.caption.monospaced()).textSelection(.enabled)
-                        }
-                    }
+                    Button {
+                        console = true
+                    } label: {
+                        Label("打开项目终端",systemImage:"terminal.fill")
+                    }.disabled(app.busy || app.folder == nil)
+                    Button("运行单进程自检") { app.local("check") }.disabled(app.busy || app.folder == nil)
+                    Button("检查 Git 仓库") { app.local("native") }.disabled(app.busy || app.folder == nil)
+                    if !app.diagnostics.isEmpty { Text(app.diagnostics).font(.callout.monospaced()).textSelection(.enabled) }
+                } header: {
+                    Text("内置命令 · 单进程")
                 } footer: {
-                    Text("默认不启动子进程。仅在系统允许且检查通过后，Agent 才可请求执行命令。")
+                    Text("直接执行项目内命令和本地 Git 操作。输入 help 查看支持的语法，无需 Bash 或 JIT。")
                 }
             }.navigationTitle("项目")
+                .sheet(isPresented:$console) {
+                    if let folder = app.folder { Console(folder:folder,author:app.author) }
+                }
                 .onAppear { app.refreshProjects() }
                 .refreshable { app.refreshProjects() }
                 .toolbar {
@@ -355,7 +349,9 @@ private struct SettingsPage: View {
     @State private var url = ""
     @State private var model = ""
     @State private var key = ""
-    @State private var bash = ""
+    @State private var author = ""
+    @State private var email = ""
+    @State private var authorSaved = false
     @State private var custom = false
     @State private var saved = false
     private var target: URL? { try? Connection.resolve(url) }
@@ -365,7 +361,7 @@ private struct SettingsPage: View {
             let address = try Connection.resolve(url)
             let secret = try key.isEmpty ? Vault.read(address) : key
             let config = try Connection(url,model:model,key:secret,customPatch:custom)
-            try app.configure(config,path:bash)
+            try app.configure(config)
             key = ""
             saved = true
             if test { app.checkRelay() }
@@ -386,18 +382,17 @@ private struct SettingsPage: View {
                     Text(target?.absoluteString ?? "输入 HTTPS 中转站地址") +
                     Text("\n密钥仅保存在当前设备的钥匙串。更换地址需绑定对应密钥。默认使用 JSON 函数补丁。")
                 }
-                Section("RootHide") {
-                    Button("使用内置 Bash 和 Git") {
-                        bash = Shell.bundledPath
-                        do { try app.saveBash(bash) }
+                Section {
+                    TextField("提交者姓名",text:$author)
+                    TextField("提交邮箱",text:$email).keyboardType(.emailAddress)
+                    Button(authorSaved ? "已保存 Git 身份" : "保存 Git 身份") {
+                        do { try app.saveAuthor(author,email); authorSaved = true }
                         catch { app.error = error.localizedDescription }
                     }
-                    TextField("Bash 绝对路径",text:$bash)
-                    Button("只保存 Bash 路径") {
-                        do { try app.saveBash(bash); app.tab = 1 }
-                        catch { app.error = error.localizedDescription }
-                    }
-                }
+                } header: { Text("本地 Git") }
+                footer: { Text("仅提交时使用。姓名和邮箱会写入 Git 提交记录。") }
+                .onChange(of:author) { _,_ in authorSaved = false }
+                .onChange(of:email) { _,_ in authorSaved = false }
                 Section {
                     Button("保存") { save(test:false) }
                     Button("保存并测试工具回传") { save(test:true) }
@@ -411,7 +406,7 @@ private struct SettingsPage: View {
                 } footer: { Text("测试只发送合成内容，会向中转站发起两次模型请求，可能产生费用。") }
             }.disabled(app.busy).autocorrectionDisabled().textInputAutocapitalization(.never)
                 .navigationTitle("设置").onAppear {
-                    url = app.endpoint; model = app.model; bash = app.bash; custom = app.customPatch
+                    url = app.endpoint; model = app.model; author = app.authorName; email = app.authorEmail; custom = app.customPatch
                 }
         }
     }

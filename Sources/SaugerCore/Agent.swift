@@ -51,7 +51,7 @@ struct Agent {
         var seen = Set(history.compactMap { $0["call_id"] as? String })
         for round in 1...12 {
             try Task.checkCancellation()
-            let specs = Tools.specs(customPatch:connection.customPatch,shellEnabled:await tools.shell.enabled)
+            let specs = Tools.specs(customPatch:connection.customPatch,shellEnabled:tools.shell.enabled)
             let req = try connection.request(input: input, tools: specs)
             let output = try await relay.send(req) { tools.emit(.delta($0)) }
             try Task.checkCancellation()

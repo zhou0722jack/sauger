@@ -34,18 +34,14 @@ private func say(_ text: String) -> [Object] {
 }
 
 final class AgentTests: XCTestCase {
-    func testDeniedSpawnRemovesBashButPreservesEditing() async throws {
+    func testDisabledCommandsPreserveEditing() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at:root) }
         let store = try ProjectStore(documents:root)
-        let created = try await store.create("1",bash:nil)
+        let created = try await store.create("1")
         XCTAssertFalse(created.report.contains("失败"))
         let ws = try Workspace(created.url)
-        let shell = Shell()
-        await shell.noteLaunchFailure(ShellLaunchError(stage:"openpty",code:1))
-        let stillAvailable = await shell.enabled
-        XCTAssertTrue(stillAvailable)
-        await shell.noteLaunchFailure(ShellLaunchError(stage:"posix_spawn",code:1))
+        let shell = Shell(enabled:false)
         let script = Script([
             { _ in [try call("exec_command","denied",["cmd":"echo unexpected"]),
                     try call("read_file","read",["path":"README.md"])] },

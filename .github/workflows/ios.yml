@@ -69,11 +69,14 @@ jobs:
           grep -Eiq 'platform[[:space:]]+IOS[[:space:]]*$' "$RUNNER_TEMP/platform.txt"
           printf 'Verified unsigned iOS ARM64 executable for `%s`.\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Bundle ARM64 Bash, Git and shared libraries
+      - name: Verify single-process app and include Git notices
         run: |
-          runtime="$RUNNER_TEMP/Products/Release-iphoneos/Sauger.app/Runtime"
-          python3 ci/runtime.py "$runtime"
-          ditto .vendor/libgit2.xcframework/Licenses "$runtime/notices/libgit2"
+          app="$RUNNER_TEMP/Products/Release-iphoneos/Sauger.app"
+          ditto .vendor/libgit2.xcframework/Licenses "$app/Notices/libgit2"
+          test ! -e "$app/Runtime"
+          if grep -RE 'posix_spawn|execve\(|fork\(|Process\(' Sources App; then
+            echo "Unexpected external process API in app sources"; exit 1
+          fi
 
       - name: Package unsigned IPA
         shell: bash
@@ -89,13 +92,14 @@ jobs:
           info = plistlib.loads(Path("Payload/Sauger.app/Info.plist").read_bytes())
           assert set(info["UIDeviceFamily"]) == {1, 2}
           assert len(set(info["UISupportedInterfaceOrientations~ipad"])) == 4
+          app = Path("Payload/Sauger.app")
+          binaries = [f for f in app.rglob("*") if f.is_file() and f.read_bytes()[:4] in
+                      (bytes.fromhex("cffaedfe"), bytes.fromhex("cafebabe"))]
+          assert binaries == [app / "Sauger"], binaries
+          print("Only the app executable is bundled:", binaries)
           PY
           for key in UIFileSharingEnabled LSSupportsOpeningDocumentsInPlace; do
             test "$(plutil -extract "$key" raw Payload/Sauger.app/Info.plist)" = true
-          done
-          for tool in bash git git-remote-https; do
-            test -x "Payload/Sauger.app/Runtime/bin/$tool"
-            xcrun lipo "Payload/Sauger.app/Runtime/bin/$tool" -verify_arch arm64
           done
           test -x Payload/Sauger.app/Sauger
           test ! -e Payload/Sauger.app/embedded.mobileprovision

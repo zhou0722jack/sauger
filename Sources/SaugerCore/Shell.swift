@@ -1,24 +1,4 @@
 import Foundation
-#if canImport(DeviceShell)
-import DeviceShell
-#endif
-
-struct ShellLaunchError: LocalizedError {
-    let stage: String
-    let code: Int32
-    var errorDescription: String? {
-        let hint: String
-        switch (stage, code) {
-        case ("openpty", _): hint = "无法打开交互终端。可再单独检查非交互 Bash。"
-        case ("posix_spawn", 1): hint = "系统拒绝启动 Bash 子进程。文件工具仍可用，Git 状态和差异可在“变更”中查看。"
-        case ("posix_spawn", 2): hint = "未找到 Bash。请在设置中检查路径或恢复内置 Bash。"
-        case ("posix_spawn", 13): hint = "Bash 无执行权限，请检查安装包与签名。"
-        default: hint = "无法启动 Bash。请保留下面的诊断信息。"
-        }
-        let reason = NSError(domain:NSPOSIXErrorDomain,code:Int(code)).localizedDescription
-        return "\(hint)\n\(stage) · errno \(code) · \(reason)"
-    }
-}
 
 struct ShellResult {
     let sessionID: Int?
@@ -32,177 +12,201 @@ struct ShellResult {
     }
 }
 
-private final class Child {
-    let input: FileHandle
-    let output: FileHandle
-    private let lock = NSLock()
-    private var buffer = Data()
+struct GitAuthor: Sendable {
+    var name = ""
+    var email = ""
+}
+
+// One interpreter per command. Each has its own input queue and output cursor.
+// No changes to the application's working directory, environment or stdio.
+private actor CommandIO {
+    private var input = ""
+    private var output = ""
     private var truncated = false
     private var code: Int32?
-    private var drained = false
-    #if canImport(DeviceShell) || os(iOS)
-    private var pid: Int32 = 0
-    #else
-    private let process = Process()
-    #endif
+    private var reader: CheckedContinuation<String, Error>?
 
-    init(bash: String, cwd: URL, command: String, tty: Bool) throws {
-        guard !command.contains("\0"), command.utf8.count <= 65536, bash.hasPrefix("/") || bash.contains(":/"),
-              !bash.contains("\0") else { throw Failure("Bash 路径或命令无效") }
-        #if canImport(DeviceShell) || os(iOS)
-        var readFD: Int32 = -1, writeFD: Int32 = -1, child: Int32 = 0
-        let bin = URL(fileURLWithPath: bash).deletingLastPathComponent().path
-        guard !bin.contains(":") else { throw Failure("Bash 路径不能包含冒号") }
-        let runtime = bash == Shell.bundledPath ? Shell.runtime.path : ""
-        var stage: UnsafePointer<CChar>?
-        let error = sg_spawn(bash, bin + ":/usr/bin:/bin:/usr/sbin:/sbin", runtime, cwd.path, command,
-                             tty ? 1 : 0, &writeFD, &readFD, &child, &stage)
-        guard error == 0 else { throw ShellLaunchError(stage:stage.map { String(cString:$0) } ?? "unknown",code:error) }
-        pid = child
-        input = FileHandle(fileDescriptor: writeFD, closeOnDealloc: true)
-        output = FileHandle(fileDescriptor: readFD, closeOnDealloc: true)
-        #else
-        guard !tty else { throw Failure("桌面测试适配器仅支持管道") }
-        let stdin = Pipe(), stdout = Pipe()
-        input = stdin.fileHandleForWriting
-        output = stdout.fileHandleForReading
-        process.standardInput = stdin
-        process.standardOutput = stdout
-        process.standardError = stdout
-        process.currentDirectoryURL = cwd
-        process.executableURL = URL(fileURLWithPath: bash)
-        process.arguments = ["--noprofile","--norc","-c",command]
-        var env = ProcessInfo.processInfo.environment.filter {
-            ["PATH","SYSTEMROOT","COMSPEC","TEMP","TMP","USERPROFILE","HOME","WINDIR","PATHEXT"].contains($0.key.uppercased())
-        }
-        env["GIT_TERMINAL_PROMPT"] = "0"
-        env["GIT_PAGER"] = "cat"
-        process.environment = env
-        try process.run()
-        #endif
-        DispatchQueue.global().async { [self] in
-            while let chunk = try? output.read(upToCount: 8192), !chunk.isEmpty {
-                lock.lock()
-                let space = 262144 - buffer.count
-                buffer.append(chunk.prefix(space))
-                if chunk.count > space { truncated = true }
-                lock.unlock()
-            }
-            lock.lock()
-            drained = true
-            lock.unlock()
-        }
-        DispatchQueue.global().async { [self] in
-            #if canImport(DeviceShell) || os(iOS)
-            let status = sg_wait(pid)
-            #else
-            process.waitUntilExit()
-            let status = process.terminationStatus
-            #endif
-            lock.lock()
-            code = status
-            lock.unlock()
+    func append(_ value: String) {
+        let room = 262144 - output.utf8.count
+        if value.utf8.count > room {
+            truncated = true
+            if room > 4 { output += String(decoding:value.utf8.prefix(room-3),as:UTF8.self) }
+        } else { output += value }
+    }
+
+    func finish(_ status: Int32) {
+        guard code == nil else { return }
+        code = status
+        reader?.resume(throwing:CancellationError())
+        reader = nil
+    }
+
+    private func takeLine() -> String? {
+        guard let index = input.firstIndex(of:"\n") else { return nil }
+        let line = String(input[..<index])
+        input.removeSubrange(...index)
+        return line
+    }
+
+    func send(_ chars: String) throws {
+        guard !chars.isEmpty else { return }
+        guard code == nil else { throw Failure("会话已结束") }
+        guard chars.utf8.count <= 4096, input.utf8.count + chars.utf8.count <= 65536,
+              !chars.contains("\0") else { throw Failure("输入无效或过长") }
+        input += chars.replacingOccurrences(of:"\r\n",with:"\n").replacingOccurrences(of:"\r",with:"\n")
+        if let reader, let line = takeLine() {
+            self.reader = nil
+            reader.resume(returning:line)
         }
     }
 
-    func stop() {
-        lock.lock()
-        defer { lock.unlock() }
-        if code == nil {
-            #if canImport(DeviceShell) || os(iOS)
-            sg_stop(pid)
-            #else
-            if process.isRunning { process.terminate() }
-            #endif
-        }
-        try? input.close()
+    func readLine() async throws -> String {
+        try Task.checkCancellation()
+        guard code == nil else { throw CancellationError() }
+        if let line = takeLine() { return line }
+        return try await withCheckedThrowingContinuation { reader = $0 }
     }
 
-    func snapshot(id: Int, timedOut: Bool) -> ShellResult? {
-        lock.lock()
-        defer { lock.unlock() }
-        let finished = code != nil && drained
-        guard finished || timedOut else { return nil }
-        defer { buffer.removeAll(); truncated = false }
-        return ShellResult(sessionID: finished ? nil : id, exitCode: finished ? code : nil,
-                           output: String(decoding: buffer, as: UTF8.self), truncated: truncated)
+    func snapshot(_ id: Int, _ expired: Bool) -> ShellResult? {
+        guard expired || code != nil || reader != nil else { return nil }
+        defer { output = ""; truncated = false }
+        return ShellResult(sessionID:code == nil ? id : nil,exitCode:code,output:output,truncated:truncated)
     }
 }
 
 actor Shell {
-    static let runtime = Bundle.main.bundleURL.appendingPathComponent("Runtime", isDirectory:true)
-    static let bundledPath = runtime.appendingPathComponent("bin/bash").path
-    #if os(Windows)
-    static let defaultPath = "C:/Program Files/Git/bin/bash.exe"
-    #elseif os(macOS)
-    static let defaultPath = "/bin/bash"
-    #else
-    static let defaultPath = bundledPath
-    #endif
-    let bash: String
-    private(set) var enabled: Bool
-    private var jobs: [Int:Child] = [:]
+    private struct Job {
+        let io: CommandIO
+        let task: Task<Void,Never>
+    }
+    private var jobs = [Int:Job]()
     private var counter = 0
+    let enabled: Bool
+    let author: GitAuthor
+    private let project: URL?
 
-    init(bash: String = Shell.defaultPath, enabled: Bool = true) {
-        self.bash = bash
+    init(root: URL? = nil, author: GitAuthor = GitAuthor(), enabled: Bool = true) {
+        self.project = root
+        self.author = author
         self.enabled = enabled
     }
 
-    func noteLaunchFailure(_ error: ShellLaunchError) {
-        // A PTY error alone doesn't establish that ordinary pipes are unavailable.
-        if error.stage == "posix_spawn" { enabled = false }
-    }
-
-    func start(_ command: String, cwd: URL, tty: Bool = false, wait: Int = 1000) async throws -> ShellResult {
+    func start(_ command: String, cwd: URL, tty: Bool = false, wait: Int = 1000,
+               confirm: ((String) async -> Bool)? = nil) async throws -> ShellResult {
         try Task.checkCancellation()
-        guard enabled else { throw Failure("本地工具模式下未启用 Bash") }
-        guard jobs.count < 4 else { throw Failure("已达到四个命令会话上限") }
+        guard enabled else { throw Failure("未启用本地命令") }
+        guard jobs.count < 4 else { throw Failure("已达到四个会话上限") }
+        let workspace = try Workspace(project ?? cwd)
+        let components = cwd.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        guard components.starts(with:workspace.root.pathComponents) else { throw Failure("超出项目目录") }
+        let relative = components.dropFirst(workspace.root.pathComponents.count).joined(separator:"/")
+        var state = CommandState(workspace:workspace,folder:relative.isEmpty ? "." : relative,author:author)
+        try state.requireDirectory(state.folder)
+        let plan: CommandLine
+        do { plan = try CommandLine(command) }
+        catch { return ShellResult(sessionID:nil,exitCode:2,output:error.localizedDescription+"\n",truncated:false) }
+        #if SAUGER_NATIVE_GIT
+        if plan.steps.count == 1, let step = plan.steps.first, step.pipeline.count == 1,
+           let cmd = step.pipeline.first, cmd.output == nil, cmd.input == nil {
+            let words = try state.arguments(cmd.words,status:0)
+            if words.count == 4 && words.prefix(3).elementsEqual(["git","commit","-m"]) {
+                let diff = try RepositoryReport.action(workspace.root,"cached")
+                guard !diff.isEmpty else { throw Failure("没有已暂存的更改") }
+                guard !diff.hasSuffix("[输出已截断]\n") else { throw Failure("暂存内容过大，无法完整预览") }
+                guard !author.name.isEmpty, author.email.contains("@") else { throw Failure("请先在设置中填写 Git 作者姓名和邮箱") }
+                guard let confirm, await confirm("\(author.name) <\(author.email)>\n\n\(words[3])\n\n\(diff)") else {
+                    throw Failure("未批准提交，暂存区未变")
+                }
+                try Task.checkCancellation()
+                state.approvedDiff = diff
+            }
+        }
+        #endif
         counter += 1
         let id = counter
-        let job: Child
-        do { job = try Child(bash: bash, cwd: cwd, command: command, tty: tty) }
-        catch let error as ShellLaunchError {
-            noteLaunchFailure(error)
-            throw error
+        let io = CommandIO()
+        let job = Task {
+            var code: Int32 = 0
+            do {
+                for step in plan.steps {
+                    if step.gate == "&&" && code != 0 || step.gate == "||" && code == 0 { continue }
+                    var pipe: String?
+                    for (index, cmd) in step.pipeline.enumerated() {
+                        try Task.checkCancellation()
+                        do {
+                            let args = try state.arguments(cmd.words, status:code)
+                            let incoming = try cmd.input.map { try state.read($0.expand(state.vars)) } ?? pipe
+                            let result: CommandOutput
+                            if args.first == "read" {
+                                let name = try state.readVariable(args)
+                                guard let line = try await Self.line(from:incoming,io:io) else { code = 1; break }
+                                state.vars[name] = line
+                                result = CommandOutput()
+                            } else {
+                                result = try await state.execute(args, input:incoming)
+                            }
+                            try Task.checkCancellation()
+                            code = result.status
+                            if let target = cmd.output {
+                                try state.write(result.text,to:target.expand(state.vars),append:cmd.append)
+                            } else if index == step.pipeline.count-1 {
+                                await io.append(result.text)
+                            } else {
+                                guard result.text.utf8.count <= 1_048_576 else { throw Failure("管道输出超过 1 MiB") }
+                                pipe = result.text
+                            }
+                            if args.first == "exit" { await io.finish(code); return }
+                        } catch is CancellationError { throw CancellationError() }
+                        catch {
+                            code = error is UnsupportedCommand ? 127 : 2
+                            await io.append(error.localizedDescription + "\n")
+                            break
+                        }
+                    }
+                }
+                await io.finish(code)
+            } catch { await io.finish(130) }
         }
-        jobs[id] = job
-        return try await poll(id, chars: "", wait: wait)
+        jobs[id] = Job(io:io,task:job)
+        return try await poll(id,chars:"",wait:wait)
+    }
+
+    private static func line(from input: String?, io: CommandIO) async throws -> String? {
+        if let input { return input.isEmpty ? nil : String(input.prefix(while:{ $0 != "\n" })) }
+        return try await io.readLine()
     }
 
     func poll(_ id: Int, chars: String, wait: Int) async throws -> ShellResult {
-        guard let job = jobs[id], chars.utf8.count <= 4096 else { throw Failure("会话已结束或输入过长") }
+        guard let job = jobs[id] else { throw Failure("会话已结束") }
         do {
             try Task.checkCancellation()
-            if !chars.isEmpty {
-                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void,Error>) in
-                    DispatchQueue.global().async { [input = job.input] in
-                        do {
-                            try input.write(contentsOf: Data(chars.utf8))
-                            continuation.resume()
-                        } catch { continuation.resume(throwing: error) }
-                    }
-                }
-            }
-            let deadline = ContinuousClock.now.advanced(by: .milliseconds(min(30000,max(0,wait))))
+            if chars == "\u{3}" { job.task.cancel(); await job.io.finish(130) }
+            else { try await job.io.send(chars) }
+            let deadline = ContinuousClock.now.advanced(by:.milliseconds(min(30000,max(0,wait))))
             while true {
                 try Task.checkCancellation()
                 guard jobs[id] != nil else { throw CancellationError() }
-                if let result = job.snapshot(id: id, timedOut: .now >= deadline) {
+                if let result = await job.io.snapshot(id,.now >= deadline) {
                     if result.sessionID == nil { jobs[id] = nil }
                     return result
                 }
-                try await Task.sleep(nanoseconds: 25_000_000)
+                try await Task.sleep(nanoseconds:10_000_000)
             }
         } catch {
-            job.stop()
             jobs[id] = nil
+            job.task.cancel()
+            await job.io.finish(130)
             throw error
         }
     }
 
-    func stopAll() {
-        jobs.values.forEach { $0.stop() }
+    func stopAll() async {
+        let pending = jobs
         jobs.removeAll()
+        for job in pending.values {
+            job.task.cancel()
+            await job.io.finish(130)
+        }
+        for job in pending.values { await job.task.value }
     }
 }

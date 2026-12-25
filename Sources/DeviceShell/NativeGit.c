@@ -2,12 +2,13 @@
 
 #ifdef SAUGER_NATIVE_GIT
 #include <git2.h>
+#include <git2/sys/errors.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
 
-// Native reads never call a shell, use remotes, or write an index.
+// All Git operations run through the linked library. No subprocesses or network.
 typedef struct {
     char *text;
     size_t used;
@@ -63,7 +64,104 @@ static int status(git_repository *repo, Report *r) {
     return 0;
 }
 
-int sg_git_report(const char *path, int include_diff, char *text, size_t capacity) {
+
+static int log_commits(git_repository *repo, Report *r) {
+    git_revwalk *walk = NULL;
+    git_oid id;
+    int rc = git_revwalk_new(&walk, repo);
+    if (rc < 0) return rc;
+    rc = git_revwalk_push_head(walk);
+    for (int i=0; rc == 0 && i<40 && !r->truncated; ++i) {
+        rc = git_revwalk_next(&id,walk);
+        if (rc == GIT_ITEROVER) { rc = 0; break; }
+        if (rc < 0) break;
+        git_commit *commit = NULL;
+        rc = git_commit_lookup(&commit,repo,&id);
+        if (rc < 0) break;
+        char prefix[10];
+        put(r,git_oid_tostr(prefix,sizeof(prefix),&id));
+        put(r," ");
+        put(r,git_commit_summary(commit) ?: "");
+        put(r,"\n");
+        git_commit_free(commit);
+    }
+    git_revwalk_free(walk);
+    return rc;
+}
+
+static int stage_files(git_repository *repo, const char *paths, Report *r, int recursive) {
+    git_index *index = NULL;
+    int rc = git_repository_index(&index,repo);
+    if (rc < 0) return rc;
+    char *copy = strdup(paths), *cursor = copy;
+    if (!copy) { git_index_free(index); return -1; }
+    char *path;
+    int count = 0;
+    while ((path = strsep(&cursor,"\n"))) {
+        int ignored = 0;
+        if (!*path) { rc = -1; break; }
+        if (!git_index_get_bypath(index,path,0)) {
+            rc = git_ignore_path_is_ignored(&ignored,repo,path);
+            if (!rc && ignored && recursive) continue;
+            if (rc < 0 || ignored) {
+                if (ignored) git_error_set_str(GIT_ERROR_INDEX,"此文件已被 Git 忽略");
+                rc = -1;
+                break;
+            }
+        }
+        rc = git_index_add_bypath(index,path);
+        if (rc < 0) break;
+        if (!count++) put(r,"已暂存\n");
+        put(r,path); put(r,"\n");
+    }
+    if (rc == 0 && count) rc = git_index_write(index);
+    if (rc == 0 && !count) put(r,"无可暂存文件\n");
+    free(copy);
+    git_index_free(index);
+    return rc;
+}
+
+static int create_commit(git_repository *repo, git_reference *head, int unborn,
+                         const char *message, const char *name, const char *email, Report *r) {
+    git_index *index = NULL;
+    git_tree *tree = NULL;
+    git_commit *parent = NULL;
+    git_signature *sig = NULL;
+    git_oid tree_id, id;
+    int rc = git_repository_index(&index,repo);
+    if (rc < 0) goto done;
+    if ((rc = git_index_write_tree(&tree_id,index)) < 0) goto done;
+    if ((rc = git_tree_lookup(&tree,repo,&tree_id)) < 0) goto done;
+    if (!unborn && (rc = git_commit_lookup(&parent,repo,git_reference_target(head))) < 0) goto done;
+    if ((!parent && !git_tree_entrycount(tree)) ||
+        (parent && git_oid_equal(&tree_id,git_commit_tree_id(parent)))) {
+        git_error_set_str(GIT_ERROR_INDEX,"没有已暂存的更改");
+        rc = -1;
+        goto done;
+    }
+    if ((rc = git_signature_now(&sig,name,email)) < 0) goto done;
+    const git_commit *parents[] = {parent};
+    rc = git_commit_create(&id,repo,"HEAD",sig,sig,NULL,message,tree,parent ? 1 : 0,parents);
+    if (rc == 0) {
+        char hash[65];
+        put(r,"已提交 ");
+        put(r,git_oid_tostr(hash,sizeof(hash),&id));
+        put(r,"\n");
+    }
+done:
+    git_index_free(index);
+    git_tree_free(tree);
+    git_signature_free(sig);
+    git_commit_free(parent);
+    return rc;
+}
+
+int sg_git_action(const char *path, const char *op, const char *arg, const char *name,
+                  const char *email, char *text, size_t capacity) {
+    int staging = !strcmp(op,"add") || !strcmp(op,"add-dir");
+    int summary = !strcmp(op,"report") || !strcmp(op,"status");
+    int include_diff = strcmp(op,"status") && strcmp(op,"log") && strcmp(op,"branch") &&
+                       !staging && strcmp(op,"commit");
     if (capacity < 128) return -1;
     Report r = {text, 0, capacity - 64, 0};
     text[0] = 0;
@@ -86,7 +184,8 @@ int sg_git_report(const char *path, int include_diff, char *text, size_t capacit
         goto done;
     }
     rc = git_repository_head(&head, repo);
-    if (rc == GIT_EUNBORNBRANCH) {
+    int unborn = rc == GIT_EUNBORNBRANCH;
+    if (unborn) {
         rc = git_reference_lookup(&head,repo,"HEAD");
         if (rc < 0) goto failed;
         const char *ref = git_reference_symbolic_target(head);
@@ -103,15 +202,50 @@ int sg_git_report(const char *path, int include_diff, char *text, size_t capacit
             if (rc < 0) goto failed;
         }
     }
-    rc = status(repo, &r);
-    if (rc < 0) goto failed;
+    if (!strcmp(op,"branch")) goto done;
+    if (!summary) { r.used = 0; text[0] = 0; }
+    if (!strcmp(op,"log")) {
+        if (unborn) { put(&r,"尚无提交\n"); goto done; }
+        rc = log_commits(repo,&r);
+        if (rc < 0) goto failed;
+        goto done;
+    }
+    if (staging || !strcmp(op,"commit")) {
+        if (git_repository_state(repo) != GIT_REPOSITORY_STATE_NONE) {
+            put(&r,"仓库正在合并或变基，未修改");
+            rc = -1;
+            goto done;
+        }
+        rc = staging ? stage_files(repo,arg,&r,!strcmp(op,"add-dir"))
+                               : create_commit(repo,head,unborn,arg,name,email,&r);
+        if (rc < 0) goto failed;
+        goto done;
+    }
+    if (summary) {
+        rc = status(repo,&r);
+        if (rc < 0) goto failed;
+    }
     if (include_diff && !r.truncated) {
         for (int staged = 0; staged <= 1 && !r.truncated; staged++) {
+            if (!summary && staged != (!strcmp(op,"cached") || !strcmp(op,"cached-stat"))) continue;
             rc = staged ? git_diff_tree_to_index(&diff,repo,(git_tree *)tree,NULL,&opts)
                         : git_diff_index_to_workdir(&diff,repo,NULL,&opts);
             if (rc < 0) goto failed;
             if (git_diff_num_deltas(diff)) {
-                put(&r, staged ? "\n已暂存\n" : "\n未暂存\n");
+                if (strstr(op,"stat")) {
+                    git_diff_stats *stats = NULL;
+                    git_buf buf = GIT_BUF_INIT;
+                    rc = git_diff_get_stats(&stats,diff);
+                    if (!rc) rc = git_diff_stats_to_buf(&buf,stats,GIT_DIFF_STATS_FULL | GIT_DIFF_STATS_SHORT,80);
+                    if (!rc) append(&r,buf.ptr,buf.size);
+                    git_buf_dispose(&buf);
+                    git_diff_stats_free(stats);
+                    if (rc < 0) goto failed;
+                    git_diff_free(diff);
+                    diff = NULL;
+                    continue;
+                }
+                if (summary) put(&r, staged ? "\n已暂存\n" : "\n未暂存\n");
                 rc = git_diff_print(diff,GIT_DIFF_FORMAT_PATCH,diff_line,&r);
                 if (rc < 0 && !r.truncated) goto failed;
             }

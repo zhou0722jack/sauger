@@ -8,11 +8,11 @@ final class ProjectTests: XCTestCase {
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? fm.removeItem(at:dir) }
         let store = try ProjectStore(documents:dir)
-        let repo = try await store.create("1",bash:nil).url
+        let repo = try await store.create("1").url
         let initial = try await RepositoryReport.read(repo,includeDiff:true)
         XCTAssertTrue(initial.contains("## main · 尚无提交"),initial)
         XCTAssertTrue(initial.contains("?? README.md"),initial)
-        let shell = Shell()
+        let shell = Shell(author:GitAuthor(name:"Tester",email:"test@example.invalid"))
         let stage = try await shell.start("git add README.md && echo unstaged >> README.md",cwd:repo,wait:5000)
         XCTAssertEqual(stage.exitCode,0,stage.text)
         let before = try Data(contentsOf:repo.appendingPathComponent(".git/index"))
@@ -21,8 +21,19 @@ final class ProjectTests: XCTestCase {
         XCTAssertTrue(report.contains("未暂存\n") && report.contains("+unstaged"),report)
         XCTAssertTrue(report.contains("已暂存\n") && report.contains("+# 1"),report)
         XCTAssertEqual(before,try Data(contentsOf:repo.appendingPathComponent(".git/index")))
-        let commit = try await shell.start("git -c user.name=test -c user.email=test@example.invalid commit -qm first",cwd:repo,wait:5000)
+        do {
+            _ = try await shell.start("git commit -m first",cwd:repo,wait:5000) { _ in false }
+            XCTFail("Should require consent")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("未批准")) }
+        let commit = try await shell.start("git commit -m first",cwd:repo,wait:5000) {
+            $0.contains("+# 1") && !$0.contains("unstaged")
+        }
         XCTAssertEqual(commit.exitCode,0,commit.text)
+        let log = try await shell.start("git log --oneline",cwd:repo)
+        XCTAssertTrue(log.output.contains("first"),log.text)
+        let summary = try await shell.start("git status && ls -la && git diff --stat",cwd:repo)
+        XCTAssertEqual(summary.exitCode,0,summary.text)
+        XCTAssertTrue(summary.output.contains("README.md"))
         let tracked = try await RepositoryReport.read(repo,includeDiff:true)
         XCTAssertFalse(tracked.contains("已暂存\n"),tracked)
         XCTAssertTrue(tracked.contains("+unstaged"),tracked)
@@ -34,6 +45,10 @@ final class ProjectTests: XCTestCase {
         let diff = try await tools.run("git_diff",[:]) as? String
         XCTAssertEqual(diff,tracked)
         XCTAssertThrowsError(try Workspace(repo).url(".git/index"))
+        let addAll = try await shell.start("echo ignore.txt > .gitignore && echo secret > ignore.txt && git add . && git diff --cached",cwd:repo)
+        XCTAssertEqual(addAll.exitCode,0,addAll.text)
+        XCTAssertTrue(addAll.output.contains("+unstaged"),addAll.text)
+        XCTAssertFalse(addAll.output.contains("+secret"))
         await shell.stopAll()
     }
     #endif
@@ -41,21 +56,16 @@ final class ProjectTests: XCTestCase {
         let documents = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let store = try ProjectStore(documents:documents)
         defer { try? FileManager.default.removeItem(at:documents) }
-        let first = try await store.create("我的 Project",bash:Shell.defaultPath)
-        XCTAssertTrue(first.report.contains("git init"),first.report)
-        let fallback = try await store.create("offline",bash:"/missing/sauger/bash")
-        XCTAssertTrue(fallback.report.contains("本机文件操作"),fallback.report)
+        let first = try await store.create("我的 Project")
+        let fallback = try await store.create("offline")
         for project in [first,fallback] {
-            let git = Shell()
-            let output = try await git.start("git symbolic-ref --short HEAD && git status --short && git add README.md && git -c user.name=test -c user.email=test@example.invalid commit -qm test && git fsck --no-progress",
-                                             cwd:project.url,wait:10000)
-            XCTAssertEqual(output.exitCode,0,output.text)
-            XCTAssertTrue(output.output.contains("main"))
-            XCTAssertTrue(output.output.contains("?? README.md"))
-            await git.stopAll()
+            let directory = project.url.appendingPathComponent(".git")
+            XCTAssertEqual(try String(contentsOf:directory.appendingPathComponent("HEAD"),encoding:.utf8),"ref: refs/heads/main\n")
+            XCTAssertTrue(FileManager.default.fileExists(atPath:directory.appendingPathComponent("objects").path))
+            XCTAssertEqual(try Workspace(project.url).read("README.md"),"# "+project.url.lastPathComponent+"\n")
         }
         for bad in ["", " .. ", ".git", "a/b", "abc\\def", "OFFLINE", "offline", "a:b", "a\nb"] {
-            do { _ = try await store.create(bad,bash:Shell.defaultPath); XCTFail("Invalid name accepted") }
+            do { _ = try await store.create(bad); XCTFail("Invalid name accepted") }
             catch { XCTAssertTrue(error is Failure) }
         }
         XCTAssertEqual(try store.projects().filter(\.isRepository).count,2)

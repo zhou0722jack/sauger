@@ -35,7 +35,7 @@ enum Tools {
             function("view_image","Inspect a local PNG or JPEG.",["path":"string"]),
             customPatch ? ["type":"custom","name":"apply_patch","description":patch,"format":["type":"text"]] :
                 function("apply_patch",patch,["patch":"string"]),
-            function("exec_command","Run Bash after approval. Relative workdir. Running processes return session_id. Use write_stdin to continue.",
+            function("exec_command","Run Sauger built-ins inside this app, never Bash or external programs. Relative workdir. Text pipelines, &&, ||, ;, <, >, >> and read NAME. Only: pwd cd ls cat grep (literal) echo printf head tail wc sort uniq mkdir touch cp mv rm git (status/diff/log/branch/add/commit) true false exit sleep help. No globbing, network, compiler, scripts or PTY. Continue session_id via write_stdin.",
                      ["cmd":"string","workdir":"string","yield_time_ms":"integer","tty":"boolean","max_output_tokens":"integer"],
                      optional:["workdir","yield_time_ms","tty","max_output_tokens"]),
             function("write_stdin","Write characters to a running session. Empty chars polls output.",
@@ -111,8 +111,8 @@ struct LocalTools {
         func number(_ key: String, _ fallback: Int) -> Int { args[key] as? Int ?? fallback }
         let path = str("path")
         let wait = number("yield_time_ms",1000)
-        if ["exec_command","write_stdin"].contains(name), !(await shell.enabled) {
-            throw Failure("Bash is unavailable. Use native file and Git tools. No command was run.")
+        if ["exec_command","write_stdin"].contains(name), !shell.enabled {
+            throw Failure("Command tools are disabled. Use native file and Git tools. No command was run.")
         }
         switch name {
         #if SAUGER_NATIVE_GIT
@@ -149,16 +149,11 @@ struct LocalTools {
         case "exec_command":
             let relative = args["workdir"] as? String ?? "."
             let cwd = try workspace.url(relative)
-            _ = try await ask("运行 Bash · \(relative)",str("cmd") + "\n\n命令可能访问项目外的文件或网络。输出将发送到当前中转站。")
-            do {
-                return try await shell.start(str("cmd"), cwd: cwd, tty: args["tty"] as? Bool ?? false, wait: wait).text
-            } catch let error as ShellLaunchError {
-                #if SAUGER_NATIVE_GIT
-                throw Failure(error.localizedDescription + "\nBash command did not run. Do not retry it. Use git_status, git_diff or native file tools.")
-                #else
-                throw error
-                #endif
+            _ = try await ask("运行内置命令 · \(relative)",str("cmd") + "\n\n仅在项目内执行。文件写入、暂存和提交会修改项目，输出将发送到当前中转站。")
+            let result = try await shell.start(str("cmd"),cwd:cwd,tty:args["tty"] as? Bool ?? false,wait:wait) { diff in
+                await review(Review(title:"确认提交全部已暂存更改",detail:diff)) != nil
             }
+            return result.text
         case "write_stdin":
             let id = number("session_id",-1)
             if !str("chars").isEmpty { _ = try await ask("向会话 \(id) 输入",str("chars")) }
@@ -194,10 +189,10 @@ struct LocalTools {
             return try json(["answers":answers])
         case "send_message_to_user_async": emit(.message(str("message"))); return "已展示"
         case "environment_info":
-            if !(await shell.enabled) {
+            if !shell.enabled {
                 return "\(ProcessInfo.processInfo.operatingSystemVersionString) · cwd . · native tools only · no Bash or PTY"
             }
-            return "\(ProcessInfo.processInfo.operatingSystemVersionString) · Bash \(shell.bash) · cwd . · requires approval"
+            return "\(ProcessInfo.processInfo.operatingSystemVersionString) · Sauger in-process shell · no external programs or PTY · cwd . · requires approval"
         case "curr_time": return ISO8601DateFormatter().string(from:Date())
         case "sleep":
             let ms = number("duration_ms",0)
