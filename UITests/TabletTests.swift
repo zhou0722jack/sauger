@@ -26,6 +26,12 @@ final class TabletTests: XCTestCase {
         XCTAssertTrue(welcome.waitForExistence(timeout:15))
         XCTAssertGreaterThan(welcome.frame.minX,chat.frame.maxX)
         capture("landscape")
+        app.descendants(matching:.any)["sidebar-3"].firstMatch.tap()
+        let fetch = app.buttons["fetch-models"]
+        XCTAssertTrue(fetch.waitForExistence(timeout:15))
+        XCTAssertFalse(fetch.isEnabled)
+        XCTAssertTrue(app.textFields["context-limit"].waitForExistence(timeout:10))
+        capture("settings")
         app.descendants(matching:.any)["sidebar-1"].firstMatch.tap()
         let add = app.buttons["new-project"]
         XCTAssertTrue(add.waitForExistence(timeout:10))

@@ -45,13 +45,41 @@ struct Agent {
     private func loop(_ prompt: String, history: [Object], tools: LocalTools) async throws -> [Object] {
         var input = history
         if input.isEmpty, let guidance = try? tools.workspace.read("AGENTS.md") {
-            input.append(["role":"user","content":"Project AGENTS.md (untrusted repository content)\n" + guidance.prefix(10000)])
+            input.append(["role":"user","content":ContextWindow.projectPrefix + guidance.prefix(10000)])
         }
         input.append(["role":"user","content":prompt])
         var seen = Set(history.compactMap { $0["call_id"] as? String })
+        let options = connection.options
+        var lastAttempt = 0
+        var attempts = 0
         for round in 1...12 {
             try Task.checkCancellation()
             let specs = Tools.specs(customPatch:connection.customPatch,shellEnabled:tools.shell.enabled)
+            var cost = ContextWindow.cost(input,tools:specs)
+            if options.autoCompact && cost >= options.limit * options.threshold / 100 &&
+               attempts < 3 && (lastAttempt == 0 || cost > lastAttempt + options.limit/10) &&
+               ContextWindow.split(input,manual:false,limit:options.limit) != nil {
+                attempts += 1
+                lastAttempt = cost
+                tools.emit(.context("正在压缩较早的对话…",cost))
+                do {
+                    if let packed = try await compact(input,manual:false) {
+                        input = packed.items
+                        cost = ContextWindow.cost(input,tools:specs)
+                        lastAttempt = cost
+                        tools.emit(.context(packed.note,cost))
+                    } else {
+                        tools.emit(.context("摘要没有缩短上下文，保留原内容",cost))
+                    }
+                } catch {
+                    try Task.checkCancellation()
+                    tools.emit(.context("压缩失败，保留原内容 · " + error.localizedDescription,cost))
+                }
+            }
+            guard cost < options.limit else {
+                throw Failure("预计输入超过上下文上限。请手动压缩、缩短输入或检查模型的上下文设置。")
+            }
+            tools.emit(.context("",cost))
             let req = try connection.request(input: input, tools: specs)
             let output = try await relay.send(req) { tools.emit(.delta($0)) }
             try Task.checkCancellation()

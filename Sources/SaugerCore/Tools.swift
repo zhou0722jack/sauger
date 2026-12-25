@@ -86,6 +86,8 @@ struct Review: Identifiable {
 }
 
 enum Activity {
+    case context(String,Int)
+    case usage(TokenUsage)
     case delta(String)
     case message(String)
     case tool(String, String)

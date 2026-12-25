@@ -1,0 +1,102 @@
+import Foundation
+
+enum ReasoningEffort: String, CaseIterable, Codable, Identifiable {
+    case automatic, none, minimal, low, medium, high, xhigh, max
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .automatic: return "模型默认"
+        case .none: return "关闭"
+        case .minimal: return "极低"
+        case .low: return "低"
+        case .medium: return "中"
+        case .high: return "高"
+        case .xhigh: return "极高"
+        case .max: return "最高"
+        }
+    }
+}
+
+struct ModelOptions: Codable, Equatable {
+    static let valid = 1024...10_000_000
+    var effort: ReasoningEffort = .automatic
+    var limit = 128_000
+    var autoCompact = true
+    var threshold = 80
+    var reportedLimit: Int?
+    var supported: [ReasoningEffort]?
+
+    var choices: [ReasoningEffort] {
+        ReasoningEffort.allCases.filter { $0 == .automatic || supported?.contains($0) != false }
+    }
+
+    mutating func apply(_ info: ModelInfo) {
+        if let size = info.context {
+            if limit == (reportedLimit ?? 128_000) { limit = size }
+            reportedLimit = size
+            limit = min(size,limit)
+        }
+        supported = info.efforts
+        if !choices.contains(effort) { effort = .automatic }
+    }
+
+    func validate() throws {
+        guard Self.valid.contains(limit), limit <= (reportedLimit ?? Self.valid.upperBound),
+              (50...95).contains(threshold), choices.contains(effort) else {
+            throw Failure("请检查上下文上限、压缩阈值或模型支持的思考强度")
+        }
+    }
+
+    private static func storageKey(_ endpoint: URL, _ model: String) -> String {
+        "model.v1." + endpoint.absoluteString + "\n" + model.trimmingCharacters(in:.whitespacesAndNewlines)
+    }
+
+    static func load(_ endpoint: URL, _ model: String, defaults: UserDefaults = .standard) -> Self {
+        guard let data = defaults.data(forKey:storageKey(endpoint,model)),
+              let value = try? JSONDecoder().decode(Self.self,from:data),
+              (try? value.validate()) != nil else { return Self() }
+        return value
+    }
+
+    func save(_ endpoint: URL, _ model: String, defaults: UserDefaults = .standard) throws {
+        try validate()
+        defaults.set(try JSONEncoder().encode(self),forKey:Self.storageKey(endpoint,model))
+    }
+}
+
+struct ModelInfo: Identifiable, Equatable {
+    let id: String
+    let context: Int?
+    let efforts: [ReasoningEffort]?
+
+    static func parse(_ data: Data) throws -> [Self] {
+        guard data.count <= 8_388_608 else { throw Failure("模型列表响应过大") }
+        let response = try JSONSerialization.jsonObject(with:data)
+        let dict = response as? Object
+        guard let items = (dict?["data"] ?? dict?["models"] ?? response) as? [Any] else {
+            throw Failure("无法识别模型列表，请手动填写模型 ID")
+        }
+        var unique = [String:Self]()
+        for item in items {
+            let fields = item as? Object ?? [:]
+            guard let raw = (fields["id"] ?? fields["model"] ?? item) as? String else { continue }
+            let name = raw.trimmingCharacters(in:.whitespacesAndNewlines)
+            guard !name.isEmpty, name.count < 512, name.rangeOfCharacter(from:.controlCharacters) == nil else { continue }
+            var limit: Int?
+            for key in ["context_length","context_window","max_context_length","max_context_tokens","max_model_len","max_input_tokens"] {
+                if let val = fields[key], let size = Int(String(describing:val)), ModelOptions.valid.contains(size) {
+                    limit = size
+                    break
+                }
+            }
+            let values = (fields["supported_reasoning_efforts"] ?? fields["reasoning_efforts"]) as? [Any]
+            let efforts = values?.compactMap { option -> ReasoningEffort? in
+                guard let raw = (option as? String) ?? (option as? Object)?["effort"] as? String else { return nil }
+                return ReasoningEffort(rawValue:raw.lowercased())
+            }
+            unique[name] = Self(id:name,context:limit ?? unique[name]?.context,efforts:efforts ?? unique[name]?.efforts)
+        }
+        guard !unique.isEmpty else { throw Failure("服务未列出可用模型。仍可手动填写模型 ID。") }
+        return unique.values.sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
+    }
+}

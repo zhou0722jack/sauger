@@ -1,0 +1,180 @@
+import SwiftUI
+
+struct ModelList: View {
+    let models: [ModelInfo]
+    let selected: String
+    let choose: (ModelInfo) -> Void
+    @State private var search = ""
+    @Environment(\.dismiss) private var dismiss
+
+    private var results: [ModelInfo] {
+        search.isEmpty ? models : models.filter { $0.id.localizedCaseInsensitiveContains(search) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List(results) { model in
+                Button {
+                    choose(model)
+                    dismiss()
+                } label: {
+                    HStack {
+                        VStack(alignment:.leading,spacing:5) {
+                            Text(model.id).font(.body.monospaced()).foregroundStyle(.primary)
+                            if let size = model.context {
+                                Text("上下文 \(size.formatted()) tokens").font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        if selected == model.id { Image(systemName:"checkmark.circle.fill") }
+                    }
+                }
+            }
+            .searchable(text:$search,prompt:"搜索模型 ID")
+            .overlay {
+                if results.isEmpty { ContentUnavailableView.search(text:search) }
+            }
+            .navigationTitle("选择模型 · \(models.count)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("取消") { dismiss() } }
+        }
+    }
+}
+
+struct EffortPicker: View {
+    @Binding var effort: ReasoningEffort
+    let choices: [ReasoningEffort]
+    var body: some View {
+        Picker("思考强度",selection:$effort) {
+            ForEach(choices) { level in
+                Text(level == .automatic ? level.title : "\(level.title) · \(level.rawValue)").tag(level)
+            }
+        }
+    }
+}
+
+struct ContextSettings: View {
+    @Binding var options: ModelOptions
+    @Binding var limitText: String
+
+    var body: some View {
+        Section {
+            EffortPicker(effort:$options.effort,choices:options.choices)
+            HStack {
+                Text("上下文上限")
+                Spacer()
+                TextField("tokens",text:$limitText)
+                    .keyboardType(.numberPad).multilineTextAlignment(.trailing)
+                    .monospacedDigit().frame(maxWidth:135)
+                    .accessibilityIdentifier("context-limit")
+                Menu {
+                    if let size = options.reportedLimit {
+                        Button("使用服务端值 \(size.formatted())") { limitText = String(size) }
+                    }
+                    ForEach([8192,16384,32768,65536,128000,200000,256000,400000,1000000],id:\.self) { value in
+                        if value <= (options.reportedLimit ?? Int.max) {
+                            Button(value.formatted()) { limitText = String(value) }
+                        }
+                    }
+                } label: { Image(systemName:"chevron.up.chevron.down").padding(6) }
+                .accessibilityLabel("选择常用上下文长度")
+            }
+            if let reported = options.reportedLimit {
+                Text("服务端返回上限 \(reported.formatted()) tokens").font(.caption).foregroundStyle(.secondary)
+            } else {
+                Text("未获取到模型上限。默认预算 128,000 tokens，可按中转站实际限制修改。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Toggle("自动压缩",isOn:$options.autoCompact)
+            if options.autoCompact {
+                Stepper("用到 \(options.threshold)% 时压缩",value:$options.threshold,in:50...95,step:5)
+                if let limit = Int(limitText), ModelOptions.valid.contains(limit) {
+                    Text("预计到 \((limit * options.threshold / 100).formatted()) tokens 时触发")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+        } header: { Text("模型与上下文") }
+        footer: {
+            Text("按中转站和模型单独保存。默认强度不发送 effort。摘要会额外调用当前模型，可能产生费用。估算包含工具定义，设置上限不会扩大模型实际窗口。")
+        }
+    }
+}
+
+struct ContextBar: View {
+    @EnvironmentObject private var app: Session
+    @State private var details = false
+    var body: some View {
+        HStack(spacing:12) {
+            Button { details = true } label: {
+                HStack(spacing:8) {
+                    let fraction = min(1,Double(app.estimatedTokens)/Double(app.options.limit))
+                    ZStack {
+                        Circle().stroke(.secondary.opacity(0.3),lineWidth:3)
+                        Circle().trim(from:0,to:fraction)
+                            .stroke(fraction >= 0.8 ? Color.orange : Color.mint,style:StrokeStyle(lineWidth:3,lineCap:.round))
+                            .rotationEffect(.degrees(-90))
+                    }.frame(width:16,height:16)
+                    Text(app.compacting ? "正在压缩…" : "上下文 ≈ \(Int(fraction*100))%")
+                        .monospacedDigit()
+                    Image(systemName:"chevron.up").font(.caption2)
+                }
+            }.accessibilityIdentifier("context-details")
+            Spacer()
+            Menu {
+                EffortPicker(effort:Binding(get:{app.options.effort},set:{app.setEffort($0)}),choices:app.options.choices)
+                    .pickerStyle(.inline)
+                Button("模型与上下文设置") { app.tab = 3 }
+            } label: {
+                Label("思考 · \(app.options.effort.title)",systemImage:"brain")
+            }.disabled(app.busy)
+        }
+        .font(.caption.weight(.medium)).lineLimit(1)
+        .padding(.horizontal,22).padding(.top,8)
+        .sheet(isPresented:$details) { ContextDetails() }
+    }
+}
+
+private struct ContextDetails: View {
+    @EnvironmentObject private var app: Session
+    @Environment(\.dismiss) private var dismiss
+    @State private var confirm = false
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    LabeledContent("当前预估",value:"≈ " + app.estimatedTokens.formatted())
+                    LabeledContent("本地上限",value:app.options.limit.formatted())
+                    ProgressView(value:min(1,Double(app.estimatedTokens)/Double(app.options.limit)))
+                    LabeledContent("自动压缩",value:app.options.autoCompact ? "\(app.options.threshold)%" : "已关闭")
+                } header: { Text("上下文 · tokens") }
+                footer: { Text("按当前会话和工具定义估算，不含未发送的草稿。图片和模型分词方式可能影响精度。") }
+                if let usage = app.lastUsage {
+                    Section("上次请求 · 服务端返回") {
+                        LabeledContent("输入",value:usage.input.formatted())
+                        LabeledContent("输出",value:usage.output.formatted())
+                        LabeledContent("其中的推理用量",value:usage.reasoning.formatted())
+                    }
+                }
+                Section {
+                    if app.compacting { ProgressView("正在生成摘要…") }
+                    else if !app.contextNote.isEmpty { Text(app.contextNote).font(.footnote) }
+                    if app.compacting {
+                        Button("取消压缩",role:.destructive) { app.stop() }
+                    } else {
+                        Button("立即压缩",systemImage:"arrow.down.right.and.arrow.up.left") { confirm = true }
+                            .disabled(!app.canCompact || app.busy)
+                    }
+                    Button("调整上下文设置") { dismiss(); app.tab = 3 }.disabled(app.busy)
+                } footer: {
+                    Text("压缩会用摘要替换发送给模型的旧上下文，本地消息不删除。重新打开应用后仅显示历史记录，需先进行新对话才能压缩。")
+                }
+            }
+            .navigationTitle("上下文管理").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("完成") { dismiss() } }
+            .confirmationDialog("调用当前模型压缩历史？可能产生额外费用。",isPresented:$confirm,titleVisibility:.visible) {
+                Button("生成摘要") { app.compress() }
+                Button("取消",role:.cancel) {}
+            }
+        }.presentationDetents([.medium,.large])
+    }
+}

@@ -140,6 +140,9 @@ private struct Chat: View {
                             .onChange(of:app.live) { _,_ in reader.scrollTo("end",anchor:.bottom) }
                     }
                 }
+                if !app.model.isEmpty {
+                    ContextBar().frame(maxWidth:860)
+                }
                 composer.frame(maxWidth:860)
             }.background(ink).navigationTitle("会话").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
@@ -354,14 +357,71 @@ private struct SettingsPage: View {
     @State private var authorSaved = false
     @State private var custom = false
     @State private var saved = false
+    @State private var options = ModelOptions()
+    @State private var limitText = "128000"
+    @State private var models: [ModelInfo] = []
+    @State private var showModels = false
+    @State private var fetching = false
+    @State private var lookupError = ""
+    @State private var lookup: Task<Void,Never>?
+    @State private var generation = UUID()
     private var target: URL? { try? Connection.resolve(url) }
+
+    private func restoreOptions() {
+        var draft = target.map { ModelOptions.load($0,model) } ?? ModelOptions()
+        if let info = models.first(where:{ $0.id == model }) { draft.apply(info) }
+        options = draft
+        limitText = String(draft.limit)
+    }
+
+    private func resetLookup() {
+        generation = UUID()
+        lookup?.cancel()
+        fetching = false
+        models = []
+        lookupError = ""
+        saved = false
+    }
+
+    private func fetchModels() {
+        resetLookup()
+        let token = generation
+        let address = url
+        let enteredKey = key
+        fetching = true
+        lookup = Task { @MainActor in
+            defer { if generation == token { fetching = false } }
+            do {
+                let endpoint = try Connection.resolve(address)
+                let secret = try enteredKey.isEmpty ? Vault.read(endpoint) : enteredKey
+                let result = try await Relay().models(address,key:secret)
+                guard !Task.isCancelled, token == generation else { return }
+                models = result
+                if let match = result.first(where:{ $0.id == model }) {
+                    let previous = options.limit
+                    options.apply(match)
+                    if Int(limitText) == previous { limitText = String(options.limit) }
+                }
+                showModels = true
+            } catch {
+                guard !Task.isCancelled, token == generation else { return }
+                lookupError = error.localizedDescription
+            }
+        }
+    }
 
     func save(test: Bool) {
         do {
             let address = try Connection.resolve(url)
             let secret = try key.isEmpty ? Vault.read(address) : key
-            let config = try Connection(url,model:model,key:secret,customPatch:custom)
+            guard let limit = Int(limitText), ModelOptions.valid.contains(limit) else {
+                throw Failure("上下文长度需为 1,024 至 10,000,000 之间的整数")
+            }
+            var chosen = options
+            chosen.limit = limit
+            let config = try Connection(url,model:model,key:secret,customPatch:custom,options:chosen)
             try app.configure(config)
+            options = chosen
             key = ""
             saved = true
             if test { app.checkRelay() }
@@ -373,15 +433,32 @@ private struct SettingsPage: View {
             Form {
                 Section {
                     TextField("https://relay.example/v1",text:$url).keyboardType(.URL)
-                        .onChange(of:url) { _,_ in key = ""; saved = false }
+                        .onChange(of:url) { _,_ in key = ""; resetLookup(); restoreOptions() }
                     SecureField("API Key · 留空使用该地址已保存的密钥",text:$key)
+                        .onChange(of:key) { _,newKey in if !newKey.isEmpty || !saved { resetLookup() } }
+                    HStack {
+                        Button { fetchModels() } label: {
+                            if fetching { ProgressView("正在获取模型…") }
+                            else { Label(models.isEmpty ? "拉取模型列表" : "刷新列表",systemImage:"arrow.down.circle") }
+                        }.disabled(fetching || target == nil).accessibilityIdentifier("fetch-models")
+                        Spacer()
+                        if !models.isEmpty { Button("选择模型（\(models.count)）") { showModels = true } }
+                    }.buttonStyle(.borderless)
+                    if !lookupError.isEmpty { Text(lookupError).font(.footnote).foregroundStyle(.orange) }
                     TextField("模型 ID",text:$model)
+                        .onChange(of:model) { _,_ in saved = false; restoreOptions() }
                     Toggle("自由格式补丁",isOn:$custom)
                 } header: { Text("Responses API") }
                 footer: {
                     Text(target?.absoluteString ?? "输入 HTTPS 中转站地址") +
                     Text("\n密钥仅保存在当前设备的钥匙串。更换地址需绑定对应密钥。默认使用 JSON 函数补丁。")
                 }
+                ContextSettings(options:$options,limitText:$limitText)
+                Section {
+                    Button("保存设置") { save(test:false) }.disabled(fetching)
+                    Button("保存并测试工具回传") { save(test:true) }.disabled(fetching)
+                    if saved { Text(app.probe.isEmpty ? "已保存" : app.probe).font(.footnote) }
+                } footer: { Text("连接测试只发送合成内容，会向中转站发起两次模型请求，可能产生费用。") }
                 Section {
                     TextField("提交者姓名",text:$author)
                     TextField("提交邮箱",text:$email).keyboardType(.emailAddress)
@@ -394,19 +471,25 @@ private struct SettingsPage: View {
                 .onChange(of:author) { _,_ in authorSaved = false }
                 .onChange(of:email) { _,_ in authorSaved = false }
                 Section {
-                    Button("保存") { save(test:false) }
-                    Button("保存并测试工具回传") { save(test:true) }
-                    if saved { Text(app.probe.isEmpty ? "已保存" : app.probe).font(.footnote) }
                     Button("删除该地址的密钥",role:.destructive) {
                         do {
                             try Vault.remove(Connection.resolve(url))
-                            key = ""; saved = false; app.reset()
+                            key = ""; resetLookup(); app.reset()
                         } catch { app.error = error.localizedDescription }
                     }
-                } footer: { Text("测试只发送合成内容，会向中转站发起两次模型请求，可能产生费用。") }
+                }
             }.disabled(app.busy).autocorrectionDisabled().textInputAutocapitalization(.never)
+                .sheet(isPresented:$showModels) {
+                    ModelList(models:models,selected:model) { selected in
+                        model = selected.id
+                    }
+                }
+                .onChange(of:limitText) { _,_ in saved = false }
+                .onChange(of:options) { _,_ in if options != app.options { saved = false } }
+                .onChange(of:custom) { _,_ in saved = false }
                 .navigationTitle("设置").onAppear {
                     url = app.endpoint; model = app.model; author = app.authorName; email = app.authorEmail; custom = app.customPatch
+                    restoreOptions()
                 }
         }
     }

@@ -8,6 +8,12 @@ final class Session: ObservableObject {
     @Published var authorEmail = UserDefaults.standard.string(forKey:"authorEmail") ?? ""
     var author: GitAuthor { GitAuthor(name:authorName,email:authorEmail) }
     @Published var customPatch = UserDefaults.standard.bool(forKey:"custom")
+    @Published private(set) var options = ModelOptions()
+    @Published private(set) var estimatedTokens = 0
+    @Published private(set) var lastUsage: TokenUsage?
+    @Published private(set) var contextNote = ""
+    @Published private(set) var canCompact = false
+    @Published private(set) var compacting = false
     @Published var folder: URL?
     @Published var projects: [ProjectStore.Project] = []
     @Published var creationReport = ""
@@ -32,6 +38,7 @@ final class Session: ObservableObject {
     var scope: String { [folder?.lastPathComponent ?? "",endpoint,model].joined(separator:"\n") }
 
     init() {
+        if let url = try? Connection.resolve(endpoint) { options = .load(url,model) }
         do { journal = try Journal() } catch { self.error = error.localizedDescription }
         refreshProjects()
         if folder == nil { tab = 1 }
@@ -102,6 +109,10 @@ final class Session: ObservableObject {
 
     func reset() {
         history.removeAll()
+        estimatedTokens = 0
+        lastUsage = nil
+        contextNote = ""
+        canCompact = false
         draft = ""
         live = ""
         entries.removeAll()
@@ -131,7 +142,10 @@ final class Session: ObservableObject {
 
     func configure(_ config: Connection) throws {
         guard !busy else { throw Failure("请先停止当前任务") }
+        let changed = endpoint != config.endpoint.absoluteString || model != config.model
         try Vault.save(config.key,for:config.endpoint)
+        try config.options.save(config.endpoint,config.model)
+        options = config.options
         endpoint = config.endpoint.absoluteString
         model = config.model
         customPatch = config.customPatch
@@ -141,12 +155,50 @@ final class Session: ObservableObject {
         defaults.set(customPatch,forKey:"custom")
         diagnostics = ""
         probe = ""
-        reset()
+        if changed { reset() }
+        else { updateContext() }
+    }
+
+    func setEffort(_ effort: ReasoningEffort) {
+        guard !busy else { return }
+        do {
+            var next = options
+            next.effort = effort
+            try next.save(Connection.resolve(endpoint),model)
+            options = next
+        } catch { self.error = error.localizedDescription }
     }
 
     func connection() throws -> Connection {
         let url = try Connection.resolve(endpoint)
-        return try Connection(endpoint,model:model,key:Vault.read(url),customPatch:customPatch)
+        return try Connection(endpoint,model:model,key:Vault.read(url),customPatch:customPatch,options:options)
+    }
+
+    private func updateContext() {
+        estimatedTokens = history.isEmpty ? 0 : ContextWindow.cost(history,tools:Tools.specs(customPatch:customPatch))
+        canCompact = ContextWindow.split(history,manual:true,limit:options.limit) != nil
+    }
+
+    func compress() {
+        guard !busy, canCompact, consent else { return }
+        task = Task {
+            compacting = true
+            defer { task = nil; compacting = false }
+            do {
+                let config = try connection()
+                guard let packed = try await Agent(connection:config).compact(history,manual:true) else {
+                    contextNote = "没有可缩短的内容，原上下文已保留。"
+                    return
+                }
+                try Task.checkCancellation()
+                history = packed.items
+                contextNote = packed.note
+                updateContext()
+                append(Entry("上下文",packed.note))
+            } catch {
+                contextNote = Task.isCancelled ? "已取消压缩，原上下文已保留。" : "压缩失败，保留原内容 · " + error.localizedDescription
+            }
+        }
     }
 
     private func append(_ entry: Entry) {
@@ -226,6 +278,10 @@ final class Session: ObservableObject {
     private func receive(_ event: Activity, id: UUID) {
         guard id == turnID, task?.isCancelled == false else { return }
         switch event {
+        case .context(let note,let size):
+            estimatedTokens = size
+            if !note.isEmpty { contextNote = note }
+        case .usage(let usage): lastUsage = usage
         case .delta(let fragment): live += fragment
         case .message(let text): live = ""; append(Entry("Sauger",text))
         case .tool(let name,let detail): append(Entry(name,detail))
@@ -266,14 +322,18 @@ final class Session: ObservableObject {
                 let tools = LocalTools(workspace:try Workspace(folder),shell:shell,
                     review:{ item in await self.ask(item) },
                     emit:{ event in events.continuation.yield(event) })
-                history = try await Agent(connection:config).turn(prompt,history:history,tools:tools)
+                let relay = Relay { usage in events.continuation.yield(.usage(usage)) }
+                history = try await Agent(connection:config,relay:relay).turn(prompt,history:history,tools:tools)
                 events.continuation.finish()
                 await renderer.value
+                updateContext()
             } catch {
                 events.continuation.finish()
                 await renderer.value
-                history = []
-                append(Entry("已停止", (Task.isCancelled ? "用户取消" : error.localizedDescription) + "。下次任务会重新读取项目，已完成的文件更改仍保留。"))
+                updateContext()
+                contextNote = ""
+                if draft.isEmpty { draft = prompt }
+                append(Entry("已停止", (Task.isCancelled ? "用户取消" : error.localizedDescription) + "。已保留上轮上下文，本轮已完成的文件改动不会回滚。请先检查变更。"))
             }
         }
     }
