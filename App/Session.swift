@@ -19,6 +19,7 @@ final class Session: ObservableObject {
     @Published var creationReport = ""
     @Published var entries: [Entry] = []
     @Published var draft = ""
+    @Published var fullAccess = false
     @Published var live = ""
     @Published var task: Task<Void,Never>?
     @Published var review: Review?
@@ -108,6 +109,7 @@ final class Session: ObservableObject {
     }
 
     func reset() {
+        fullAccess = false
         history.removeAll()
         estimatedTokens = 0
         lastUsage = nil
@@ -323,7 +325,8 @@ final class Session: ObservableObject {
             do {
                 let tools = LocalTools(workspace:try Workspace(folder),shell:shell,
                     review:{ item in await self.ask(item) },
-                    emit:{ event in events.continuation.yield(event) })
+                    emit:{ event in events.continuation.yield(event) },
+                    fullAccess:{ @MainActor in self.fullAccess && self.turnID == id && self.folder == folder })
                 let relay = Relay { usage in events.continuation.yield(.usage(usage)) }
                 history = try await Agent(connection:config,relay:relay).turn(prompt,history:history,tools:tools)
                 events.continuation.finish()

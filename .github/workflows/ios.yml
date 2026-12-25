@@ -13,6 +13,7 @@ on:
       - 'App/**'
       - 'Sources/**'
       - 'Tests/**'
+      - 'Engine/**'
       - 'UITests/**'
       - 'ci/**'
       - 'Info.plist'
@@ -47,10 +48,19 @@ jobs:
       - name: Prepare verified static Git library
         run: bash ci/prepare-git.sh
 
+      - name: Build interpreter and exercise the WASI toolchains
+        run: |
+          go version
+          bash ci/prepare-engine.sh macosx iphoneos
+          cd Engine
+          SAUGER_LANGS="$PWD/assets" go test -count=1 -v -timeout 10m ./...
+
       - name: Run Swift core and in-process Git tests on macOS
         run: |
           lib="$PWD/.vendor/libgit2.xcframework/macos-arm64/libgit2.framework"
-          swift test -Xswiftc -DSAUGER_NATIVE_GIT -Xcc -DSAUGER_NATIVE_GIT=1 -Xcc -Werror=incompatible-pointer-types \
+          swift test -Xswiftc -DSAUGER_WASI -Xlinker "$PWD/.vendor/engine-macosx.a" \
+            -Xlinker -lresolv -Xlinker -framework -Xlinker SystemConfiguration \
+            -Xswiftc -DSAUGER_NATIVE_GIT -Xcc -DSAUGER_NATIVE_GIT=1 -Xcc -Werror=incompatible-pointer-types \
             -Xcc "-I$lib/Headers" -Xlinker "$lib/libgit2" -Xlinker -lz -Xlinker -liconv \
             -Xlinker -framework -Xlinker Security -Xlinker -framework -Xlinker CoreFoundation
 
@@ -73,12 +83,14 @@ jobs:
         run: |
           app="$RUNNER_TEMP/Products/Release-iphoneos/Sauger.app"
           ditto .vendor/libgit2.xcframework/Licenses "$app/Notices/libgit2"
+          ditto .vendor/engine-licenses "$app/Notices/languages"
           test ! -e "$app/Runtime"
           if grep -RE 'posix_spawn|execve\(|fork\(|Process\(' Sources App; then
             echo "Unexpected external process API in app sources"; exit 1
           fi
 
       - name: Package unsigned IPA
+        if: ${{ !contains(github.event.head_commit.message, '[test-only]') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -108,6 +120,7 @@ jobs:
           shasum -a 256 Sauger-unsigned.ipa | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload IPA for signing
+        if: ${{ !contains(github.event.head_commit.message, '[test-only]') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ runner.temp }}/Sauger-unsigned.ipa
@@ -125,6 +138,7 @@ jobs:
         with:
           persist-credentials: false
       - run: bash ci/prepare-git.sh
+      - run: bash ci/prepare-engine.sh iphonesimulator
       - name: Check iPad simulator layouts
         run: bash ci/ipad-preview.sh
 

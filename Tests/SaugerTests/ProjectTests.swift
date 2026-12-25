@@ -3,6 +3,22 @@ import XCTest
 
 final class ProjectTests: XCTestCase {
     #if SAUGER_NATIVE_GIT
+    func testFullAccessCoversGitAndCommitReview() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:root) }
+        let repo = try await ProjectStore(documents:root).create("approval").url
+        let tools = LocalTools(workspace:try Workspace(repo),
+            shell:Shell(root:repo,author:GitAuthor(name:"Tester",email:"test@example.invalid")),
+            review:{ _ in XCTFail("Unexpected Git approval"); return nil },emit:{_ in},fullAccess:{true})
+        _ = try await tools.run("git_status",[:])
+        _ = try await tools.run("exec_command",["cmd":"git add README.md"])
+        _ = try await tools.run("git_diff",[:])
+        let result = try await tools.run("exec_command",["cmd":"git commit -m example"]) as? String
+        XCTAssertTrue(result?.contains("已提交") == true)
+        let log = try RepositoryReport.action(repo,"log")
+        XCTAssertTrue(log.contains("example"))
+    }
+
     func testReadGitWithoutShell() async throws {
         let fm = FileManager.default
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)

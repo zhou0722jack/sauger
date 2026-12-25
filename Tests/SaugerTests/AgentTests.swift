@@ -34,6 +34,77 @@ private func say(_ text: String) -> [Object] {
 }
 
 final class AgentTests: XCTestCase {
+    #if SAUGER_WASI
+    func testJavaScriptRepairLoop() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:root) }
+        let ws = try Workspace(root)
+        try "const n=1;\nif(n!==2)throw Error('wrong result');\nconsole.log('verified');\n"
+            .write(to:ws.url("test.js"),atomically:true,encoding:.utf8)
+        let cmd: Object = ["cmd":"run test.js","yield_time_ms":15000]
+        let mock = Script([
+            { _ in [try call("exec_command","1",cmd)] },
+            { input in
+                let output = try XCTUnwrap(input.last?["output"] as? String)
+                XCTAssertTrue(output.contains("exit_code=1") && output.contains("wrong result"),output)
+                return [try call("apply_patch","2",["patch":"*** Begin Patch\n*** Update File: test.js\n@@\n-const n=1;\n+const n=2;\n*** End Patch"])]
+            },
+            { _ in [try call("exec_command","3",cmd)] },
+            { input in
+                let output = try XCTUnwrap(input.last?["output"] as? String)
+                XCTAssertTrue(output.contains("exit_code=0") && output.contains("verified"),output)
+                return say("ok")
+            }
+        ])
+        let tools = LocalTools(workspace:ws,shell:Shell(root:root),review:{ _ in "" },emit:{_ in})
+        let agent = Agent(connection:try Connection("https://example.org",model:"test",key:"demo"),relay:mock)
+        _ = try await agent.turn("repair",tools:tools)
+        XCTAssertTrue(mock.steps.isEmpty)
+    }
+    #endif
+    func testFullAccessCanChangeDuringATurnWithoutAnsweringQuestions() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:dir) }
+        let workspace = try Workspace(dir)
+        let shell = Shell(root:dir)
+        var enabled = false
+        var requests = [String]()
+        let tools = LocalTools(workspace:workspace,shell:shell,review:{ item in
+            requests.append(item.title)
+            return item.needsText ? "A" : nil
+        },emit:{_ in},fullAccess:{ enabled })
+        let cmd: Object = ["cmd":"echo hello > file.txt"]
+        do {
+            _ = try await tools.run("exec_command",cmd)
+            XCTFail("Command ran without approval")
+        } catch { XCTAssertThrowsError(try workspace.read("file.txt")) }
+        enabled = true
+        _ = try await tools.run("exec_command",cmd)
+        XCTAssertEqual(try workspace.read("file.txt"),"hello\n")
+        let patch: Object = ["patch":"*** Begin Patch\n*** Delete File: file.txt\n*** End Patch"]
+        _ = try await tools.run("apply_patch",patch)
+        XCTAssertThrowsError(try workspace.read("file.txt"))
+        let waiting = try await tools.run("exec_command",["cmd":"read v && echo $v"]) as? String
+        let id = try XCTUnwrap(Int(waiting?.split(separator:"\n").first?.dropFirst("session_id=".count) ?? ""))
+        let output = try await tools.run("write_stdin",["session_id":id,"chars":"ok\n"]) as? String
+        XCTAssertTrue(output?.contains("ok") == true)
+        XCTAssertEqual(requests.count,1)
+        let question: Object = ["id":"choice","header":"选择","question":"请选择",
+            "options":[["label":"A","description":"first"],["label":"B","description":"second"]]]
+        let answer = try await tools.run("request_user_input",["questions":[question]]) as? String
+        XCTAssertEqual(requests.last,"选择")
+        XCTAssertTrue(answer?.contains("A") == true)
+        enabled = false
+        do {
+            _ = try await tools.run("exec_command",cmd)
+            XCTFail("Revocation did not take effect")
+        } catch { XCTAssertThrowsError(try workspace.read("file.txt")) }
+        XCTAssertEqual(requests.count,3)
+        await shell.stopAll()
+    }
+
     func testDisabledCommandsPreserveEditing() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at:root) }

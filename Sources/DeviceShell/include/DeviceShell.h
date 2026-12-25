@@ -1,5 +1,9 @@
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
+unsigned long long sg_runtime_begin(void);
+void sg_runtime_cancel(unsigned long long id);
+char *sg_runtime_execute(unsigned long long id, const char *request, int seconds);
+void sg_runtime_free(char *result);
 int sg_git_action(const char *path, const char *op, const char *arg,
                   const char *name, const char *email, char *text, size_t capacity);

@@ -26,6 +26,9 @@ final class TabletTests: XCTestCase {
         let welcome = app.staticTexts["chat-welcome"]
         XCTAssertTrue(welcome.waitForExistence(timeout:15))
         XCTAssertGreaterThan(welcome.frame.minX,chat.frame.maxX)
+        let access = app.switches["full-access"]
+        XCTAssertTrue(access.waitForExistence(timeout:10))
+        XCTAssertFalse(access.isEnabled)
         capture("landscape")
         app.buttons["context-details"].tap()
         let manual = app.buttons["manual-compact"]
@@ -50,6 +53,15 @@ final class TabletTests: XCTestCase {
         app.alerts.buttons["创建"].firstMatch.tap()
         let terminal = app.buttons["project-terminal"]
         XCTAssertTrue(terminal.wait(for:\.isEnabled,toEqual:true,timeout:15))
+        chat.tap()
+        XCTAssertTrue(access.waitForExistence(timeout:10))
+        XCTAssertTrue(access.isEnabled)
+        XCTAssertEqual(access.value as? String,"0")
+        access.tap()
+        XCTAssertEqual(access.value as? String,"1")
+        access.tap()
+        XCTAssertEqual(access.value as? String,"0")
+        app.descendants(matching:.any)["sidebar-1"].firstMatch.tap()
         terminal.tap()
         let input = app.textFields["terminal-input"]
         XCTAssertTrue(input.waitForExistence(timeout:15))

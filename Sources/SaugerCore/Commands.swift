@@ -27,6 +27,10 @@ struct CommandState {
     true  false  exit [0-255]  sleep [0-10]  help
     git status / diff [--cached | --stat] / branch / log --oneline
     git add <文件...> / commit -m '提交说明'
+    run main.py / main.js / main.c / main.cpp
+    python -c 'print(42)' / js -e 'console.log(42)'
+    python -m unittest discover / test-python
+    使用管道或 < 文件提供标准输入。代码只能读取当前目录快照。
     支持引号、$变量、$?、|、&&、||、;、<、>、>>。grep 按字面搜索。
     路径相对于项目。无外部程序、系统终端、网络或脚本替换。
     """
@@ -182,6 +186,10 @@ struct CommandState {
     mutating func execute(_ words: [String],input: String?) async throws -> CommandOutput {
         let cmd = words[0]
         var args = Array(words.dropFirst())
+        if ProgramRequest.commands.contains(cmd) {
+            let request = try ProgramRequest.prepare(cmd,args:args,state:self,input:input)
+            return try await request.execute()
+        }
         switch cmd {
         case "help": return CommandOutput(Self.help + "\n")
         case "true": return CommandOutput()

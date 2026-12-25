@@ -143,7 +143,26 @@ private struct Chat: View {
                 if !app.model.isEmpty {
                     ContextBar().frame(maxWidth:860)
                 }
-                composer.frame(maxWidth:860)
+                VStack(spacing:0) {
+                    composer
+                    Toggle(isOn:$app.fullAccess) {
+                        Label("完全访问权限",systemImage:app.fullAccess ? "lock.open.fill" : "lock.fill")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(app.fullAccess ? Color.orange : Color.secondary)
+                    }
+                    .toggleStyle(.switch)
+                    .tint(.orange)
+                    .disabled(app.folder == nil)
+                    .accessibilityIdentifier("full-access")
+                    .accessibilityHint("在当前会话自动批准内置命令、文件修改与删除、Git 提交和向模型发送工具结果")
+                    .padding(.horizontal,22)
+                    if app.fullAccess {
+                        Text("本会话自动执行命令、改删文件、提交所有暂存更改，并向模型发送图片和工具结果。")
+                            .font(.caption).foregroundStyle(.orange)
+                            .frame(maxWidth:.infinity,alignment:.leading)
+                            .padding(.horizontal,22).padding(.top,4)
+                    }
+                }.frame(maxWidth:860).padding(.bottom,8)
             }.background(ink).navigationTitle("会话").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement:.topBarTrailing) {
@@ -185,7 +204,7 @@ private struct Chat: View {
             .disabled(!app.busy && app.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
         }.padding(8).background(surface,in:RoundedRectangle(cornerRadius:24))
             .overlay(RoundedRectangle(cornerRadius:24).stroke(.white.opacity(0.1)))
-            .padding(14)
+            .padding(.horizontal,14).padding(.top,10).padding(.bottom,5)
     }
 }
 

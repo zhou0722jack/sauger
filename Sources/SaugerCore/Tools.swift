@@ -35,7 +35,7 @@ enum Tools {
             function("view_image","Inspect a local PNG or JPEG.",["path":"string"]),
             customPatch ? ["type":"custom","name":"apply_patch","description":patch,"format":["type":"text"]] :
                 function("apply_patch",patch,["patch":"string"]),
-            function("exec_command","Run Sauger built-ins inside this app, never Bash or external programs. Relative workdir. Text pipelines, &&, ||, ;, <, >, >> and read NAME. Only: pwd cd ls cat grep (literal) echo printf head tail wc sort uniq mkdir touch cp mv rm git (status/diff/log/branch/add/commit) true false exit sleep help. No globbing, network, compiler, scripts or PTY. Continue session_id via write_stdin.",
+            function("exec_command","Run in-process commands, never Bash or external programs. Supports run main.py, run main.js, run main.c, run main.cpp, python -c, js -e, python -m unittest discover. WASI has a read-only snapshot of the relative workdir. Use a pipe or < for program stdin. No network, pip, Node or PTY. Builtins: pwd cd ls cat grep (literal) echo printf head tail wc sort uniq mkdir touch cp mv rm git (status/diff/log/branch/add/commit) true false exit sleep help. Text pipelines, &&, ||, ;, <, >, >> and read NAME. Use yield_time_ms=30000. If session_id is returned, poll write_stdin with empty chars until exit_code before reporting success. Fix errors with apply_patch then rerun.",
                      ["cmd":"string","workdir":"string","yield_time_ms":"integer","tty":"boolean","max_output_tokens":"integer"],
                      optional:["workdir","yield_time_ms","tty","max_output_tokens"]),
             function("write_stdin","Write characters to a running session. Empty chars polls output.",
@@ -99,13 +99,22 @@ struct LocalTools {
     let shell: Shell
     let review: (Review) async -> String?
     let emit: (Activity) -> Void
+    // Read again on every decision, including the staged-diff check inside a command.
+    var fullAccess: () async -> Bool = { false }
 
-    private func ask(_ title: String, _ detail: String, text: Bool = false) async throws -> String {
-        guard let answer = await review(Review(title: title, detail: detail, needsText: text)) else {
+    private func approve(_ title: String, _ detail: String) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        if await fullAccess() { return !Task.isCancelled }
+        guard !Task.isCancelled else { return false }
+        return await review(Review(title:title,detail:detail)) != nil && !Task.isCancelled
+    }
+
+    private func ask(_ title: String, _ detail: String) async throws {
+        let accepted = await approve(title,detail)
+        try Task.checkCancellation()
+        guard accepted else {
             throw Failure("用户拒绝了本次操作，请勿重试")
         }
-        try Task.checkCancellation()
-        return answer
     }
 
     func run(_ name: String, _ args: Object) async throws -> Any {
@@ -121,7 +130,7 @@ struct LocalTools {
         case "git_status", "git_diff":
             let diff = name == "git_diff"
             let report = try await RepositoryReport.read(workspace.root, includeDiff:diff)
-            _ = try await ask(diff ? "将 Git 差异发送给模型？" : "将 Git 状态发送给模型？",report)
+            try await ask(diff ? "将 Git 差异发送给模型？" : "将 Git 状态发送给模型？",report)
             return report
         #endif
         case "list_files": return try workspace.list(path).joined(separator:"\n")
@@ -140,25 +149,25 @@ struct LocalTools {
             if data.starts(with: [137,80,78,71,13,10,26,10]) { mime = "image/png" }
             else if data.starts(with: [255,216,255]) { mime = "image/jpeg" }
             else { throw Failure("仅支持 PNG 和 JPEG") }
-            _ = try await ask("发送图片给模型",path)
+            try await ask("发送图片给模型",path)
             return [["type":"input_image","image_url":"data:\(mime);base64," + data.base64EncodedString()]]
         case "apply_patch":
             let patch = str("patch")
             let changes = try workspace.prepare(patch)
-            _ = try await ask("审阅 \(changes.count) 项文件变更", patch)
+            try await ask("审阅 \(changes.count) 项文件变更", patch)
             try workspace.commit(changes)
             return "已写入 " + changes.map(\.path).joined(separator:", ")
         case "exec_command":
             let relative = args["workdir"] as? String ?? "."
             let cwd = try workspace.url(relative)
-            _ = try await ask("运行内置命令 · \(relative)",str("cmd") + "\n\n仅在项目内执行。文件写入、暂存和提交会修改项目，输出将发送到当前中转站。")
+            try await ask("运行内置命令 · \(relative)",str("cmd") + "\n\n仅在项目内执行。文件写入、暂存和提交会修改项目，输出将发送到当前中转站。")
             let result = try await shell.start(str("cmd"),cwd:cwd,tty:args["tty"] as? Bool ?? false,wait:wait) { diff in
-                await review(Review(title:"确认提交全部已暂存更改",detail:diff)) != nil
+                await approve("确认提交全部已暂存更改",diff)
             }
             return result.text
         case "write_stdin":
             let id = number("session_id",-1)
-            if !str("chars").isEmpty { _ = try await ask("向会话 \(id) 输入",str("chars")) }
+            if !str("chars").isEmpty { try await ask("向会话 \(id) 输入",str("chars")) }
             return try await shell.poll(id, chars:str("chars"), wait:wait).text
         case "update_plan":
             let plan = args["plan"] as? [Object] ?? []
@@ -194,7 +203,8 @@ struct LocalTools {
             if !shell.enabled {
                 return "\(ProcessInfo.processInfo.operatingSystemVersionString) · cwd . · native tools only · no Bash or PTY"
             }
-            return "\(ProcessInfo.processInfo.operatingSystemVersionString) · Sauger in-process shell · no external programs or PTY · cwd . · requires approval"
+            let mode = await fullAccess() ? "automatic tool approval" : "requires approval"
+            return "\(ProcessInfo.processInfo.operatingSystemVersionString) · Sauger in-process shell · no external programs or PTY · cwd . · \(mode)"
         case "curr_time": return ISO8601DateFormatter().string(from:Date())
         case "sleep":
             let ms = number("duration_ms",0)

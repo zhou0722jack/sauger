@@ -6,7 +6,7 @@ struct Console: View {
     @State private var shell: Shell
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
-    @State private var transcript = "Sauger 0.3 · 单进程\n输入 help 查看命令。每条新命令从项目根目录开始。\n"
+    @State private var transcript = "Sauger · 本地运行\n输入 help 查看命令。每条新命令从项目根目录开始。\n"
     @State private var sessionID: Int?
     @State private var task: Task<Void,Never>?
     @State private var review: String?
@@ -31,7 +31,7 @@ struct Console: View {
                 if task == nil && sessionID == nil {
                     ScrollView(.horizontal,showsIndicators:false) {
                         HStack {
-                            ForEach(["help","git status","ls -la","git diff","git log --oneline","cat README.md"],id:\.self) { sample in
+                            ForEach(["help","run main.py","run main.js","run main.c","run main.cpp","python -m unittest discover","git status","ls -la","git diff","git log --oneline","cat README.md"],id:\.self) { sample in
                                 Button(sample) { text = sample }.buttonStyle(.bordered)
                             }
                         }.padding(.horizontal)

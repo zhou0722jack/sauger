@@ -11,3 +11,4 @@ xcuserdata/
 __pycache__/
 .vendor/
 dist/iPad-*.png
+Engine/assets/
