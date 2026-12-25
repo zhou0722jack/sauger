@@ -16,5 +16,5 @@ export_shots() {
 }
 trap export_shots EXIT
 xcodebuild -quiet test -project Sauger.xcodeproj -scheme iPadChecks \
-  -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO \
+  -destination "platform=iOS Simulator,id=$device,arch=arm64" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES -parallel-testing-enabled NO \
   -derivedDataPath "$RUNNER_TEMP/TabletDerived" -resultBundlePath "$results"

@@ -106,12 +106,12 @@
 		20000000000000000000000A = {isa = PBXContainerItemProxy; containerPortal = 100000000000000000000001; proxyType = 1; remoteGlobalIDString = 100000000000000000000007; remoteInfo = Sauger; };
 		200000000000000000000008 = {
 			isa = XCBuildConfiguration;
-			buildSettings = { GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = local.sauger.mobile.uitests; TARGETED_DEVICE_FAMILY = "1,2"; TEST_TARGET_NAME = Sauger; };
+			buildSettings = { GENERATE_INFOPLIST_FILE = YES; PRODUCT_NAME = SaugerUITests; PRODUCT_BUNDLE_IDENTIFIER = local.sauger.mobile.uitests; TARGETED_DEVICE_FAMILY = "1,2"; TEST_TARGET_NAME = Sauger; };
 			name = Debug;
 		};
 		200000000000000000000009 = {
 			isa = XCBuildConfiguration;
-			buildSettings = { GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = local.sauger.mobile.uitests; TARGETED_DEVICE_FAMILY = "1,2"; TEST_TARGET_NAME = Sauger; };
+			buildSettings = { GENERATE_INFOPLIST_FILE = YES; PRODUCT_NAME = SaugerUITests; PRODUCT_BUNDLE_IDENTIFIER = local.sauger.mobile.uitests; TARGETED_DEVICE_FAMILY = "1,2"; TEST_TARGET_NAME = Sauger; };
 			name = Release;
 		};
 	};
