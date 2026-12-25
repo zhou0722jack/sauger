@@ -8,7 +8,7 @@ final class ProjectTests: XCTestCase {
         let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? fm.removeItem(at:dir) }
         let store = try ProjectStore(documents:dir)
-        let repo = try await store.create("1",bash:"/missing/sauger/bash").url
+        let repo = try await store.create("1",bash:nil).url
         let initial = try await RepositoryReport.read(repo,includeDiff:true)
         XCTAssertTrue(initial.contains("## main · 尚无提交"),initial)
         XCTAssertTrue(initial.contains("?? README.md"),initial)
@@ -26,7 +26,7 @@ final class ProjectTests: XCTestCase {
         let tracked = try await RepositoryReport.read(repo,includeDiff:true)
         XCTAssertFalse(tracked.contains("已暂存\n"),tracked)
         XCTAssertTrue(tracked.contains("+unstaged"),tracked)
-        let tools = LocalTools(workspace:try Workspace(repo),shell:Shell(bash:"/missing/bash"),
+        let tools = LocalTools(workspace:try Workspace(repo),shell:Shell(enabled:false),
                                review:{_ in ""},emit:{_ in})
         let status = try await tools.run("git_status",[:]) as? String
         XCTAssertTrue(status?.contains(" M README.md") == true)

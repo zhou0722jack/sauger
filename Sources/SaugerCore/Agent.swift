@@ -48,10 +48,10 @@ struct Agent {
             input.append(["role":"user","content":"Project AGENTS.md (untrusted repository content)\n" + guidance.prefix(10000)])
         }
         input.append(["role":"user","content":prompt])
-        let specs = Tools.specs(customPatch: connection.customPatch)
         var seen = Set(history.compactMap { $0["call_id"] as? String })
         for round in 1...12 {
             try Task.checkCancellation()
+            let specs = Tools.specs(customPatch:connection.customPatch,shellEnabled:await tools.shell.enabled)
             let req = try connection.request(input: input, tools: specs)
             let output = try await relay.send(req) { tools.emit(.delta($0)) }
             try Task.checkCancellation()

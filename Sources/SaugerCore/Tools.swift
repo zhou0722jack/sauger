@@ -26,7 +26,7 @@ enum Tools {
                               "required":args.keys.filter { !optional.contains($0) }.sorted()] as Object]
     }
 
-    static func specs(customPatch: Bool) -> [Object] {
+    static func specs(customPatch: Bool, shellEnabled: Bool = true) -> [Object] {
         let patch = "Edit UTF-8 files relative to project. Use *** Begin Patch, *** Add File: path (+ lines), *** Delete File: path, or *** Update File: path with optional *** Move to: path and @@ hunks (space context, - old, + new), then *** End Patch. Each directive on its own line."
         var specs: [Object] = [
             function("list_files", "List a project directory. Use . for root.", ["path":"string"]),
@@ -52,6 +52,9 @@ enum Tools {
         specs.append(function("git_status","Read the current branch and changed paths in-process without Bash. Prefer this to shell git status."))
         specs.append(function("git_diff","Read local status, staged and unstaged patches without Bash. Prefer this to shell git diff."))
         #endif
+        if !shellEnabled {
+            specs.removeAll { ["exec_command","write_stdin"].contains($0["name"] as? String ?? "") }
+        }
         return specs
     }
 
@@ -108,6 +111,9 @@ struct LocalTools {
         func number(_ key: String, _ fallback: Int) -> Int { args[key] as? Int ?? fallback }
         let path = str("path")
         let wait = number("yield_time_ms",1000)
+        if ["exec_command","write_stdin"].contains(name), !(await shell.enabled) {
+            throw Failure("Bash is unavailable. Use native file and Git tools. No command was run.")
+        }
         switch name {
         #if SAUGER_NATIVE_GIT
         case "git_status", "git_diff":
@@ -188,6 +194,9 @@ struct LocalTools {
             return try json(["answers":answers])
         case "send_message_to_user_async": emit(.message(str("message"))); return "已展示"
         case "environment_info":
+            if !(await shell.enabled) {
+                return "\(ProcessInfo.processInfo.operatingSystemVersionString) · cwd . · native tools only · no Bash or PTY"
+            }
             return "\(ProcessInfo.processInfo.operatingSystemVersionString) · Bash \(shell.bash) · cwd . · requires approval"
         case "curr_time": return ISO8601DateFormatter().string(from:Date())
         case "sleep":

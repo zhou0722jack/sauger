@@ -6,9 +6,9 @@
 
 宽窗口使用双栏，左侧切换项目和页面，右侧处理会话、设置与代码差异。键盘快捷键 ⌘1 到 ⌘4 分别切换会话、项目、变更和设置。窄窗口使用紧凑导航。侧栏和紧凑布局共用当前项目与会话。
 
-旧版显示“无法启动 Bash · errno 1”时，暂时不用删除项目或修改中转站配置。新版在“项目”中提供“检查本地 Git（无需 Bash）”，也可以直接进入“变更”并点刷新。状态与差异由静态链接的 libgit2 在应用内读取，不运行外部命令，只支持工作区内含 .git 目录的普通仓库。尚无提交时会列出未跟踪文件，未跟踪文件内容不会出现在差异里。
+从 0.2.2 起，应用每次启动默认使用本地工具模式。可以直接创建项目、读取与编辑源码、搜索以及查看 Git 状态和差异。无需先运行 Bash 诊断。Git 读取使用静态链接的 libgit2，只支持工作区内含 .git 目录的普通仓库。新项目的 `?? README.md` 表示文件尚未跟踪，内容可以用 read_file 读取。
 
-“诊断 Bash 与 Git 命令行”会单独显示出错的调用。若提示 posix_spawn 和 errno 1，系统拒绝启动子进程。若提示 openpty，失败发生在申请伪终端时。只读 Git 与文件工具仍可独立使用，但本地 Git 检查通过不代表 Bash、RootHide Git、提交或推送可用。
+若诊断显示 posix_spawn 和 errno 1，系统拒绝启动子进程。若提示 openpty，失败发生在申请伪终端时。无需删除项目或修改中转站配置。点“项目 → 检查本地 Git（无需 Bash）”或进入“变更”点刷新。只读 Git 与文件工具可以独立使用，但本地 Git 检查通过不代表 Bash、RootHide Git、提交或推送可用。
 
 ## 下载与云构建
 
@@ -44,7 +44,7 @@ swift test --disable-swift-testing
 [Sauger.xcodeproj](Sauger.xcodeproj/project.pbxproj) 使用 Xcode 16 的同步目录格式。首次使用 Xcode 前在仓库根目录执行 `bash ci/prepare-git.sh`，下载并校验 [静态 libgit2](https://github.com/Lakr233/libgit2.xcframework)。Package.swift 默认测试跨平台核心，云端另启用 SAUGER_NATIVE_GIT。云构建额外执行 [运行时组装脚本](ci/runtime.py)，仅运行 xcodebuild 不会自动下载这些命令行工具。
 
 1. 打开应用后在“项目”中点“新建 Git 项目”。输入项目名即可创建带 README.md 的空仓库，默认分支为 main。也可以在系统“文件”中将整个文件夹复制到“我的 iPhone”或“我的 iPad”中的“Sauger → 项目”，回到应用后点项目名。旧版选过的外部目录不会自动复制。卸载应用前请备份文稿。
-2. 在“项目”中运行 Bash 与 Git 检查，并独立运行交互终端检查。成功时应看到真实的 Git 路径、版本、工作区状态，以及交互检查的 PTY_OK 和退出码 0。核对二进制与依赖来源，普通 Git 版本字符串不足以证明 RootHide 或无 JIT。
+2. 可选的命令行诊断位于“项目 → 高级选项 → 检查并启用 Bash”。仅在检查通过后才会在本次启动中向模型提供命令工具，每条命令仍需批准。可随时在同一位置恢复本地模式。若执行中 posix_spawn 再次失败，该轮后续请求会移除命令工具。交互终端需单独测试。
 3. 在“设置”里填入中转站 Base URL、模型 ID 和 API Key。只填域名时补全 /v1/responses，已有前缀时保留。保存并测试会使用两个合成请求验证一次性工具结果回传，可能产生模型费用。地址和密钥均未预装。
 4. 在“会话”输入任务。首次发送前检查项目和目标地址。每次运行 Shell、写入标准输入、传图和应用补丁前需要批准。可在“变更”页手动刷新 Git 状态和差异。
 
@@ -52,11 +52,11 @@ swift test --disable-swift-testing
 
 0.2.0 云构建按 [软件包清单](ci/roothide.lock.json) 校验 SHA-256，只提取选定命令、依赖库和数据文件。包内 Runtime/bin 包含 RootHide Bash 5.2.15、Git 2.39.1、HTTP(S) 助手及常用命令。Runtime/lib 放置依赖库，PCRE2 由源码关闭 JIT 构建。默认路径按当前应用位置解析。如选择自定义 Bash，使用对应环境的工具。在设置中点“使用内置 Bash 和 Git”可恢复默认。
 
-在普通 iOS 环境中，系统可能阻止子进程启动，部分动态库也可能需要兼容的 RootHide 宿主。应用不会修改系统权限。创建项目优先运行 git init 并检查工作树。命令失败时会在单独的空目录中创建标准 Git 目录、HEAD 和配置，并显示命令错误。这种方式支持初始化，不能替代 Git 命令执行。macOS 的进程测试不能证明手机可用。
+在普通 iOS 环境中，系统可能阻止子进程启动，部分动态库也可能需要兼容的 RootHide 宿主。应用不会修改系统权限。创建项目直接写入标准 Git 目录、HEAD 和配置，不启动命令行。macOS 的进程测试不能证明手机可用。
 
 ### 工具和限制
 
-[工具定义](Sources/SaugerCore/Tools.swift) 在 iOS 客户端中包含 15 项。
+[工具定义](Sources/SaugerCore/Tools.swift) 在 iOS 客户端中包含 15 项。默认模式提供其中 13 项，移除 exec_command 和 write_stdin。
 
 - 命令与编辑包括 `exec_command`、`write_stdin`、`apply_patch` 和 `view_image`。
 - 文件操作包括 `list_files`、`read_file` 和 `search_text`。

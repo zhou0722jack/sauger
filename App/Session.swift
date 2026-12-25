@@ -17,6 +17,8 @@ final class Session: ObservableObject {
     @Published var error: String?
     @Published var changes = ""
     @Published var diagnostics = ""
+    @Published private(set) var shellEnabled = false
+    @Published private(set) var shellDiagnostic = ""
     @Published var probe = ""
     @Published var tab = 0
     private var reply: CheckedContinuation<String?,Never>?
@@ -63,7 +65,7 @@ final class Session: ObservableObject {
         task = Task {
             defer { task = nil; refreshProjects() }
             do {
-                let created = try await store.create(name,bash:bash)
+                let created = try await store.create(name,bash:nil)
                 try select(created.url.lastPathComponent,openChat:false)
                 creationReport = created.report
             } catch {
@@ -118,6 +120,10 @@ final class Session: ObservableObject {
 
     func saveBash(_ path: String) throws {
         guard !busy, path.hasPrefix("/"), !path.contains("\n") else { throw Failure("请在任务结束后填写 Bash 绝对路径") }
+        if bash != path {
+            shellEnabled = false
+            shellDiagnostic = ""
+        }
         bash = path
         if path == Shell.defaultPath { UserDefaults.standard.removeObject(forKey:"customBash") }
         else { UserDefaults.standard.set(path,forKey:"customBash") }
@@ -205,13 +211,14 @@ final class Session: ObservableObject {
         let tty = kind == "pty"
         let command = tty
             ? #"test -t 0 && read -r line && test "$line" = sauger && printf 'PTY_OK\n'"#
-            : "set -o pipefail && printf 'Shell OK\\n' && command -v git && git --version && git --exec-path && git status --short && git diff --stat | cat"
+            : "printf 'Shell OK\\n' && command -v git && git --version && git --exec-path"
         let shell = Shell(bash:bash)
         activeShell = shell
         task = Task {
             defer { task = nil; activeShell = nil }
             do {
-                guard await ask(Review(title:"在本机执行",detail:command + "\n\n仅用于你信任的项目。结果不会发送给中转站。")) != nil else { return }
+                let note = tty ? "仅测试终端输入输出。" : "检查通过后，本次启动期间可逐次批准 Agent 的命令请求。"
+                guard await ask(Review(title:tty ? "测试交互终端" : "检查并启用 Bash",detail:command + "\n\n" + note + "诊断结果不会发送给中转站。")) != nil else { return }
                 var result = try await shell.start(command,cwd:folder,tty:tty,wait:tty ? 200 : 10000)
                 var text = result.text
                 if tty, let id = result.sessionID {
@@ -219,20 +226,30 @@ final class Session: ObservableObject {
                     text += "\n" + result.text
                 }
                 if result.sessionID != nil { text += "\n已超时，停止进程。" }
-                diagnostics = text
+                if !tty {
+                    shellEnabled = result.exitCode == 0 && result.output.contains("Shell OK")
+                    shellDiagnostic = text
+                } else { diagnostics = text }
             } catch {
                 if !Task.isCancelled {
-                    diagnostics = error.localizedDescription
-                    if !tty {
+                    if !tty || (error as? ShellLaunchError)?.stage == "posix_spawn" {
+                        shellEnabled = false
+                        shellDiagnostic = error.localizedDescription
                         do {
                             let report = try await RepositoryReport.read(folder,includeDiff:false)
-                            diagnostics += "\n\n本地 Git 读取正常 · 无需 Bash\n" + report
-                        } catch { diagnostics += "\n\n" + error.localizedDescription }
-                    }
+                            diagnostics = "本地 Git 读取正常\n" + report
+                        } catch { diagnostics = error.localizedDescription }
+                    } else { diagnostics = error.localizedDescription }
                 }
             }
             await shell.stopAll()
         }
+    }
+
+    func useNativeTools() {
+        guard !busy else { return }
+        shellEnabled = false
+        shellDiagnostic = ""
     }
 
     private func receive(_ event: Activity, id: UUID) {
@@ -254,7 +271,7 @@ final class Session: ObservableObject {
         catch { tab = 3; self.error = error.localizedDescription; return }
         let id = UUID()
         turnID = id
-        let shell = Shell(bash:bash)
+        let shell = Shell(bash:bash,enabled:shellEnabled)
         activeShell = shell
         task = Task {
             defer { live = ""; task = nil; activeShell = nil }
@@ -286,6 +303,10 @@ final class Session: ObservableObject {
                 await renderer.value
                 history = []
                 append(Entry("已停止", (Task.isCancelled ? "用户取消" : error.localizedDescription) + "。下次任务会重新读取项目，已完成的文件更改仍保留。"))
+            }
+            if shellEnabled, !(await shell.enabled) {
+                shellEnabled = false
+                shellDiagnostic = "Bash 启动失败，已恢复本地工具模式。详情见会话工具记录。"
             }
         }
     }

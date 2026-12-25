@@ -285,15 +285,29 @@ private struct Project: View {
                     Button("打开 \(folder.lastPathComponent) 的会话") { app.tab = 0 }
                 }
                 Section("本机运行环境") {
+                    Label(app.shellEnabled ? "本地工具与 Bash" : "本地工具模式",systemImage:"checkmark.circle.fill")
+                        .foregroundStyle(mint)
+                    Text("可直接浏览、搜索和修改文件，查看 Git 状态与差异。")
+                        .font(.subheadline).foregroundStyle(.secondary)
                     Button("检查本地 Git（无需 Bash）") { app.local("native") }.disabled(app.busy || app.folder == nil)
-                    Text(app.bash == Shell.bundledPath ? "内置 Bash · RootHide Git" : app.bash)
-                        .font(.caption.monospaced())
-                    Button("诊断 Bash 与 Git 命令行") { app.local("check") }.disabled(app.busy || app.folder == nil)
-                    Button("测试交互式终端") { app.local("pty") }.disabled(app.busy || app.folder == nil)
                     if !app.diagnostics.isEmpty { Text(app.diagnostics).font(.caption.monospaced()).textSelection(.enabled) }
                 }
-                Text("“变更”页直接读取本地 Git 仓库。即使系统限制 Bash 和交互终端，仍可查看差异、创建项目和编辑文件。")
-                    .font(.footnote).foregroundStyle(.secondary)
+                Section {
+                    DisclosureGroup("高级选项 · Bash 与 RootHide Git") {
+                        Text(app.bash == Shell.bundledPath ? "内置 Bash · RootHide Git" : app.bash)
+                            .font(.caption.monospaced())
+                        Button("检查并启用 Bash") { app.local("check") }.disabled(app.busy || app.folder == nil)
+                        if app.shellEnabled {
+                            Button("测试交互式终端") { app.local("pty") }.disabled(app.busy || app.folder == nil)
+                            Button("仅使用本地工具") { app.useNativeTools() }.disabled(app.busy)
+                        }
+                        if !app.shellDiagnostic.isEmpty {
+                            Text(app.shellDiagnostic).font(.caption.monospaced()).textSelection(.enabled)
+                        }
+                    }
+                } footer: {
+                    Text("默认不启动子进程。仅在系统允许且检查通过后，Agent 才可请求执行命令。")
+                }
             }.navigationTitle("项目")
                 .onAppear { app.refreshProjects() }
                 .refreshable { app.refreshProjects() }

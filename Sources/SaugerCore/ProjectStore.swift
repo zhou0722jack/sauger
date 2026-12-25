@@ -68,35 +68,37 @@ struct ProjectStore {
         try "ref: refs/heads/main\n".write(to:git.appendingPathComponent("HEAD"),atomically:true,encoding:.utf8)
     }
 
-    func create(_ raw: String, bash: String) async throws -> (url: URL, report: String) {
+    func create(_ raw: String, bash: String?) async throws -> (url: URL, report: String) {
         try checkRoot()
         let dest = try destination(raw)
         // Stage in the app's private temporary storage, outside Files' shared view.
         let scratch = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
         try fm.createDirectory(at:scratch,withIntermediateDirectories:false)
         defer { try? fm.removeItem(at:scratch) }
-        let trial = scratch.appendingPathComponent("cli",isDirectory:true)
-        try fm.createDirectory(at:trial,withIntermediateDirectories:false)
-        let shell = Shell(bash:bash)
-        let project: URL
-        let report: String
-        do {
-            let result = try await shell.start("git init -q -b main && git rev-parse --is-inside-work-tree",
-                                               cwd:trial,wait:5000)
-            await shell.stopAll()
-            guard result.exitCode == 0, result.output.contains("true"),
-                  fm.fileExists(atPath:trial.appendingPathComponent(".git/HEAD").path)
-            else { throw Failure(String(result.text.prefix(300))) }
-            project = trial
-            report = "git init 已完成 · main"
-        } catch {
-            await shell.stopAll()
-            try Task.checkCancellation()
-            let fallback = scratch.appendingPathComponent("native",isDirectory:true)
-            try fm.createDirectory(at:fallback,withIntermediateDirectories:false)
-            try initializeEmpty(at:fallback)
-            project = fallback
-            report = "已用本机文件操作创建空 Git 仓库 · main。Git 命令未通过检查。\n" + error.localizedDescription
+        var project = scratch.appendingPathComponent("native",isDirectory:true)
+        var report = "已创建本地 Git 仓库 · main · 尚无提交"
+        if let bash {
+            let trial = scratch.appendingPathComponent("cli",isDirectory:true)
+            try fm.createDirectory(at:trial,withIntermediateDirectories:false)
+            let shell = Shell(bash:bash)
+            do {
+                let result = try await shell.start("git init -q -b main && git rev-parse --is-inside-work-tree",
+                                                   cwd:trial,wait:5000)
+                await shell.stopAll()
+                guard result.exitCode == 0, result.output.contains("true"),
+                      fm.fileExists(atPath:trial.appendingPathComponent(".git/HEAD").path)
+                else { throw Failure(String(result.text.prefix(300))) }
+                project = trial
+                report = "git init 已完成 · main"
+            } catch {
+                await shell.stopAll()
+                try Task.checkCancellation()
+                report = "已用本机文件操作创建空 Git 仓库 · main。Git 命令未通过检查。\n" + error.localizedDescription
+            }
+        }
+        if project.lastPathComponent == "native" {
+            try fm.createDirectory(at:project,withIntermediateDirectories:false)
+            try initializeEmpty(at:project)
         }
         try Task.checkCancellation()
         try ("# " + dest.lastPathComponent + "\n").write(to:project.appendingPathComponent("README.md"),atomically:true,encoding:.utf8)

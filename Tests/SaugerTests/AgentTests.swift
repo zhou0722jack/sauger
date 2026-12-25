@@ -6,11 +6,13 @@ import FoundationNetworking
 @testable import SaugerCore
 
 private final class Script: Transport {
+    var advertised: [[String]] = []
     var steps: [([Object]) throws -> [Object]]
     init(_ steps: [([Object]) throws -> [Object]]) { self.steps = steps }
 
     func send(_ request: URLRequest, delta: @escaping (String) -> Void) async throws -> [Object] {
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(request.httpBody)) as? Object)
+        advertised.append(try XCTUnwrap(body["tools"] as? [Object]).compactMap { $0["name"] as? String })
         XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"),"Bearer demo")
         XCTAssertEqual(body["store"] as? Bool, false)
         XCTAssertFalse(steps.isEmpty)
@@ -32,6 +34,47 @@ private func say(_ text: String) -> [Object] {
 }
 
 final class AgentTests: XCTestCase {
+    func testDeniedSpawnRemovesBashButPreservesEditing() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:root) }
+        let store = try ProjectStore(documents:root)
+        let created = try await store.create("1",bash:nil)
+        XCTAssertFalse(created.report.contains("失败"))
+        let ws = try Workspace(created.url)
+        let shell = Shell()
+        await shell.noteLaunchFailure(ShellLaunchError(stage:"openpty",code:1))
+        let stillAvailable = await shell.enabled
+        XCTAssertTrue(stillAvailable)
+        await shell.noteLaunchFailure(ShellLaunchError(stage:"posix_spawn",code:1))
+        let script = Script([
+            { _ in [try call("exec_command","denied",["cmd":"echo unexpected"]),
+                    try call("read_file","read",["path":"README.md"])] },
+            { input in
+                XCTAssertTrue((input.last?["output"] as? String)?.contains("# 1") == true)
+                return [try call("apply_patch","edit",["patch":"*** Begin Patch\n*** Update File: README.md\n@@\n-# 1\n+# Demo\n*** End Patch"])]
+            },
+            { _ in say("已修改 README.md") }
+        ])
+        var reviews: [String] = []
+        let tools = LocalTools(workspace:ws,shell:shell,review:{ reviews.append($0.title); return "" },emit:{_ in})
+        let agent = Agent(connection:try Connection("https://example.org",model:"test",key:"demo"),relay:script)
+        _ = try await agent.turn("edit",tools:tools)
+        XCTAssertEqual(try ws.read("README.md"),"# Demo\n")
+        XCTAssertEqual(reviews.count,1)
+        XCTAssertTrue(reviews.first?.contains("审阅") == true)
+        for names in script.advertised {
+            XCTAssertFalse(names.contains("exec_command") || names.contains("write_stdin"))
+            XCTAssertTrue(names.contains("apply_patch"))
+            #if SAUGER_NATIVE_GIT
+            XCTAssertTrue(names.contains("git_status") && names.contains("git_diff"))
+            #endif
+        }
+        do {
+            _ = try await shell.start("echo unexpected",cwd:created.url)
+            XCTFail("Should not start a disabled shell")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("未启用")) }
+    }
+
     func testToolContract() async throws {
         let specs = Tools.specs(customPatch:false)
         let names = specs.compactMap { $0["name"] as? String }

@@ -140,17 +140,32 @@ actor Shell {
     static let defaultPath = bundledPath
     #endif
     let bash: String
+    private(set) var enabled: Bool
     private var jobs: [Int:Child] = [:]
     private var counter = 0
 
-    init(bash: String = Shell.defaultPath) { self.bash = bash }
+    init(bash: String = Shell.defaultPath, enabled: Bool = true) {
+        self.bash = bash
+        self.enabled = enabled
+    }
+
+    func noteLaunchFailure(_ error: ShellLaunchError) {
+        // A PTY error alone doesn't establish that ordinary pipes are unavailable.
+        if error.stage == "posix_spawn" { enabled = false }
+    }
 
     func start(_ command: String, cwd: URL, tty: Bool = false, wait: Int = 1000) async throws -> ShellResult {
         try Task.checkCancellation()
+        guard enabled else { throw Failure("本地工具模式下未启用 Bash") }
         guard jobs.count < 4 else { throw Failure("已达到四个命令会话上限") }
         counter += 1
         let id = counter
-        let job = try Child(bash: bash, cwd: cwd, command: command, tty: tty)
+        let job: Child
+        do { job = try Child(bash: bash, cwd: cwd, command: command, tty: tty) }
+        catch let error as ShellLaunchError {
+            noteLaunchFailure(error)
+            throw error
+        }
         jobs[id] = job
         return try await poll(id, chars: "", wait: wait)
     }
