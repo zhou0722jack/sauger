@@ -135,12 +135,7 @@ enum Toolchains {
         let delegate = PackTransfer(size:pack.bytes,progress:progress)
         let session = URLSession(configuration:config,delegate:delegate,delegateQueue:nil)
         defer { session.invalidateAndCancel() }
-        let result: (URL, URLResponse)
-        do { result = try await session.download(for:pack.request) }
-        catch {
-            if Task.isCancelled { throw CancellationError() }
-            throw Failure("下载中断，请检查网络和可用空间后重试")
-        }
+        let result = try await delegate.receive(pack.request,session:session)
         defer { try? FileManager.default.removeItem(at:result.0) }
         try Task.checkCancellation()
         progress(1)
@@ -154,10 +149,38 @@ private final class PackTransfer: NSObject, URLSessionDownloadDelegate, @uncheck
     private let size: Int64
     private let report: @Sendable (Double) -> Void
     private var lastReport: Int64 = 0
+    private var pending: CheckedContinuation<(URL,URLResponse), Error>?
+    private var downloaded: (URL, URLResponse)?
+    private var issue: Failure?
+    private let startLock = NSLock()
+    private var started = false
 
     init(size: Int64, progress: @escaping @Sendable (Double) -> Void) {
         self.size = size
         self.report = progress
+    }
+
+    // Completion-handler downloads do not reliably receive progress callbacks.
+    // A serial delegate queue owns all state after the task starts.
+    func receive(_ request: URLRequest, session: URLSession) async throws -> (URL,URLResponse) {
+        let task = session.downloadTask(with:request)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                startLock.lock()
+                defer { startLock.unlock() }
+                if Task.isCancelled {
+                    continuation.resume(throwing:CancellationError())
+                    return
+                }
+                pending = continuation
+                started = true
+                task.resume()
+            }
+        } onCancel: {
+            self.startLock.lock()
+            defer { self.startLock.unlock() }
+            if self.started { task.cancel() }
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -169,6 +192,7 @@ private final class PackTransfer: NSObject, URLSessionDownloadDelegate, @uncheck
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
                     totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
         if totalBytesWritten > size || totalBytesExpectedToWrite > size {
+            issue = Failure("工具链下载超过预期大小")
             downloadTask.cancel()
         } else if totalBytesWritten - lastReport >= 256 * 1024 {
             lastReport = totalBytesWritten
@@ -176,6 +200,26 @@ private final class PackTransfer: NSObject, URLSessionDownloadDelegate, @uncheck
         }
     }
 
-    // The async download completion owns the file lifetime.
-    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+        guard issue == nil, let response = downloadTask.response else { return }
+        let archive = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        do {
+            try FileManager.default.moveItem(at:location,to:archive)
+            downloaded = (archive,response)
+        } catch { issue = Failure("无法保存工具链，请检查可用空间") }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        defer { pending = nil }
+        if let downloaded, error == nil, issue == nil {
+            pending?.resume(returning:downloaded)
+        } else {
+            if let downloaded { try? FileManager.default.removeItem(at:downloaded.0) }
+            if issue == nil && (error as? URLError)?.code == .cancelled {
+                pending?.resume(throwing:CancellationError())
+            } else {
+                pending?.resume(throwing:issue ?? Failure("下载中断，请检查网络后重试"))
+            }
+        }
+    }
 }

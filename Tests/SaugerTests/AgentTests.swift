@@ -34,6 +34,39 @@ private func say(_ text: String) -> [Object] {
 }
 
 final class AgentTests: XCTestCase {
+    func testEditorAttachmentAgentAndUndo() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:directory) }
+        let root = try await ProjectStore(documents:directory).create("Review").url
+        let tree = try ProjectTreeModel(root:root)
+        let file = try tree.create("demo.py",in:".",folder:false)
+        var docs = EditorDocuments(root:root)
+        try docs.open(file)
+        docs.edit(file,text:"print(1)\n")
+        let edits = try docs.write()
+        docs.acknowledge(edits)
+        let before = try TurnSnapshot.begin(root:root,conversation:"trial",directory:directory)
+        let script = Script([
+            { _ in [try call("apply_patch","a",["patch":"*** Begin Patch\n*** Update File: demo.py\n@@\n-print(1)\n+print(42)\n*** End Patch"])] },
+            { _ in say("ok") }
+        ])
+        let ws = try Workspace(root)
+        let agent = Agent(connection:try Connection("https://example.org",model:"test",key:"demo"),relay:script)
+        let tools = LocalTools(workspace:ws,shell:Shell(root:root),review:{ _ in "" },emit:{_ in})
+        let attachment = try ChatAttachment(name:"brief.txt",data:Data("private sample".utf8),kind:.text)
+        let history = try await agent.turn("repair",tools:tools,attachments:[attachment])
+        XCTAssertFalse(try json(history).contains("private sample"))
+        try before.finish()
+        XCTAssertEqual(try ws.read(file),"print(42)\n")
+        docs.edit(file,text:"stale draft")
+        XCTAssertThrowsError(try docs.write())
+        XCTAssertNil(try TurnUndo.latest(root:root,conversation:"other",directory:directory))
+        let undo = try XCTUnwrap(TurnUndo.latest(root:root,conversation:"trial",directory:directory))
+        try undo.apply()
+        XCTAssertEqual(try ws.read(file),"print(1)\n")
+        XCTAssertNil(try TurnUndo.latest(root:root,conversation:"trial",directory:directory))
+    }
+
     #if SAUGER_WASI
     func testJavaScriptRepairLoop() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

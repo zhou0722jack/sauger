@@ -180,7 +180,7 @@ private struct DiffRow: View {
                 changed && left != nil ? Color.red.opacity(0.13) : Color.clear
                 changed && right != nil ? mint.opacity(0.13) : Color.clear
             }
-        }.overlay { Rectangle().fill(border).frame(width:1) }
+        }.overlay { Rectangle().fill(diffDivider).frame(width:1) }
     }
 
     private func code(_ line: Line?, sign: String, tint: Color, preceding: Int? = nil) -> some View {

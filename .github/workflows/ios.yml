@@ -106,12 +106,23 @@ jobs:
           ditto Products/Release-iphoneos/Sauger.app Payload/Sauger.app
           plutil -lint Payload/Sauger.app/Info.plist
           python3 - <<'PY'
-          import plistlib
+          import os, plistlib
           from pathlib import Path
           info = plistlib.loads(Path("Payload/Sauger.app/Info.plist").read_bytes())
           assert set(info["UIDeviceFamily"]) == {1, 2}
           assert len(set(info["UISupportedInterfaceOrientations~ipad"])) == 4
           app = Path("Payload/Sauger.app")
+          # Check the executable itself since the interpreter embeds its base
+          # filesystem. A separate Resources folder check would miss regressions.
+          exe = (app / "Sauger").read_bytes()
+          assets = Path(os.environ["GITHUB_WORKSPACE"]) / "Engine/assets"
+          for name in ("go.wasm", "wasmedge_quickjs.wasm", "python-3.11.3.wasm", "clang.wasm",
+                       "swift-frontend.wasm.gz", "objc-clang.gz", "miri.wasm"):
+              with (assets / name).open("rb") as f:
+                  f.seek(32768)
+                  marker = f.read(512)
+              expected = name in {"go.wasm", "wasmedge_quickjs.wasm", "python-3.11.3.wasm", "clang.wasm"}
+              assert (marker in exe) == expected, name
           binaries = [f for f in app.rglob("*") if f.is_file() and f.read_bytes()[:4] in
                       (bytes.fromhex("cffaedfe"), bytes.fromhex("cafebabe"))]
           assert binaries == [app / "Sauger"], binaries

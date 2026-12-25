@@ -423,7 +423,8 @@ final class Session: ObservableObject {
     }
 
     func send() {
-        let typed = draft.trimmingCharacters(in:.whitespacesAndNewlines)
+        let originalDraft = draft
+        let typed = originalDraft.trimmingCharacters(in:.whitespacesAndNewlines)
         let files = attachments
         guard !busy, !typed.isEmpty || !files.isEmpty else { return }
         let prompt = typed.isEmpty ? "请分析所附文件。" : typed
@@ -467,7 +468,9 @@ final class Session: ObservableObject {
                 inFlight = false
                 if let list = try? journal.list(scope:scope) { conversations = list }
             }
-            draft = ""
+            // A large project can take time to snapshot. Preserve text typed
+            // while waiting for consent or preparing the current request.
+            if draft.utf8.elementsEqual(originalDraft.utf8) { draft = "" }
             attachments = []
             entries.append(Entry("你",visible))
             workers = []

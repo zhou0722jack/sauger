@@ -4,7 +4,7 @@ import UIKit
 let mint = Color(red:0.48,green:0.87,blue:0.75)
 let ink = Color(white:0.078)
 let surface = Color(white:0.145)
-let border = Color.white.opacity(0.095)
+let diffDivider = Color.white.opacity(0.095)
 let muted = Color(white:0.64)
 
 @main
