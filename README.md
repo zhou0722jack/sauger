@@ -2,6 +2,28 @@
 
 面向 iPhone 和 iPad 的编程 Agent 原型，最低系统版本为 iOS / iPadOS 17。完整目标见 [V1 计划](docs/v1-plan.md)。
 
+## 0.7.0 本地开发工具
+
+在项目页点“运行与测试”，选择文件运行，或在“项目终端”中输入下列命令。Agent 使用相同的解释器。项目代码、编译与测试均在设备上处理。下载第三方依赖、调用模型、使用受限的 curl 需要网络。云构建只负责生成应用。
+
+| 能力 | 使用方法与边界 |
+|---|---|
+| 动态网页 | 选中 .html 或 .htm 预览。允许同目录及子目录里的 JS、CSS、字体和图片，支持刷新、关闭脚本和控制台。使用系统 WKWebView 的临时数据存储，阻止外部导航和远程资源。请只预览可信项目。WebKit 管理其自己的系统进程 |
+| Python 包 | `pip install six==1.17.0`、`pip list`、`pip uninstall six`。仅支持纯 Python 通用 wheel，不运行安装脚本 |
+| JavaScript 包 | `npm install is-number@7.0.0`、`npm list`、`npm uninstall is-number`。`node file.js` 和 .cjs 走 QuickJS CommonJS 兼容层，支持 require、JSON、部分 fs/path/assert/process。不包含 V8、原生插件和完整 Node.js 事件循环 |
+| 脚本与搜索 | `bash build.sh` 或 `sh -c`。支持变量、简单算术、if/else、for、while、until、test、read、set -e、引号及通配符。grep 默认正则，-F 字面匹配。支持 find、sed、awk 常用子集。不是完整 GNU Bash，不支持后台任务、命令替换或函数 |
+| 公开 HTTPS GET | `curl -fsS https://pypi.org/pypi/six/json`。仅允许直接输入的静态公开地址。白名单见 [ShellExtrasFetch](Sources/SaugerCore/ShellExtrasFetch.swift)，不带认证、查询参数和重定向，UTF-8 上限 1 MiB |
+| Swift | `swift main.swift` 将单文件 Swift 源码编译、链接为 WASI 程序并解释执行。只支持可用的核心库，不支持 UIKit、SwiftUI、宏、原生 iOS 工程 |
+| Objective-C | `objc main.m` 通过 Clang 与 GNUstep libobjc2 编译运行，支持基本类及消息发送。没有 Apple Foundation 或 UIKit |
+| Go 与 Rust | `go run main.go` 走 Yaegi 解释器。`rust main.rs` 使用 Miri 解释 Rust 2021。适合单文件程序，不执行 go build、go get 或 Cargo |
+| C/C++ 项目 | `make`、`make run`、`make test`、`cmake -S . -B build`、`cmake --build build`、`cmake --run 目标`、`ctest`。解析本地目标、基本依赖、变量和测试声明。构建只在内存中链接，运行时重新编译。不支持通用构建脚本、外部库、任意编译选项和生成宿主二进制 |
+
+依赖按项目保存在 .sauger-packages.json，安装时核对注册表摘要，使用时再次检查。每个归档上限 4 MiB，缓存文件最多 12 MiB。不会自动递归安装传递依赖，需要显式列出依赖包。依赖请从可信来源安装。纯脚本包仍可能使用当前环境不支持的标准库或系统功能。
+
+**交互与保存**　在运行页留空标准输入，程序请求输入时可逐行回答，或者点 EOF。Python 使用 input()，QuickJS 使用 readline()，C 使用 scanf。终端与 Agent 可通过 write_stdin 输入和轮询。显式重定向或管道输入用尽后即为 EOF。运行成功后，支持新增和修改不超过 32 个 UTF-8 文本文件，每个文件最多 1 MiB，合计 4 MiB。写入前校验原始内容，默认展示路径与文本预览。拒绝、运行失败、取消或发现冲突时不会写回程序快照。完全访问权限会替 Agent 批准写回，手动终端与运行页仍需确认。此流程不支持删除或写回二进制文件。
+
+**资源消耗**　完整工具链显著增大体积。Swift 前端在桌面上可占用约 4 GiB 内存。真机启动前会根据当前可用应用内存检查预算，Swift 需约 4400 MiB，Go、Rust、Objective-C 约 2050 MiB，C/C++ 约 1350 MiB，Python 约 680 MiB。阈值为工程估算，实际内存随代码变化，可能触发系统终止。在资源不足的设备上优先使用 JavaScript 和小型 Python 项目。
+
 ## 0.6.0 会话与协作
 
 布局参考 [Orca 官方界面](https://github.com/stablyai/orca/blob/main/docs/assets/readme-hero.jpg)。宽屏使用工具栏、项目和会话列表、聊天标签页以及可收起的协作与变更面板。窄屏在会话页左上角打开列表，点右上角查看协作与变更。
@@ -26,18 +48,18 @@ run main.cpp -- argument
 python -m unittest discover
 ~~~
 
-后五条需要项目里存在对应的源码、输入或测试。单元测试入口为标准库 unittest，自动发现 test*.py，未发现任何用例会返回失败。可以要求 Agent 先复现失败、读取输出、修改文件、再运行相同测试。运行中如果返回 session_id，需要用空输入的 write_stdin 轮询到真实退出码。项目程序使用预先提供的标准输入，不支持运行时键盘交互。
+后五条需要项目里存在对应的源码、输入或测试。单元测试入口为标准库 unittest，自动发现 test*.py，未发现任何用例会返回失败。可以要求 Agent 先复现失败、读取输出、修改文件、再运行相同测试。运行中如果返回 session_id，需要用空输入的 write_stdin 轮询到真实退出码。交互输入与保存方式见 0.7.0 说明。
 
 | 类型 | 实现与范围 |
 | --- | --- |
-| Python | CPython 3.11.3 的 WASI 版本，支持本地模块和随附标准库。没有 pip 或原生扩展安装 |
-| JavaScript | QuickJS，支持本地 ES 模块、console.log、console.assert、stdin 字符串和 scriptArgs。没有 Node.js、浏览器 DOM 或 npm |
-| C 和 C++ | Clang 8、wasm-ld 和 WASI 标准库。终端支持最多 8 个同语言源文件与本地头文件编译链接，例如 `run main.c math.c -- 参数`。运行页默认编译选中的单文件。C++ 默认 C++17。没有本机 Mach-O 输出或 CMake 支持 |
+| Python | CPython 3.11.3 的 WASI 版本，支持本地模块和随附标准库。支持受限纯 Python 依赖，不支持原生扩展 |
+| JavaScript | QuickJS，支持本地 ES 模块、console.log、console.assert、stdin 字符串和 scriptArgs。CommonJS 兼容与网页交互见 0.7.0 |
+| C 和 C++ | Clang 8、wasm-ld 和 WASI 标准库。终端支持最多 8 个同语言源文件与本地头文件编译链接，例如 `run main.c math.c -- 参数`。运行页默认编译选中的单文件。C++ 默认 C++17。不输出本机 Mach-O 文件 |
 | HTML | 由系统 WebKit 渲染静态 HTML、本地 CSS 和内嵌数据图片。禁用页面脚本与外部导航，JavaScript 文件请单独运行 |
 
-**执行边界**　[引擎](Engine/runtime.go) 使用 [wazero](https://github.com/tetratelabs/wazero) 的解释器，在应用内串行执行 WASI 程序，无需 JIT。程序只看到工作目录下选定的 UTF-8 源码与数据快照，不挂载宿主文件系统，不传递应用环境变量，不提供网络套接字。每份快照最多 1000 个文件、8 MiB，单文件最多 1 MiB。默认排除隐藏目录、符号链接和常见凭据路径。程序内不能持久写入，保存结果请用终端重定向或文件工具。审批执行命令时请确认项目可信，程序输出可能包含快照内的文件内容并发回模型。
+**执行边界**　[引擎](Engine/runtime.go) 使用 [wazero](https://github.com/tetratelabs/wazero) 的解释器，在应用内串行执行 WASI 程序，无需 JIT。程序只看到工作目录下选定的 UTF-8 源码与数据快照，不挂载宿主文件系统，不传递应用环境变量，不提供网络套接字。每份快照最多 1000 个文件、8 MiB，单文件最多 1 MiB。默认排除隐藏目录、符号链接和常见凭据路径。0.7.0 起允许受控写回。审批执行命令时请确认项目可信，程序输出可能包含快照内的文件内容并发回模型。
 
-单个 WASM 实例线性内存上限 192 MiB，解释器、编译器和 App 自身还会使用更多内存。较大 C++ 头文件可能耗时一分钟以上并产生超过 1 GiB 的进程内存峰值。低内存设备有被系统终止的风险。脚本与单元测试限时 90 秒，C/C++ 限时 180 秒。超时返回 124，执行环境异常或超过 256 KiB 输出返回 125，取消返回 130。程序自行返回的非零退出码也会保留。不能直接运行完整 iOS 工程、Swift 编译器或任意本机程序。
+WASM 线性内存上限通常为 192 MiB，部分编译器与链接器为 512 MiB，解释器、编译器和 App 自身还会使用更多内存。较大 C++ 头文件可能耗时一分钟以上并产生超过 1 GiB 的进程内存峰值。低内存设备有被系统终止的风险。脚本与单元测试限时 90 秒，Go、Rust、C/C++、Objective-C、Swift 限时 180 秒。超时返回 124，执行环境异常或超过 256 KiB 输出返回 125，取消返回 130。程序自行返回的非零退出码也会保留。不能直接运行完整 iOS 工程或任意本机程序。
 
 ### 会话工具审批
 
@@ -84,9 +106,9 @@ git log --oneline
 ### 命令范围
 
 - 内置 `help` 列出支持的命令。支持单、双引号、变量、管道、条件执行、分号、输入重定向、覆盖与追加。管道在内存中传递 UTF-8 文本，每段上限 1 MiB。命令会话最多四个。普通文件操作限制在项目内，不支持符号链接和常见凭据路径。
-- 支持 pwd、cd、ls、cat、grep（字面搜索）、head、tail、wc、sort、uniq、mkdir、touch、cp、mv、rm、echo、printf、read、sleep、exit 等。rm 仅删除单个文本文件。重定向会修改目标文件，运行前请检查路径。
+- 支持 pwd、cd、ls、cat、grep（正则和字面搜索）、head、tail、wc、sort、uniq、mkdir、touch、cp、mv、rm、echo、printf、read、sleep、exit 等。rm 仅删除单个文本文件。重定向会修改目标文件，运行前请检查路径。
 - Git 支持工作区状态、已暂存和未暂存差异、统计、当前分支、最近 40 条提交、文本文件暂存和本地提交。需要项目内的 .git 目录。git add . 只处理当前可读的文本文件，跳过被忽略的新文件，不暂存已删除文件。新文件未暂存时显示 ??，可用 cat 查看。
-- 解释器只实现上面的命令子集。不支持运行任意二进制、完整 Bash 脚本、通配符、命令替换、系统编译器、Git 网络操作或外部钩子。未知命令返回 127。若需要运行未支持的测试程序，Agent 应如实说明未执行。
+- 解释器只实现上面的命令子集。不支持运行任意二进制、完整 Bash 脚本、命令替换、系统编译器、Git 网络操作或外部钩子。未知命令返回 127。若需要运行未支持的测试程序，Agent 应如实说明未执行。
 - iPad 支持原生横竖屏、宽窗口双栏和窄窗口导航。键盘快捷键 ⌘1 到 ⌘4 分别切换会话、项目、变更和设置。
 
 ## 下载与云构建
@@ -126,7 +148,7 @@ bash ci/prepare-engine.sh macosx iphoneos iphonesimulator
 (cd Engine && SAUGER_LANGS="$PWD/assets" go test -count=1 -timeout 10m ./...)
 ~~~
 
-构建脚本校验 [静态 libgit2](https://github.com/Lakr233/libgit2.xcframework) 和 [Runno 的 WASI 资源](https://www.npmjs.com/package/@runno/sandbox/v/0.10.3)，将解释器和所需模块静态链接进主程序。资源及生成库不提交到仓库。第三方声明见 [Engine/notices](Engine/notices) 和构建时生成的 Notices 目录。
+构建脚本下载经固定哈希验证的 [LiveCodes 工具链](ci/extra-languages.py)，编译 [Yaegi](Engine/gorunner) 的 WASI 入口，并校验 [静态 libgit2](https://github.com/Lakr233/libgit2.xcframework) 和 [Runno 的 WASI 资源](https://www.npmjs.com/package/@runno/sandbox/v/0.10.3)，将解释器和所需模块静态链接进主程序。资源及生成库不提交到仓库。第三方声明见 [Engine/notices](Engine/notices) 和构建时生成的 Notices 目录。
 
 ### 工具和限制
 

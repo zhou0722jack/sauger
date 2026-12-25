@@ -109,7 +109,9 @@ actor Shell {
         catch { return ShellResult(sessionID:nil,exitCode:2,output:error.localizedDescription+"\n",truncated:false) }
         #if SAUGER_NATIVE_GIT
         if plan.steps.count == 1, let step = plan.steps.first, step.pipeline.count == 1,
-           let cmd = step.pipeline.first, cmd.output == nil, cmd.input == nil {
+           let cmd = step.pipeline.first, cmd.output == nil, cmd.input == nil,
+           cmd.words.count == 4, cmd.words[0].constant == "git",
+           cmd.words[1].constant == "commit", cmd.words[2].constant == "-m" {
             let words = try state.arguments(cmd.words,status:0)
             if words.count == 4 && words.prefix(3).elementsEqual(["git","commit","-m"]) {
                 let diff = try RepositoryReport.action(workspace.root,"cached")

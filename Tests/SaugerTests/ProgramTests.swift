@@ -31,6 +31,20 @@ final class ProgramTests: XCTestCase {
         XCTAssertThrowsError(try ProgramRequest.prepare("run",args:["absent.js"],state:state,input:nil))
     }
 
+    func testProgramWritebackKeepsUserChangesAndRejectsExternalPaths() throws {
+        let project = try Workspace(root)
+        let originals = try ProgramRequest.snapshot(project)
+        let patch = try ProgramDelta(files:originals,changes:["src/demo.py":"generated","notes/out.txt":"ok"],
+                                     workspace:project,folder:".")
+        try "user".write(to:project.url("src/demo.py"),atomically:true,encoding:.utf8)
+        XCTAssertThrowsError(try project.commit(patch.edits))
+        XCTAssertEqual(try project.read("src/demo.py"),"user")
+        XCTAssertThrowsError(try project.read("notes/out.txt"))
+        for path in ["../outside",".git/config",".env","a/.hidden","/absolute","src/demo.py"] {
+            XCTAssertThrowsError(try ProgramDelta(files:[:],changes:[path:"bad"],workspace:project,folder:"."))
+        }
+    }
+
     #if SAUGER_WASI
     func testLiveInputAndReviewedWriteback() async throws {
         let ws = try Workspace(root)
