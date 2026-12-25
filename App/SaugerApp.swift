@@ -112,11 +112,13 @@ struct Project: View {
                     }
                 }
                 if let folder = app.folder {
-                    Button {
-                        editor = true
-                    } label: {
-                        Label("项目文件与编辑器",systemImage:"folder.badge.gearshape").font(.headline)
-                    }.disabled(app.busy).accessibilityIdentifier("project-editor")
+                    HStack(spacing:4) {
+                        projectAction("编辑器","doc.text","project-editor") { editor = true }
+                        Divider()
+                        projectAction("运行与测试","play.circle","project-runner") { runner = true }
+                        Divider()
+                        projectAction("终端","terminal","project-terminal") { console = true }
+                    }.buttonStyle(.borderless).disabled(app.busy)
                     Button("打开 \(folder.lastPathComponent) 的会话") { app.tab = 0 }
                     if app.projects.contains(where: { $0.url == folder && $0.isRepository }) {
                         Section("Git · \(folder.lastPathComponent)") {
@@ -134,16 +136,6 @@ struct Project: View {
                     }
                 }
                 Section {
-                    Button {
-                        runner = true
-                    } label: {
-                        Label("运行与测试",systemImage:"play.circle.fill").font(.headline)
-                    }.disabled(app.busy || app.folder == nil).accessibilityIdentifier("project-runner")
-                    Button {
-                        console = true
-                    } label: {
-                        Label("打开项目终端",systemImage:"terminal.fill")
-                    }.disabled(app.busy || app.folder == nil).accessibilityIdentifier("project-terminal")
                     Button("运行单进程自检") { app.local("check") }.disabled(app.busy || app.folder == nil)
                     Button("检查 Git 仓库") { app.local("native") }.disabled(app.busy || app.folder == nil)
                     if !app.diagnostics.isEmpty { Text(app.diagnostics).font(.callout.monospaced()).textSelection(.enabled) }
@@ -176,6 +168,15 @@ struct Project: View {
                     Text("项目保存在 Sauger 文稿中。默认分支为 main，不会推送到远端。")
                 }
         }
+    }
+    private func projectAction(_ title: String, _ icon: String, _ id: String,
+                               action: @escaping () -> Void) -> some View {
+        Button(action:action) {
+            VStack(spacing:5) {
+                Image(systemName:icon).font(.title3)
+                Text(title).font(.subheadline).lineLimit(1).minimumScaleFactor(0.8)
+            }.frame(maxWidth:.infinity,minHeight:52).contentShape(Rectangle())
+        }.accessibilityIdentifier(id)
     }
 }
 
