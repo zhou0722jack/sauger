@@ -15,16 +15,16 @@
 			productRefGroup = 100000000000000000000003;
 			projectDirPath = "";
 			projectRoot = "";
-			targets = (100000000000000000000007,);
+			targets = (100000000000000000000007,200000000000000000000001,);
 		};
 		100000000000000000000002 = {
 			isa = PBXGroup;
-			children = (100000000000000000000004,100000000000000000000005,100000000000000000000016,100000000000000000000003,);
+			children = (100000000000000000000004,100000000000000000000005,200000000000000000000002,100000000000000000000016,100000000000000000000003,);
 			sourceTree = "<group>";
 		};
 		100000000000000000000003 = {
 			isa = PBXGroup;
-			children = (100000000000000000000006,);
+			children = (100000000000000000000006,200000000000000000000003,);
 			name = Products;
 			sourceTree = "<group>";
 		};
@@ -85,6 +85,35 @@
 			name = Release;
 		};
 		100000000000000000000016 = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Sauger.xcconfig; sourceTree = SOURCE_ROOT; };
+		200000000000000000000001 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 200000000000000000000004;
+			buildPhases = (200000000000000000000005,200000000000000000000006,);
+			buildRules = ();
+			dependencies = (200000000000000000000007,);
+			fileSystemSynchronizedGroups = (200000000000000000000002,);
+			name = SaugerUITests;
+			productName = SaugerUITests;
+			productReference = 200000000000000000000003;
+			productType = "com.apple.product-type.bundle.ui-testing";
+		};
+		200000000000000000000002 = {isa = PBXFileSystemSynchronizedRootGroup; path = UITests; sourceTree = "<group>"; };
+		200000000000000000000003 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = SaugerUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		200000000000000000000004 = {isa = XCConfigurationList; buildConfigurations = (200000000000000000000008,200000000000000000000009,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		200000000000000000000005 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		200000000000000000000006 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		200000000000000000000007 = {isa = PBXTargetDependency; target = 100000000000000000000007; targetProxy = 20000000000000000000000A; };
+		20000000000000000000000A = {isa = PBXContainerItemProxy; containerPortal = 100000000000000000000001; proxyType = 1; remoteGlobalIDString = 100000000000000000000007; remoteInfo = Sauger; };
+		200000000000000000000008 = {
+			isa = XCBuildConfiguration;
+			buildSettings = { GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = local.sauger.mobile.uitests; TARGETED_DEVICE_FAMILY = "1,2"; TEST_TARGET_NAME = Sauger; };
+			name = Debug;
+		};
+		200000000000000000000009 = {
+			isa = XCBuildConfiguration;
+			buildSettings = { GENERATE_INFOPLIST_FILE = YES; PRODUCT_BUNDLE_IDENTIFIER = local.sauger.mobile.uitests; TARGETED_DEVICE_FAMILY = "1,2"; TEST_TARGET_NAME = Sauger; };
+			name = Release;
+		};
 	};
 	rootObject = 100000000000000000000001;
 }

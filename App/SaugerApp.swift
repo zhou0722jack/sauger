@@ -13,15 +13,6 @@ struct SaugerApp: App {
         WindowGroup {
             WorkspaceLayout()
             .tint(mint).preferredColorScheme(.dark)
-            #if targetEnvironment(simulator) && DEBUG
-            .task {
-                guard let mode = ProcessInfo.processInfo.environment["SAUGER_PREVIEW"] else { return }
-                try? await Task.sleep(for:.seconds(1))
-                let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
-                scene?.requestGeometryUpdate(.iOS(interfaceOrientations:mode == "landscape" ? .landscapeRight : .portrait))
-                session.tab = mode == "landscape" ? 0 : 1
-            }
-            #endif
             .onChange(of:phase) { _, value in
                 if value == .active { session.refreshProjects() }
             }
@@ -66,6 +57,7 @@ private struct WorkspaceLayout: View {
                                     .padding(.vertical,5).contentShape(Rectangle())
                             }
                             .keyboardShortcut(KeyEquivalent(Character(String(index+1))),modifiers:.command)
+                            .accessibilityIdentifier("sidebar-\(index)")
                             .listRowBackground(app.tab == index ? mint.opacity(0.12) : Color.clear)
                             .accessibilityAddTraits(app.tab == index ? .isSelected : [])
                         }
@@ -164,7 +156,7 @@ private struct Chat: View {
     private var welcome: some View {
         VStack(alignment:.leading,spacing:14) {
             Image(systemName:"terminal.fill").font(.system(size:42)).foregroundStyle(mint)
-            Text("从哪里开始？").font(.largeTitle.bold())
+            Text("从哪里开始？").font(.largeTitle.bold()).accessibilityIdentifier("chat-welcome")
             Text("选择项目和模型，然后描述你想做的修改。").font(.subheadline).foregroundStyle(.secondary)
             ForEach(["梳理这个项目的目录结构","检查尚未提交的改动","运行测试并找出失败原因"],id:\.self) { prompt in
                 Button { app.draft = prompt } label: {

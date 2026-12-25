@@ -1,12 +1,20 @@
 # Sauger
 
-面向 iPhone 的编程 Agent 原型。已通过 GitHub Actions 构建 iOS 17+ ARM64 未签名 IPA，尚未在真机上验收。完整目标见 [V1 计划](docs/v1-plan.md)。
+面向 iPhone 和 iPad 的编程 Agent 原型，最低系统版本为 iOS / iPadOS 17。完整目标见 [V1 计划](docs/v1-plan.md)。
+
+### iPad 与本地 Git
+
+宽窗口使用双栏，左侧切换项目和页面，右侧处理会话、设置与代码差异。键盘快捷键 ⌘1 到 ⌘4 分别切换会话、项目、变更和设置。窄窗口使用紧凑导航。侧栏和紧凑布局共用当前项目与会话。
+
+旧版显示“无法启动 Bash · errno 1”时，暂时不用删除项目或修改中转站配置。新版在“项目”中提供“检查本地 Git（无需 Bash）”，也可以直接进入“变更”并点刷新。状态与差异由静态链接的 libgit2 在应用内读取，不运行外部命令，只支持工作区内含 .git 目录的普通仓库。尚无提交时会列出未跟踪文件，未跟踪文件内容不会出现在差异里。
+
+“诊断 Bash 与 Git 命令行”会单独显示出错的调用。若提示 posix_spawn 和 errno 1，系统拒绝启动子进程。若提示 openpty，失败发生在申请伪终端时。只读 Git 与文件工具仍可独立使用，但本地 Git 检查通过不代表 Bash、RootHide Git、提交或推送可用。
 
 ## 下载与云构建
 
 登录有权访问仓库的 GitHub 账号，打开 [iOS build](https://github.com/zhou0722jack/sauger/actions/workflows/ios.yml)，选择成功的构建，在 Artifacts 区域下载 `Sauger-unsigned.ipa`。产物保留 14 天。可在工作流页面选择 **Run workflow** 手动重建。推送至 main 的源码、测试、工程配置或工作流变更也会触发构建。
 
-[构建流程](.github/workflows/ios.yml) 在 macOS 上运行 Swift 测试，使用 Release 配置编译 iPhone 应用，验证 ARM64 和 iOS 平台，添加运行时文件，打包并记录 SHA-256。仅在测试和检查全部通过后上传 IPA。工作流不读取个人中转站密钥，不使用开发者证书。安装前需要对嵌套代码和应用进行适当签名，并配置描述文件。应用签名本身不授予子进程权限。
+[构建流程](.github/workflows/ios.yml) 在 macOS 上运行 Swift 和本地 Git 测试，使用 Release 配置编译通用应用，验证 ARM64、设备系列及 iPad 方向声明，添加运行时文件，打包并记录 SHA-256。手动运行时可勾选 iPad 预览，在构建后启动模拟器截图。工作流不读取个人中转站密钥，不使用开发者证书。安装前需要对嵌套代码和应用进行适当签名，并配置描述文件。应用签名本身不授予子进程权限。
 
 ## 当前实现
 
@@ -33,9 +41,9 @@ swift test --disable-swift-testing
 
 ### 手机端使用路径
 
-[Sauger.xcodeproj](Sauger.xcodeproj/project.pbxproj) 使用 Xcode 16 的同步目录格式。Package.swift 用于核心测试。云构建额外执行 [运行时组装脚本](ci/runtime.py)，仅运行 xcodebuild 不会自动下载这些工具。
+[Sauger.xcodeproj](Sauger.xcodeproj/project.pbxproj) 使用 Xcode 16 的同步目录格式。首次使用 Xcode 前在仓库根目录执行 `bash ci/prepare-git.sh`，下载并校验 [静态 libgit2](https://github.com/Lakr233/libgit2.xcframework)。Package.swift 默认测试跨平台核心，云端另启用 SAUGER_NATIVE_GIT。云构建额外执行 [运行时组装脚本](ci/runtime.py)，仅运行 xcodebuild 不会自动下载这些命令行工具。
 
-1. 打开应用后在“项目”中点“新建 Git 项目”。输入项目名即可创建带 README.md 的空仓库，默认分支为 main。也可以在系统“文件”中将整个文件夹复制到“我的 iPhone → Sauger → 项目”，回到应用后点项目名。旧版选过的外部目录不会自动复制。卸载应用前请备份文稿。
+1. 打开应用后在“项目”中点“新建 Git 项目”。输入项目名即可创建带 README.md 的空仓库，默认分支为 main。也可以在系统“文件”中将整个文件夹复制到“我的 iPhone”或“我的 iPad”中的“Sauger → 项目”，回到应用后点项目名。旧版选过的外部目录不会自动复制。卸载应用前请备份文稿。
 2. 在“项目”中运行 Bash 与 Git 检查，并独立运行交互终端检查。成功时应看到真实的 Git 路径、版本、工作区状态，以及交互检查的 PTY_OK 和退出码 0。核对二进制与依赖来源，普通 Git 版本字符串不足以证明 RootHide 或无 JIT。
 3. 在“设置”里填入中转站 Base URL、模型 ID 和 API Key。只填域名时补全 /v1/responses，已有前缀时保留。保存并测试会使用两个合成请求验证一次性工具结果回传，可能产生模型费用。地址和密钥均未预装。
 4. 在“会话”输入任务。首次发送前检查项目和目标地址。每次运行 Shell、写入标准输入、传图和应用补丁前需要批准。可在“变更”页手动刷新 Git 状态和差异。
@@ -48,10 +56,11 @@ swift test --disable-swift-testing
 
 ### 工具和限制
 
-[工具定义](Sources/SaugerCore/Tools.swift) 包含 13 项。
+[工具定义](Sources/SaugerCore/Tools.swift) 在 iOS 客户端中包含 15 项。
 
 - 命令与编辑包括 `exec_command`、`write_stdin`、`apply_patch` 和 `view_image`。
 - 文件操作包括 `list_files`、`read_file` 和 `search_text`。
+- 本地 Git 查询包括 `git_status` 和 `git_diff`。向模型传输状态或差异之前会请求批准。
 - 交互与状态包括 `update_plan`、`request_user_input`、`send_message_to_user_async`、`environment_info`、`curr_time` 和 `sleep`。
 
 当前只覆盖 Codex 工具集的一部分。MCP、多 Agent、Code Mode、插件和托管工具尚未接入。补丁默认用 JSON 参数，也可以切换为自由文本 custom 工具，尚未加入 Lark 语法约束。客户端要求中转站返回带完整 output 的 response.completed。没有 Chat Completions 适配器。Git 的暂存、提交和推送可通过已批准的命令执行，当前无独立操作按钮。
