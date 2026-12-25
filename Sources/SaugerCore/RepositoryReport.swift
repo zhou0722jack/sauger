@@ -14,7 +14,7 @@ enum RepositoryReport {
         let fm = FileManager.default
         let git = root.appendingPathComponent(".git")
         guard (try? fm.attributesOfItem(atPath:git.path)[.type] as? FileAttributeType) == .typeDirectory
-        else { throw Failure("本地 Git需要项目内的 .git 目录。请检查项目是否完整。") }
+        else { throw Failure("本地 Git 需要项目内的 .git 目录。请检查项目是否完整。") }
         let capacity = 256 * 1024
         var chars = [CChar](repeating: 0, count: capacity)
         let result = sg_git_action(root.path,op,arg,author.name,author.email,&chars,capacity)
@@ -60,7 +60,7 @@ extension CommandState {
                 else { throw Failure("找不到文件 \(key)") }
                 if directory.boolValue {
                     recursive = true
-                    if key != "." && FileManager.default.fileExists(atPath:try workspace.url(key).appendingPathComponent(".git").path) {
+                    if key != ".", FileManager.default.fileExists(atPath:try workspace.url(key).appendingPathComponent(".git").path) {
                         throw Failure("不支持嵌套仓库")
                     }
                     for child in try workspace.list(key) {

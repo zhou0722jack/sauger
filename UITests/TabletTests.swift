@@ -26,6 +26,28 @@ final class TabletTests: XCTestCase {
         XCTAssertTrue(welcome.waitForExistence(timeout:15))
         XCTAssertGreaterThan(welcome.frame.minX,chat.frame.maxX)
         capture("landscape")
+        app.descendants(matching:.any)["sidebar-1"].firstMatch.tap()
+        let add = app.buttons["new-project"]
+        XCTAssertTrue(add.waitForExistence(timeout:10))
+        add.tap()
+        let field = app.alerts.textFields.firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout:10))
+        field.tap()
+        field.typeText("Demo")
+        app.alerts.buttons["创建"].firstMatch.tap()
+        let terminal = app.buttons["project-terminal"]
+        XCTAssertTrue(terminal.wait(for:\.isEnabled,toEqual:true,timeout:15))
+        terminal.tap()
+        let input = app.textFields["terminal-input"]
+        XCTAssertTrue(input.waitForExistence(timeout:15))
+        input.tap()
+        input.typeText("git status && cat README.md | wc -l")
+        app.buttons["terminal-run"].tap()
+        let transcript = app.staticTexts["transcript"]
+        XCTAssertTrue(transcript.waitForExistence(timeout:10))
+        XCTAssertTrue(transcript.label.contains("?? README.md"),transcript.label)
+        XCTAssertTrue(transcript.label.trimmingCharacters(in:.whitespacesAndNewlines).hasSuffix("1"),transcript.label)
+        capture("terminal")
     }
 
     @MainActor

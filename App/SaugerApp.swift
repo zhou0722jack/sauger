@@ -251,7 +251,7 @@ private struct Project: View {
                         naming = true
                     } label: {
                         Label("新建 Git 项目",systemImage:"plus.circle.fill").font(.headline)
-                    }.disabled(app.busy)
+                    }.disabled(app.busy).accessibilityIdentifier("new-project")
                     if !app.creationReport.isEmpty {
                         Text(app.creationReport).font(.footnote).textSelection(.enabled)
                     }
@@ -290,7 +290,7 @@ private struct Project: View {
                         console = true
                     } label: {
                         Label("打开项目终端",systemImage:"terminal.fill")
-                    }.disabled(app.busy || app.folder == nil)
+                    }.disabled(app.busy || app.folder == nil).accessibilityIdentifier("project-terminal")
                     Button("运行单进程自检") { app.local("check") }.disabled(app.busy || app.folder == nil)
                     Button("检查 Git 仓库") { app.local("native") }.disabled(app.busy || app.folder == nil)
                     if !app.diagnostics.isEmpty { Text(app.diagnostics).font(.callout.monospaced()).textSelection(.enabled) }

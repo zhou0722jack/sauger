@@ -23,6 +23,7 @@ struct Console: View {
                 ScrollViewReader { reader in
                     ScrollView {
                         Text(transcript).font(.callout.monospaced()).textSelection(.enabled)
+                            .accessibilityIdentifier("transcript")
                             .frame(maxWidth:.infinity,alignment:.leading).padding()
                         Color.clear.frame(height:1).id("end")
                     }.onChange(of:transcript) { _,_ in reader.scrollTo("end",anchor:.bottom) }
@@ -39,10 +40,12 @@ struct Console: View {
                 HStack {
                     Text(sessionID == nil ? "$" : "›").foregroundStyle(.mint)
                     TextField(sessionID == nil ? "输入命令" : "输入一行，或点轮询",text:$text)
+                        .accessibilityIdentifier("terminal-input")
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .onSubmit { run() }
                     if sessionID != nil { Button("轮询") { run(poll:true) }.disabled(task != nil) }
                     Button("执行",systemImage:"return") { run() }.labelStyle(.iconOnly).disabled(task != nil)
+                        .accessibilityIdentifier("terminal-run")
                 }.font(.body.monospaced()).padding()
             }
             .background(Color.black)
