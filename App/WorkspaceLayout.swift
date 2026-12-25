@@ -162,12 +162,13 @@ private struct ConversationRow: View {
                         Text(item.title).lineLimit(1).font(.subheadline.weight(.medium))
                     }
                     HStack(spacing:6) {
-                        Text("\(item.count) 条")
+                        Text(item.count == 0 ? "空白会话" : "\(item.count) 条")
                         Text("·")
                         Text(item.modified,style:.relative)
                     }.font(.caption2).foregroundStyle(muted).lineLimit(1)
                 }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
             }
+            .accessibilityElement(children:.combine)
             .accessibilityIdentifier("thread-\(item.id)")
             Menu {
                 Button(item.pinned ? "取消置顶" : "置顶",systemImage:"pin") { app.manage(item.id) }

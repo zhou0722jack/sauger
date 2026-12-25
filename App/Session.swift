@@ -223,6 +223,7 @@ final class Session: ObservableObject {
     func configure(_ config: Connection) throws {
         guard !busy else { throw Failure("请先停止当前任务") }
         let changed = endpoint != config.endpoint.absoluteString || model != config.model
+        let initialDraft = endpoint.isEmpty || model.isEmpty ? draft : ""
         try Vault.save(config.key,for:config.endpoint)
         try config.options.save(config.endpoint,config.model)
         options = config.options
@@ -235,7 +236,12 @@ final class Session: ObservableObject {
         defaults.set(customPatch,forKey:"custom")
         diagnostics = ""
         probe = ""
-        if changed { let pending = draft; reset(); if draft.isEmpty { draft = pending } }
+        if changed {
+            // Only carry a draft from the initial unconfigured workspace.
+            // Later changes of model or endpoint must keep their drafts separate.
+            reset()
+            if draft.isEmpty && !initialDraft.isEmpty { draft = initialDraft }
+        }
         else { updateContext() }
     }
 

@@ -69,6 +69,17 @@ final class ConversationTests: XCTestCase {
 #if canImport(SQLite3)
 import SQLite3
 
+private struct ResumeMock: Transport {
+    let expected: String
+    func send(_ request: URLRequest, delta: @escaping (String) -> Void) async throws -> [Object] {
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(request.httpBody)) as? Object)
+        let input = try XCTUnwrap(body["input"] as? [Object])
+        XCTAssertEqual(try json(Array(input.dropLast())),expected)
+        XCTAssertEqual(input.last?["content"] as? String,"继续")
+        return [["type":"message","role":"assistant","content":[["type":"output_text","text":"下一步"]]]]
+    }
+}
+
 final class JournalTests: XCTestCase {
     private var dir: URL!
     override func setUpWithError() throws {
@@ -76,6 +87,28 @@ final class JournalTests: XCTestCase {
         try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
     }
     override func tearDownWithError() throws { try FileManager.default.removeItem(at:dir) }
+
+    func testRestoredItemsAreActuallyUsedOnNextTurn() async throws {
+        let items: [Object] = [
+            ["role":"assistant","content":ContextWindow.summaryPrefix+"已完成编辑"],
+            ["role":"user","content":"查文件"],
+            ["type":"reasoning","encrypted_content":"sealed"],
+            ["type":"function_call","call_id":"read","name":"read_file","arguments":"{}"],
+            ["type":"function_call_output","call_id":"read","output":"result"],
+            ["type":"message","role":"assistant","content":[["type":"output_text","text":"完成"]]]
+        ]
+        do {
+            let db = try Journal(directory:dir)
+            let id = try db.create(scope:"one")
+            try db.checkpoint(items,id:id,finished:true)
+        }
+        let state = try Journal(directory:dir).restore(scope:"one")
+        let agent = Agent(connection:try Connection("https://test.invalid",model:"demo",key:"test"),
+                          relay:ResumeMock(expected:try json(items)))
+        let tools = LocalTools(workspace:try Workspace(dir),shell:Shell(),review:{_ in XCTFail(); return nil},emit:{_ in})
+        let result = try await agent.turn("继续",history:state.history,tools:tools)
+        XCTAssertTrue(result.reply.contains("下一步"))
+    }
 
     func testThreadContextSurvivesReopenAndDeletionIsScoped() throws {
         let scope = "Demo\nhttps://relay.invalid/v1/responses\nmodel"

@@ -56,13 +56,13 @@ final class TabletTests: XCTestCase {
         chat.tap()
         XCTAssertTrue(access.waitForExistence(timeout:10))
         XCTAssertTrue(access.isEnabled)
-        let draft = app.textViews["chat-input"].firstMatch
-        XCTAssertTrue(draft.waitForExistence(timeout:10))
+        let draft = app.descendants(matching:.any)["chat-input"].firstMatch
+        guard draft.waitForExistence(timeout:10) else { return XCTFail("Missing composer: \(app.debugDescription)") }
         draft.tap()
         draft.typeText("saved draft")
         app.buttons["new-chat"].tap()
         XCTAssertNotEqual(draft.value as? String,"saved draft")
-        let threads = app.buttons.matching(NSPredicate(format:"identifier BEGINSWITH 'thread-'"))
+        let threads = app.descendants(matching:.any).matching(NSPredicate(format:"identifier BEGINSWITH 'thread-'"))
         XCTAssertEqual(threads.count,2)
         threads.element(boundBy:1).tap()
         XCTAssertEqual(draft.value as? String,"saved draft")
@@ -71,6 +71,11 @@ final class TabletTests: XCTestCase {
         XCTAssertTrue(draft.waitForExistence(timeout:15))
         XCTAssertEqual(draft.value as? String,"saved draft")
         capture("restored")
+        let team = app.descendants(matching:.any)["composer-team"].firstMatch
+        team.tap()
+        app.descendants(matching:.any)["四人 · 加入测试设计"].firstMatch.tap()
+        XCTAssertTrue(app.staticTexts["测试设计"].firstMatch.waitForExistence(timeout:6))
+        capture("team")
         XCTAssertEqual(access.value as? String,"0")
         let toggle = access.coordinate(withNormalizedOffset:CGVector(dx:1,dy:0.5))
             .withOffset(CGVector(dx:-22,dy:0))

@@ -165,7 +165,7 @@ struct Chat: View {
                     .autocorrectionDisabled().textInputAutocapitalization(.never)
                     .accessibilityIdentifier("chat-input")
                 HStack(spacing:10) {
-                    TeamMenu()
+                    TeamMenu().accessibilityIdentifier("composer-team")
                     Spacer(minLength:0)
                     Button { app.tab = 3 } label: {
                         HStack(spacing:5) {
@@ -223,7 +223,7 @@ struct TeamMenu: View {
                 Text(app.workerCount == 0 ? "单 Agent" : "\(app.workerCount+1) 人协作")
                 Image(systemName:"chevron.down").font(.caption2)
             }.foregroundStyle(app.workerCount == 0 ? muted : mint)
-        }.disabled(app.busy).accessibilityIdentifier("team-menu")
+        }.disabled(app.busy)
     }
 }
 
