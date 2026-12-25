@@ -33,7 +33,7 @@ jobs:
   ios:
     name: Swift tests and unsigned iPhone build
     runs-on: macos-26
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -47,6 +47,11 @@ jobs:
 
       - name: Prepare verified static Git library
         run: bash ci/prepare-git.sh
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: Engine/go.sum
 
       - name: Build interpreter and exercise the WASI toolchains
         run: |
@@ -65,7 +70,7 @@ jobs:
             -Xlinker -framework -Xlinker Security -Xlinker -framework -Xlinker CoreFoundation
 
       - name: Compile and link Sauger for iPhone
-        if: ${{ !cancelled() && hashFiles('Sauger.xcodeproj/project.pbxproj') != '' }}
+        if: ${{ !cancelled() && hashFiles('.vendor/engine-iphoneos.a') != '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -138,6 +143,10 @@ jobs:
         with:
           persist-credentials: false
       - run: bash ci/prepare-git.sh
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.5'
+          cache-dependency-path: Engine/go.sum
       - run: bash ci/prepare-engine.sh iphonesimulator
       - name: Check iPad simulator layouts
         run: bash ci/ipad-preview.sh
