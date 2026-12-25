@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 private let mint = Color(red:0.38,green:0.91,blue:0.76)
 private let ink = Color(red:0.048,green:0.069,blue:0.094)
@@ -10,13 +11,17 @@ struct SaugerApp: App {
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
         WindowGroup {
-            TabView(selection:$session.tab) {
-                Chat().tabItem { Label("会话",systemImage:"bubble.left.and.text.bubble.right") }.tag(0)
-                Project().tabItem { Label("项目",systemImage:"folder") }.tag(1)
-                Changes().tabItem { Label("变更",systemImage:"arrow.triangle.branch") }.tag(2)
-                SettingsPage().tabItem { Label("设置",systemImage:"slider.horizontal.3") }.tag(3)
-            }
+            WorkspaceLayout()
             .tint(mint).preferredColorScheme(.dark)
+            #if targetEnvironment(simulator) && DEBUG
+            .task {
+                guard let mode = ProcessInfo.processInfo.environment["SAUGER_PREVIEW"] else { return }
+                try? await Task.sleep(for:.seconds(1))
+                let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+                scene?.requestGeometryUpdate(.iOS(interfaceOrientations:mode == "landscape" ? .landscapeRight : .portrait))
+                session.tab = mode == "landscape" ? 0 : 1
+            }
+            #endif
             .onChange(of:phase) { _, value in
                 if value == .active { session.refreshProjects() }
             }
@@ -27,6 +32,82 @@ struct SaugerApp: App {
                 Button("知道了") { session.error = nil }
             } message: { Text(session.error ?? "") }
             .environmentObject(session)
+        }
+    }
+}
+
+private struct WorkspaceLayout: View {
+    @EnvironmentObject private var app: Session
+    @Environment(\.horizontalSizeClass) private var widthClass
+    @State private var columns: NavigationSplitViewVisibility = .all
+    private let sections = [("会话", "bubble.left.and.text.bubble.right"), ("项目", "folder"),
+                            ("变更", "arrow.triangle.branch"), ("设置", "slider.horizontal.3")]
+
+    @ViewBuilder private func page(_ id: Int) -> some View {
+        switch id {
+        case 1: Project()
+        case 2: Changes()
+        case 3: SettingsPage()
+        default: Chat()
+        }
+    }
+
+    var body: some View {
+        if UIDevice.current.userInterfaceIdiom == .pad && widthClass == .regular {
+            NavigationSplitView(columnVisibility:$columns) {
+                List {
+                    Section {
+                        ForEach(sections.indices,id:\.self) { index in
+                            Button { app.tab = index } label: {
+                                Label(sections[index].0,systemImage:sections[index].1)
+                                    .font(.body.weight(app.tab == index ? .semibold : .regular))
+                                    .foregroundStyle(app.tab == index ? mint : Color.primary)
+                                    .frame(maxWidth:.infinity,alignment:.leading)
+                                    .padding(.vertical,5).contentShape(Rectangle())
+                            }
+                            .keyboardShortcut(KeyEquivalent(Character(String(index+1))),modifiers:.command)
+                            .listRowBackground(app.tab == index ? mint.opacity(0.12) : Color.clear)
+                            .accessibilityAddTraits(app.tab == index ? .isSelected : [])
+                        }
+                    }
+                    Section("项目快捷切换") {
+                        if app.projects.isEmpty {
+                            Button("管理项目",systemImage:"folder.badge.plus") { app.tab = 1 }
+                        }
+                        ForEach(app.projects) { project in
+                            Button {
+                                do { try app.select(project.id) }
+                                catch { app.error = error.localizedDescription }
+                            } label: {
+                                HStack {
+                                    Image(systemName:project.isRepository ? "arrow.triangle.branch" : "folder")
+                                    Text(project.id).lineLimit(1).truncationMode(.middle)
+                                    Spacer()
+                                    if project.url == app.folder { Image(systemName:"checkmark") }
+                                }.foregroundStyle(project.url == app.folder ? mint : Color.secondary)
+                            }.disabled(app.busy)
+                        }
+                    }
+                }
+                .listStyle(.sidebar)
+                .navigationTitle("Sauger")
+                .navigationSplitViewColumnWidth(min:215,ideal:250,max:310)
+                .safeAreaInset(edge:.bottom) {
+                    Button { app.tab = 3 } label: {
+                        Label(app.model.isEmpty ? "连接模型" : app.model,systemImage:"cpu")
+                            .font(.callout.monospaced()).lineLimit(1).truncationMode(.middle)
+                            .frame(maxWidth:.infinity,alignment:.leading).padding(18)
+                    }
+                }
+            } detail: {
+                page(app.tab)
+            }.navigationSplitViewStyle(.balanced)
+        } else {
+            TabView(selection:$app.tab) {
+                ForEach(sections.indices,id:\.self) { id in
+                    page(id).tabItem { Label(sections[id].0,systemImage:sections[id].1) }.tag(id)
+                }
+            }
         }
     }
 }
@@ -47,22 +128,12 @@ private struct Chat: View {
                 }.lineLimit(1).font(.caption.monospaced()).padding(.horizontal,18).padding(.vertical,12)
                 Divider()
                 if app.entries.isEmpty {
-                    Spacer()
-                    VStack(alignment:.leading,spacing:14) {
-                        Image(systemName:"terminal.fill").font(.system(size:42)).foregroundStyle(mint)
-                        Text("从哪里开始？").font(.largeTitle.bold())
-                        Text("选择项目和模型，然后描述你想做的修改。").font(.subheadline).foregroundStyle(.secondary)
-                        ForEach(["梳理这个项目的目录结构","检查尚未提交的改动","运行测试并找出失败原因"],id:\.self) { prompt in
-                            Button { app.draft = prompt } label: {
-                                HStack {
-                                    Text(prompt).foregroundStyle(.white)
-                                    Spacer()
-                                    Image(systemName:"arrow.up.left")
-                                }.padding(15).background(surface,in:RoundedRectangle(cornerRadius:14))
-                            }
-                        }
-                    }.padding(22)
-                    Spacer()
+                    GeometryReader { area in
+                        ScrollView {
+                            welcome.frame(maxWidth:620)
+                                .frame(maxWidth:.infinity,minHeight:area.size.height)
+                        }.scrollBounceBehavior(.basedOnSize).scrollDismissesKeyboard(.interactively)
+                    }
                 } else {
                     ScrollViewReader { reader in
                         ScrollView {
@@ -71,25 +142,14 @@ private struct Chat: View {
                                 if !app.live.isEmpty { Text(app.live).textSelection(.enabled) }
                                 if app.busy { ProgressView().controlSize(.small) }
                                 Color.clear.frame(height:2).id("end")
-                            }.padding(18).frame(maxWidth:.infinity,alignment:.leading)
+                            }.padding(18).frame(maxWidth:860,alignment:.leading).frame(maxWidth:.infinity)
                         }.scrollDismissesKeyboard(.interactively)
                             .onChange(of:app.entries.count,initial:true) { _,_ in reader.scrollTo("end",anchor:.bottom) }
                             .onChange(of:app.live) { _,_ in reader.scrollTo("end",anchor:.bottom) }
                     }
                 }
-                HStack(alignment:.bottom) {
-                    TextField("描述任务…",text:$app.draft,axis:.vertical)
-                        .lineLimit(1...5).padding(.vertical,11).padding(.leading,8)
-                    Button { if app.busy { app.stop() } else { app.send() } } label: {
-                        Image(systemName:app.busy ? "stop.fill" : "arrow.up")
-                            .bold().frame(width:42,height:42).foregroundStyle(ink)
-                            .background(app.busy ? Color.orange : mint,in:Circle())
-                    }.accessibilityLabel(app.busy ? "停止" : "发送")
-                    .disabled(!app.busy && app.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
-                }.padding(8).background(surface,in:RoundedRectangle(cornerRadius:24))
-                    .overlay(RoundedRectangle(cornerRadius:24).stroke(.white.opacity(0.1)))
-                    .padding(14)
-            }.background(ink).navigationTitle("Sauger").navigationBarTitleDisplayMode(.inline)
+                composer.frame(maxWidth:860)
+            }.background(ink).navigationTitle("会话").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement:.topBarTrailing) {
                         Button("清空",systemImage:"trash") { confirming = true }.disabled(app.busy || app.entries.isEmpty)
@@ -99,6 +159,38 @@ private struct Chat: View {
                     Button("清空记录",role:.destructive) { app.clear() }
                 }
         }
+    }
+
+    private var welcome: some View {
+        VStack(alignment:.leading,spacing:14) {
+            Image(systemName:"terminal.fill").font(.system(size:42)).foregroundStyle(mint)
+            Text("从哪里开始？").font(.largeTitle.bold())
+            Text("选择项目和模型，然后描述你想做的修改。").font(.subheadline).foregroundStyle(.secondary)
+            ForEach(["梳理这个项目的目录结构","检查尚未提交的改动","运行测试并找出失败原因"],id:\.self) { prompt in
+                Button { app.draft = prompt } label: {
+                    HStack {
+                        Text(prompt).foregroundStyle(.white)
+                        Spacer()
+                        Image(systemName:"arrow.up.left")
+                    }.padding(15).background(surface,in:RoundedRectangle(cornerRadius:14))
+                }
+            }
+        }.padding(22)
+    }
+
+    private var composer: some View {
+        HStack(alignment:.bottom) {
+            TextField("描述任务…",text:$app.draft,axis:.vertical)
+                .lineLimit(1...5).padding(.vertical,11).padding(.leading,8)
+            Button { if app.busy { app.stop() } else { app.send() } } label: {
+                Image(systemName:app.busy ? "stop.fill" : "arrow.up")
+                    .bold().frame(width:42,height:42).foregroundStyle(ink)
+                    .background(app.busy ? Color.orange : mint,in:Circle())
+            }.accessibilityLabel(app.busy ? "停止" : "发送")
+            .disabled(!app.busy && app.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+        }.padding(8).background(surface,in:RoundedRectangle(cornerRadius:24))
+            .overlay(RoundedRectangle(cornerRadius:24).stroke(.white.opacity(0.1)))
+            .padding(14)
     }
 }
 
@@ -171,7 +263,7 @@ private struct Project: View {
                         Text(app.creationReport).font(.footnote).textSelection(.enabled)
                     }
                 } footer: {
-                    Text("文件 → 我的 iPhone → Sauger → 项目\n把已有项目文件夹复制到这里，再返回应用即可打开。")
+                    Text("文件 → 我的 \(UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone") → Sauger → 项目\n把已有项目文件夹复制到这里，再返回应用即可打开。")
                 }
                 Section("我的项目 · \(app.projects.count)") {
                     if app.projects.isEmpty {

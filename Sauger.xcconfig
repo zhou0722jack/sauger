@@ -8,7 +8,7 @@ GENERATE_INFOPLIST_FILE = YES
 INFOPLIST_KEY_UILaunchScreen_Generation = YES
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES
 INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = UIInterfaceOrientationPortrait
-TARGETED_DEVICE_FAMILY = 1
+TARGETED_DEVICE_FAMILY = 1,2
 SUPPORTED_PLATFORMS = iphoneos iphonesimulator
 GIT_SLICE = ios-arm64_arm64e
 GIT_SLICE[sdk=iphonesimulator*] = ios-arm64-simulator

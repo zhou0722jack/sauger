@@ -85,7 +85,7 @@ int sg_git_report(const char *path, int include_diff, char *text, size_t capacit
         rc = -1;
         goto done;
     }
-    rc = git_repository_head(repo, &head);
+    rc = git_repository_head(&head, repo);
     if (rc == GIT_EUNBORNBRANCH) {
         rc = git_reference_lookup(&head,repo,"HEAD");
         if (rc < 0) goto failed;
