@@ -10,3 +10,4 @@ xcuserdata/
 *.ipa
 __pycache__/
 .vendor/
+dist/iPad-*.png
