@@ -6,7 +6,7 @@
 
 登录有权访问仓库的 GitHub 账号，打开 [iOS build](https://github.com/zhou0722jack/sauger/actions/workflows/ios.yml)，选择成功的构建，在 Artifacts 区域下载 `Sauger-unsigned.ipa`。产物保留 14 天。可在工作流页面选择 **Run workflow** 手动重建。推送至 main 的源码、测试、工程配置或工作流变更也会触发构建。
 
-[构建流程](.github/workflows/ios.yml) 在 macOS 上运行 Swift 测试，使用 Release 配置编译 iPhone 应用，验证 ARM64 和 iOS 平台，打包并记录 SHA-256。仅在测试和检查全部通过后上传 IPA。工作流不读取个人中转站密钥，不使用开发者证书。安装前需要使用合适的签名和描述文件。签名本身不提供 RootHide、Bash、Git 或启动子进程的权限。
+[构建流程](.github/workflows/ios.yml) 在 macOS 上运行 Swift 测试，使用 Release 配置编译 iPhone 应用，验证 ARM64 和 iOS 平台，添加运行时文件，打包并记录 SHA-256。仅在测试和检查全部通过后上传 IPA。工作流不读取个人中转站密钥，不使用开发者证书。安装前需要对嵌套代码和应用进行适当签名，并配置描述文件。应用签名本身不授予子进程权限。
 
 ## 当前实现
 
@@ -18,7 +18,8 @@
 | [项目编辑](Sources/SaugerCore/Workspace.swift) | 目录、搜索、读取、多文件补丁、移动、冲突检查和失败时尝试恢复 | 临时工作区测试通过 |
 | [命令会话](Sources/SaugerCore/Shell.swift) | 分段输出、会话编号、标准输入、退出码、取消 | Windows Git Bash 管道、macOS 管道及伪终端测试通过 |
 | [设备进程](Sources/DeviceShell/DeviceShell.c) | 在宿主权限内使用 posix_spawn 启动 Bash，支持管道和伪终端，合并标准输出和错误 | 未验证 RootHide 真机运行和无 JIT 依赖 |
-| [本地存储](App/Storage.swift) | 按端点保存 Keychain 密钥，SQLite 保存可见记录，书签记住项目目录 | 待验证钥匙串、文件提供器和重启恢复 |
+| [本地存储](App/Storage.swift) | 按端点保存 Keychain 密钥，SQLite 保存可见记录，按文稿目录中的项目名恢复选择 | 待验证钥匙串和设备重启恢复 |
+| [项目管理](Sources/SaugerCore/ProjectStore.swift) | 创建 Git 项目，读取“文件”中复制进来的目录，区分 Git 仓库与普通文件夹 | 桌面测试用 Git 提交并检查两种初始化结果 |
 
 ### 运行核心测试
 
@@ -32,12 +33,18 @@ swift test --disable-swift-testing
 
 ### 手机端使用路径
 
-[Sauger.xcodeproj](Sauger.xcodeproj/project.pbxproj) 采用 Xcode 16 的同步目录格式，直接包含 App 与 Sources。Package.swift 用于核心测试。当前没有附带任何 Bash、Git 或第三方动态库。无需 Wine 和 Nyxian。
+[Sauger.xcodeproj](Sauger.xcodeproj/project.pbxproj) 使用 Xcode 16 的同步目录格式。Package.swift 用于核心测试。云构建额外执行 [运行时组装脚本](ci/runtime.py)，仅运行 xcodebuild 不会自动下载这些工具。
 
-1. 在“项目”中选择受信任的 Git 目录，按实际运行环境在“设置”填写 Bash 绝对路径。默认值 /usr/bin/bash 是候选路径，不能保证普通 iOS 环境存在该程序或允许启动进程。
+1. 打开应用后在“项目”中点“新建 Git 项目”。输入项目名即可创建带 README.md 的空仓库，默认分支为 main。也可以在系统“文件”中将整个文件夹复制到“我的 iPhone → Sauger → 项目”，回到应用后点项目名。旧版选过的外部目录不会自动复制。卸载应用前请备份文稿。
 2. 在“项目”中运行 Bash 与 Git 检查，并独立运行交互终端检查。成功时应看到真实的 Git 路径、版本、工作区状态，以及交互检查的 PTY_OK 和退出码 0。核对二进制与依赖来源，普通 Git 版本字符串不足以证明 RootHide 或无 JIT。
 3. 在“设置”里填入中转站 Base URL、模型 ID 和 API Key。只填域名时补全 /v1/responses，已有前缀时保留。保存并测试会使用两个合成请求验证一次性工具结果回传，可能产生模型费用。地址和密钥均未预装。
 4. 在“会话”输入任务。首次发送前检查项目和目标地址。每次运行 Shell、写入标准输入、传图和应用补丁前需要批准。可在“变更”页手动刷新 Git 状态和差异。
+
+### 内置命令与设备限制
+
+0.2.0 云构建按 [软件包清单](ci/roothide.lock.json) 校验 SHA-256，只提取选定命令、依赖库和数据文件。包内 Runtime/bin 包含 RootHide Bash 5.2.15、Git 2.39.1、HTTP(S) 助手及常用命令。Runtime/lib 放置依赖库，PCRE2 由源码关闭 JIT 构建。默认路径按当前应用位置解析。如选择自定义 Bash，使用对应环境的工具。在设置中点“使用内置 Bash 和 Git”可恢复默认。
+
+在普通 iOS 环境中，系统可能阻止子进程启动，部分动态库也可能需要兼容的 RootHide 宿主。应用不会修改系统权限。创建项目优先运行 git init 并检查工作树。命令失败时会在单独的空目录中创建标准 Git 目录、HEAD 和配置，并显示命令错误。这种方式支持初始化，不能替代 Git 命令执行。macOS 的进程测试不能证明手机可用。
 
 ### 工具和限制
 

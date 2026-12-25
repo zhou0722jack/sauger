@@ -11,7 +11,10 @@ struct ProjectStore {
     private let fm = FileManager.default
 
     init(documents: URL) throws {
-        root = documents.appendingPathComponent("项目", isDirectory:true)
+        // /var and /private/var can refer to the same container on Apple platforms.
+        try fm.createDirectory(at:documents,withIntermediateDirectories:true)
+        root = documents.standardizedFileURL.resolvingSymlinksInPath()
+            .appendingPathComponent("项目", isDirectory:true)
         try fm.createDirectory(at:root,withIntermediateDirectories:true)
         try checkRoot()
     }
@@ -99,6 +102,6 @@ struct ProjectStore {
         try ("# " + dest.lastPathComponent + "\n").write(to:project.appendingPathComponent("README.md"),atomically:true,encoding:.utf8)
         try checkRoot()
         try fm.moveItem(at:project,to:dest)
-        return (dest,report)
+        return (try open(dest.lastPathComponent),report)
     }
 }
