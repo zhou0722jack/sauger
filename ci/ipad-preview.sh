@@ -11,10 +11,11 @@ xcrun simctl boot "$device"
 results="$RUNNER_TEMP/Tablet.xcresult"
 export_shots() {
   if [[ -d "$results" ]]; then
+    xcrun xcresulttool get test-results summary --path "$results" || true
     xcrun xcresulttool export attachments --path "$results" --output-path "$RUNNER_TEMP/preview"
   fi
 }
 trap export_shots EXIT
-xcodebuild -quiet test -project Sauger.xcodeproj -scheme iPadChecks \
+xcodebuild test -project Sauger.xcodeproj -scheme iPadChecks \
   -destination "platform=iOS Simulator,id=$device,arch=arm64" ARCHS=arm64 ONLY_ACTIVE_ARCH=YES -parallel-testing-enabled NO \
   -derivedDataPath "$RUNNER_TEMP/TabletDerived" -resultBundlePath "$results"

@@ -31,6 +31,7 @@ import (
 type Request struct {
 	Language string
 	Entry    string
+	Sources  []string
 	Files    map[string]string
 	Args     []string
 	Stdin    string
@@ -302,6 +303,11 @@ func run(ctx context.Context, base fs.FS, req Request, out *capture) error {
 		// This QuickJS build prints uncaught exceptions but may return 0.
 		// Require normal completion of module evaluation before reporting success.
 		marker := fmt.Sprintf("__SAUGER_COMPLETED_%d__", time.Now().UnixNano())
+		if strings.HasSuffix(entry, ".mjs") {
+			alias := path.Join(path.Dir(entry), ".sauger-module.js")
+			data[strings.TrimPrefix(alias, "/")] = data[req.Entry]
+			entry = alias
+		}
 		module, _ := json.Marshal(entry)
 		args, _ := json.Marshal(append([]string{entry}, req.Args...))
 		stdin, _ := json.Marshal(req.Stdin)
@@ -334,14 +340,30 @@ func run(ctx context.Context, base fs.FS, req Request, out *capture) error {
 			lang = "c++"
 			args = append(args, "-internal-isystem", "/sys/include/c++/v1", "-std=c++17")
 		}
-		args = append(args, "-internal-isystem", "/sys/include", "-internal-isystem", "/sys/lib/clang/8.0.1/include", "-I/", "-ferror-limit", "5", "-O0", "-x", lang, "-o", "/program.o", entry)
+		args = append(args, "-internal-isystem", "/sys/include", "-internal-isystem", "/sys/lib/clang/8.0.1/include", "-I/", "-ferror-limit", "5", "-O0", "-x", lang, "-o", "/program.o")
 		delete(data, "program.wasm")
-		delete(data, "program.o")
-		if err := call("clang", args, true); err != nil {
-			return err
+		link := []string{"wasm-ld", "--no-threads", "-z", "stack-size=1048576", "-L/sys/lib/wasm32-wasi", "/sys/lib/wasm32-wasi/crt1.o"}
+		if len(req.Sources) > 7 {
+			return fmt.Errorf("at most eight translation units")
 		}
-		debug.FreeOSMemory()
-		link := []string{"wasm-ld", "--no-threads", "-z", "stack-size=1048576", "-L/sys/lib/wasm32-wasi", "/sys/lib/wasm32-wasi/crt1.o", "/program.o", "-lc"}
+		for index, source := range append([]string{req.Entry}, req.Sources...) {
+			if data[source] == nil {
+				return fmt.Errorf("missing source: %s", source)
+			}
+			delete(data, "program.o")
+			if err := call("clang", append(args, "/"+source), true); err != nil {
+				return err
+			}
+			object := data["program.o"]
+			if object == nil || len(object.Data) == 0 {
+				return fmt.Errorf("compiler did not produce an object")
+			}
+			key := fmt.Sprintf("sauger-%d.o", index)
+			data[key] = object
+			link = append(link, "/"+key)
+			debug.FreeOSMemory()
+		}
+		link = append(link, "-lc")
 		if lang == "c++" {
 			link = append(link, "-lc++", "-lc++abi")
 		}

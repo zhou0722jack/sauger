@@ -28,6 +28,7 @@ struct CommandState {
     git status / diff [--cached | --stat] / branch / log --oneline
     git add <文件...> / commit -m '提交说明'
     run main.py / main.js / main.c / main.cpp
+    run main.c lib.c -- 参数（最多八个同语言源码文件）
     python -c 'print(42)' / js -e 'console.log(42)'
     python -m unittest discover / test-python
     使用管道或 < 文件提供标准输入。代码只能读取当前目录快照。

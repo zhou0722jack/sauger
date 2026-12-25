@@ -40,7 +40,7 @@ struct ProjectRunner: View {
                 footer: {
                     if entries.isEmpty { Text("请先在此项目中添加 .py、.js、.c、.cpp 或 .html 文件。") }
                     else if web { Text("静态预览支持本地 HTML 和 CSS，禁用脚本及网络加载。") }
-                    else { Text("使用项目的只读文本快照。输出仅在本机显示。C/C++ 为单文件编译，复杂头文件会增加时间和内存占用。") }
+                    else { Text("使用项目的只读文本快照。输出仅在本机显示。C/C++ 多文件编译请使用项目终端，复杂头文件会增加时间和内存占用。") }
                 }
 
                 Section {

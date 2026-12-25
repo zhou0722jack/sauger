@@ -7,6 +7,7 @@ import DeviceShell
 struct ProgramRequest: Codable, Sendable {
     let language: String
     let entry: String
+    let sources: [String]
     let files: [String:String]
     let args: [String]
     let stdin: String
@@ -83,15 +84,25 @@ struct ProgramRequest: Codable, Sendable {
                 entry = state.folder == "." ? key : String(key.dropFirst(state.folder.count+1))
             }
         }
+        var sources = [String]()
         if language == "c" || language == "cpp" {
-            guard values.isEmpty || values.first == "--" else { throw Failure("请用 run main.cpp -- 参数 或 run main.c，暂不支持多个编译单元") }
+            while let next = values.first, next != "--" {
+                let key = try state.path(next)
+                guard !next.hasPrefix("-"), Self.language(for:key) == language,
+                      state.folder == "." || key.hasPrefix(state.folder+"/"), sources.count < 7 else {
+                    throw Failure("编译最多 8 个同语言源文件，例如 run main.c lib.c -- 参数")
+                }
+                sources.append(state.folder == "." ? key : String(key.dropFirst(state.folder.count+1)))
+                values.removeFirst()
+            }
             if !values.isEmpty { values.removeFirst() }
         }
         guard values.count <= 128, (input?.utf8.count ?? 0) <= 1048576 else { throw Failure("参数或标准输入过长") }
         var files = try snapshot(state.workspace,folder:state.folder)
         if let inline { files[entry] = inline }
         guard language == "unittest" || files[entry] != nil else { throw Failure("找不到入口文件 \(entry)") }
-        return Self(language:language,entry:entry,files:files,args:values,stdin:input ?? "")
+        guard sources.allSatisfy({ files[$0] != nil }) else { throw Failure("缺少编译所需的源码文件") }
+        return Self(language:language,entry:entry,sources:sources,files:files,args:values,stdin:input ?? "")
     }
 
     static func runFile(folder: URL, entry: String, tests: Bool, stdin: String) async throws -> CommandOutput {

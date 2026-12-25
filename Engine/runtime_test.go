@@ -25,3 +25,15 @@ func TestLanguages(t *testing.T) {
 		})
 	}
 }
+
+func TestMultiFile(t *testing.T) {
+	req := Request{Language: "c", Entry: "main.c", Sources: []string{"add.c"}, Files: map[string]string{
+		"main.c": "#include <stdio.h>\n#include \"add.h\"\nint main(){int x=0;scanf(\"%d\",&x);printf(\"%d\\n\",add(x,1));}",
+		"add.h":  "int add(int,int);",
+		"add.c":  "#include \"add.h\"\nint add(int x,int y){return x+y;}",
+	}, Stdin: "41\n"}
+	got := evaluate(context.Background(), os.DirFS(os.Getenv("SAUGER_LANGS")), req, 90*time.Second)
+	if got.Code != 0 || got.Output != "42\n" {
+		t.Fatalf("%+v", got)
+	}
+}

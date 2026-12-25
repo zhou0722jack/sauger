@@ -20,6 +20,8 @@ target = root / "Engine" / "assets"
 target.mkdir(exist_ok=True)
 notices = cache / "engine-licenses"
 notices.mkdir(exist_ok=True)
+for notice in (root / "Engine" / "notices").glob("*.txt"):
+    shutil.copyfile(notice, notices / notice.name)
 with tarfile.open(archive) as package:
     for asset in ("python-3.11.3.wasm", "python-3.11.3.tar.gz", "wasmedge_quickjs.wasm",
                   "clang.wasm", "wasm-ld.wasm", "clang-fs.tar.gz"):

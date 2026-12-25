@@ -8,7 +8,7 @@ final class ProgramTests: XCTestCase {
         try FileManager.default.createDirectory(at:root.appendingPathComponent("src"),withIntermediateDirectories:true)
         for (name,text) in ["src/demo.py":"from helper import inc\nprint(inc(int(input())))",
                             "src/helper.py":"def inc(x): return x+1", "src/.env":"secret", "secret.txt":"outside",
-                            "demo.js":"console.log(6*7)", "src/main.c":"int main(void) {return 3;}"] {
+                            "demo.js":"console.log(6*7)", "src/main.c":"int main(void) {return 3;}", "src/more.c":"int f(void){return 2;}"] {
             try text.write(to:root.appendingPathComponent(name),atomically:true,encoding:.utf8)
         }
     }
@@ -17,8 +17,11 @@ final class ProgramTests: XCTestCase {
     func testSnapshotAndArguments() throws {
         let state = CommandState(workspace:try Workspace(root),folder:"src",author:GitAuthor())
         let req = try ProgramRequest.prepare("run",args:["demo.py","hello world"],state:state,input:"41\n")
-        XCTAssertEqual(req.files.keys.sorted(),["demo.py","helper.py","main.c"])
+        XCTAssertEqual(req.files.keys.sorted(),["demo.py","helper.py","main.c","more.c"])
         XCTAssertEqual(req.entry,"demo.py")
+        let multi = try ProgramRequest.prepare("run",args:["main.c","more.c","--","foo"],state:state,input:nil)
+        XCTAssertEqual(multi.sources,["more.c"])
+        XCTAssertEqual(multi.args,["foo"])
         XCTAssertEqual(req.args,["hello world"])
         XCTAssertEqual(req.stdin,"41\n")
         XCTAssertEqual(try ProgramRequest.prepare("python3",args:["-m","unittest","discover"],state:state,input:nil).language,"unittest")

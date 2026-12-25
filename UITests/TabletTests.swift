@@ -57,9 +57,13 @@ final class TabletTests: XCTestCase {
         XCTAssertTrue(access.waitForExistence(timeout:10))
         XCTAssertTrue(access.isEnabled)
         XCTAssertEqual(access.value as? String,"0")
-        access.tap()
+        let toggle = access.coordinate(withNormalizedOffset:CGVector(dx:1,dy:0.5))
+            .withOffset(CGVector(dx:-22,dy:0))
+        toggle.tap()
+        XCTAssertTrue(app.staticTexts["automatic-approval-note"].waitForExistence(timeout:5))
         XCTAssertEqual(access.value as? String,"1")
-        access.tap()
+        toggle.tap()
+        XCTAssertTrue(app.staticTexts["automatic-approval-note"].waitForNonExistence(timeout:5))
         XCTAssertEqual(access.value as? String,"0")
         app.descendants(matching:.any)["sidebar-1"].firstMatch.tap()
         terminal.tap()
@@ -85,7 +89,11 @@ final class TabletTests: XCTestCase {
         XCTAssertTrue(run.wait(for:\.isEnabled,toEqual:true,timeout:20))
         run.tap()
         let output = app.staticTexts["runner-output"]
-        XCTAssertTrue(output.wait(for:\.label,toEqual:"42",timeout:30))
+        let deadlineForOutput = Date().addingTimeInterval(30)
+        while Date() < deadlineForOutput && (!output.exists || output.label.trimmingCharacters(in:.whitespacesAndNewlines) != "42") {
+            RunLoop.current.run(until:Date().addingTimeInterval(0.3))
+        }
+        XCTAssertEqual(output.label.trimmingCharacters(in:.whitespacesAndNewlines),"42")
         capture("runner")
     }
 

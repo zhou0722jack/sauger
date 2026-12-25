@@ -158,6 +158,7 @@ private struct Chat: View {
                     .padding(.horizontal,22)
                     if app.fullAccess {
                         Text("本会话自动执行命令、改删文件、提交所有暂存更改，并向模型发送图片和工具结果。")
+                            .accessibilityIdentifier("automatic-approval-note")
                             .font(.caption).foregroundStyle(.orange)
                             .frame(maxWidth:.infinity,alignment:.leading)
                             .padding(.horizontal,22).padding(.top,4)

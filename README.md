@@ -2,6 +2,40 @@
 
 面向 iPhone 和 iPad 的编程 Agent 原型，最低系统版本为 iOS / iPadOS 17。完整目标见 [V1 计划](docs/v1-plan.md)。
 
+## 0.5.0 本地运行与测试
+
+在“项目”中选择目录，打开“运行与测试”，选择入口、填写标准输入，再点“运行文件”。这里显示退出码、耗时和合并的标准输出与错误，支持停止和重新运行。手动运行不需要模型或 API Key。也可在项目终端或 Agent 的 `exec_command` 中逐条执行以下命令。
+
+~~~sh
+python -c 'print(sum(range(10)))'
+echo 21 | python -c 'print(int(input()) * 2)'
+js -e 'console.assert(6 * 7 === 42); console.log("ok")'
+run main.py
+run demo.js
+run main.c < input.txt
+run main.cpp -- argument
+python -m unittest discover
+~~~
+
+后五条需要项目里存在对应的源码、输入或测试。单元测试入口为标准库 unittest，自动发现 test*.py，未发现任何用例会返回失败。可以要求 Agent 先复现失败、读取输出、修改文件、再运行相同测试。运行中如果返回 session_id，需要用空输入的 write_stdin 轮询到真实退出码。项目程序使用预先提供的标准输入，不支持运行时键盘交互。
+
+| 类型 | 实现与范围 |
+| --- | --- |
+| Python | CPython 3.11.3 的 WASI 版本，支持本地模块和随附标准库。没有 pip 或原生扩展安装 |
+| JavaScript | QuickJS，支持本地 ES 模块、console.log、console.assert、stdin 字符串和 scriptArgs。没有 Node.js、浏览器 DOM 或 npm |
+| C 和 C++ | Clang 8、wasm-ld 和 WASI 标准库。终端支持最多 8 个同语言源文件与本地头文件编译链接，例如 `run main.c math.c -- 参数`。运行页默认编译选中的单文件。C++ 默认 C++17。没有本机 Mach-O 输出或 CMake 支持 |
+| HTML | 由系统 WebKit 渲染静态 HTML、本地 CSS 和内嵌数据图片。禁用页面脚本与外部导航，JavaScript 文件请单独运行 |
+
+**执行边界**　[引擎](Engine/runtime.go) 使用 [wazero](https://github.com/tetratelabs/wazero) 的解释器，在应用内串行执行 WASI 程序，无需 JIT。程序只看到工作目录下选定的 UTF-8 源码与数据快照，不挂载宿主文件系统，不传递应用环境变量，不提供网络套接字。每份快照最多 1000 个文件、8 MiB，单文件最多 1 MiB。默认排除隐藏目录、符号链接和常见凭据路径。程序内不能持久写入，保存结果请用终端重定向或文件工具。审批执行命令时请确认项目可信，程序输出可能包含快照内的文件内容并发回模型。
+
+单个 WASM 实例线性内存上限 192 MiB，解释器、编译器和 App 自身还会使用更多内存。较大 C++ 头文件可能耗时一分钟以上并产生超过 1 GiB 的进程内存峰值。低内存设备有被系统终止的风险。脚本与单元测试限时 90 秒，C/C++ 限时 180 秒。超时返回 124，执行环境异常或超过 256 KiB 输出返回 125，取消返回 130。程序自行返回的非零退出码也会保留。不能直接运行完整 iOS 工程、Swift 编译器或任意本机程序。
+
+### 会话工具审批
+
+选择项目后，可在聊天输入框下方打开“完全访问权限”。默认关闭。开启后，Agent 会自动执行项目内命令、输入交互内容、改删文件、提交全部已暂存的更改，并向当前模型发送图片、Git 差异和工具结果。只在信任项目和中转站时开启。首次共享源码的确认、需要用户回答的问题及手动终端的提交确认仍然保留。
+
+关闭开关后，后续操作恢复原审批规则，已执行的操作不会撤销。切换项目、模型或中转站，清空会话或重启应用时，开关会自动关闭。开关不改变项目目录限制或系统权限。
+
 ## 0.4.0 模型与上下文
 
 1. 在“设置”中填写中转站 HTTPS 地址和密钥，点“拉取模型列表”，搜索并选择模型，也可以直接填写模型 ID。只填域名时补全 /v1，已有前缀时保持原样。填入 /v1/responses 或 /v1/models 均可。列表使用同一前缀的 GET /models 并按 last_id 分页，最多 50 页。中转站拒绝列出模型时仍可手填。
@@ -20,7 +54,7 @@ Agent 的 `exec_command` 和 `write_stdin` 与手动终端共用 [Swift 命令�
 
 1. 在“项目”中打开已有项目或新建 Git 项目。文件放在“文件 → 我的 iPhone / 我的 iPad → Sauger → 项目”。保留应用数据升级前建议备份项目。
 2. 点“运行单进程自检”验证管道及交互输入，再点“打开项目终端”。终端无需 API Key，手动命令和输出留在本机。每行新命令都从项目根目录开始，可用 `cd Sources && ls` 连续操作。
-3. 如需本地提交，在“设置 → 本地 Git”填写姓名和邮箱并保存。这些信息会写入提交历史。提交需单独执行并确认完整暂存区，未设置身份、暂存区已变化或预览被截断时不会提交。
+3. 如需本地提交，在“设置 → 本地 Git”填写姓名和邮箱并保存。这些信息会写入提交历史。提交需单独执行，默认确认完整暂存区，未设置身份、暂存区已变化或预览被截断时不会提交。
 4. 使用模型前填写 HTTPS 中转站地址、模型 ID 和 API Key。连接测试会发出两次合成请求，可能产生费用。Agent 命令执行前需要授权，返回结果会发送到中转站。手动终端直接执行你输入的命令，提交仍需确认。
 
 以下示例可以逐条在新项目中试用。
@@ -75,7 +109,15 @@ swift test --disable-swift-testing
 
 云端 Git 测试在临时目录建库并使用临时提交身份。没有向真实中转站发请求，不需要 API Key。重点用例 [testRepair](Tests/SaugerTests/AgentTests.swift) 让模拟模型连续发起读取和测试，收到退出码 1 后发出补丁，再次执行并核对退出码 0。网络用例使用本地 URLProtocol 模拟返回数据。
 
-首次使用 Xcode 前在仓库根目录执行 `bash ci/prepare-git.sh`，下载并校验 [静态 libgit2](https://github.com/Lakr233/libgit2.xcframework)。Package.swift 默认测试跨平台核心，云端另启用 SAUGER_NATIVE_GIT。
+首次使用 Xcode 前在 Apple Silicon Mac 上安装 Go 1.25 或更高版本、Python 3 和 Xcode，执行以下准备命令。云端固定使用 Go 1.27.5。Package.swift 默认仅测试跨平台核心，云端还启用 SAUGER_NATIVE_GIT 和 SAUGER_WASI。提交消息中带有 [test-only] 的推送仅编译、测试，不生成 IPA。
+
+~~~sh
+bash ci/prepare-git.sh
+bash ci/prepare-engine.sh macosx iphoneos iphonesimulator
+(cd Engine && SAUGER_LANGS="$PWD/assets" go test -count=1 -timeout 10m ./...)
+~~~
+
+构建脚本校验 [静态 libgit2](https://github.com/Lakr233/libgit2.xcframework) 和 [Runno 的 WASI 资源](https://www.npmjs.com/package/@runno/sandbox/v/0.10.3)，将解释器和所需模块静态链接进主程序。资源及生成库不提交到仓库。第三方声明见 [Engine/notices](Engine/notices) 和构建时生成的 Notices 目录。
 
 ### 工具和限制
 
