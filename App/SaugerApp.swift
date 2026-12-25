@@ -9,6 +9,7 @@ let muted = Color(white:0.64)
 
 @main
 struct SaugerApp: App {
+    init() { Toolchains.activate() }
     @StateObject private var session = Session()
     @Environment(\.scenePhase) private var phase
     var body: some Scene {
@@ -63,6 +64,7 @@ struct Project: View {
     @State private var console = false
     @State private var runner = false
     @State private var naming = false
+    @State private var editor = false
     @State private var name = ""
     var body: some View {
         NavigationStack {
@@ -110,6 +112,11 @@ struct Project: View {
                     }
                 }
                 if let folder = app.folder {
+                    Button {
+                        editor = true
+                    } label: {
+                        Label("项目文件与编辑器",systemImage:"folder.badge.gearshape").font(.headline)
+                    }.disabled(app.busy).accessibilityIdentifier("project-editor")
                     Button("打开 \(folder.lastPathComponent) 的会话") { app.tab = 0 }
                     if app.projects.contains(where: { $0.url == folder && $0.isRepository }) {
                         Section("Git · \(folder.lastPathComponent)") {
@@ -146,6 +153,9 @@ struct Project: View {
                     Text("直接执行项目内命令和本地 Git 操作。输入 help 查看支持的语法，无需 Bash 或 JIT。")
                 }
             }.scrollContentBackground(.hidden).background(ink).navigationTitle("项目").navigationBarTitleDisplayMode(.inline)
+                .fullScreenCover(isPresented:$editor,onDismiss:{ app.changes = "" }) {
+                    if let folder = app.folder { ProjectEditor(root:folder) }
+                }
                 .sheet(isPresented:$console) {
                     if let folder = app.folder { Console(folder:folder,author:app.author) }
                 }
@@ -203,6 +213,9 @@ struct SettingsPage: View {
     @State private var limitText = "128000"
     @State private var models: [ModelInfo] = []
     @State private var showModels = false
+    @State private var profiles = false
+    @State private var usage = false
+    @State private var toolchains = false
     @State private var fetching = false
     @State private var lookupError = ""
     @State private var lookup: Task<Void,Never>?
@@ -297,6 +310,12 @@ struct SettingsPage: View {
                 }
                 ContextSettings(options:$options,limitText:$limitText)
                 Section {
+                    Button("中转站管理",systemImage:"server.rack") { profiles = true }
+                        .accessibilityIdentifier("manage-relays").disabled(fetching)
+                    Button("用量与费用",systemImage:"chart.bar") { usage = true }.accessibilityIdentifier("usage-stats")
+                    Button("开发工具链",systemImage:"arrow.down.circle") { toolchains = true }.accessibilityIdentifier("manage-tools")
+                }
+                Section {
                     Button("保存设置") { save(test:false) }.disabled(fetching)
                     Button("保存并测试工具回传") { save(test:true) }.disabled(fetching)
                     if saved { Text(app.probe.isEmpty ? "已保存" : app.probe).font(.footnote) }
@@ -322,6 +341,16 @@ struct SettingsPage: View {
                     }
                 }
             }.disabled(app.busy).autocorrectionDisabled().textInputAutocapitalization(.never)
+                .sheet(isPresented:$profiles,onDismiss:{
+                    resetLookup()
+                    key = ""
+                    url = app.endpoint
+                    model = app.model
+                    custom = app.customPatch
+                    restoreOptions()
+                }) { RelayProfileView(session:app) }
+                .sheet(isPresented:$usage) { UsageView(session:app) }
+                .sheet(isPresented:$toolchains) { ToolchainView() }
                 .sheet(isPresented:$showModels) {
                     ModelList(models:models,selected:model) { selected in
                         model = selected.id

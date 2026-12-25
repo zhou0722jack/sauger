@@ -9,7 +9,6 @@ import "C"
 
 import (
 	"context"
-	"embed"
 	"encoding/json"
 	"io/fs"
 	"sync"
@@ -18,8 +17,23 @@ import (
 	"unsafe"
 )
 
-//go:embed assets/*
-var embedded embed.FS
+var installedPacks packStore
+
+//export sg_toolchain_root
+func sg_toolchain_root(path *C.char) C.int {
+	if path == nil || !installedPacks.configure(C.GoString(path)) {
+		return -1
+	}
+	return 0
+}
+
+//export sg_toolchain_manage
+func sg_toolchain_manage(language, operation, archive *C.char) C.int {
+	if language == nil || operation == nil || archive == nil {
+		return -1
+	}
+	return C.int(installedPacks.manage(C.GoString(language), C.GoString(operation), C.GoString(archive)))
+}
 
 type pendingJob struct {
 	ctx     context.Context
@@ -78,6 +92,18 @@ func sg_runtime_execute(id C.ulonglong, request *C.char, seconds C.int) *C.char 
 	if ok && seconds > 0 && seconds <= 180 && request != nil && json.Unmarshal([]byte(C.GoString(request)), &req) == nil {
 		req.console = j.(pendingJob).console
 		root, _ := fs.Sub(embedded, "assets")
+		if kind := packLanguage(req.Language); onDemand && kind != "" {
+			// Hold the read lock until every compiler and linker has closed.
+			// The project itself never gets access to the installation path.
+			installedPacks.mu.RLock()
+			defer installedPacks.mu.RUnlock()
+			var issue string
+			root, issue = installedPacks.runtimeFS(kind)
+			if issue != "" {
+				b, _ := json.Marshal(Result{Code: 125, Output: issue + "\n"})
+				return C.CString(string(b))
+			}
+		}
 		result = evaluate(j.(pendingJob).ctx, root, req, time.Duration(seconds)*time.Second)
 	}
 	b, _ := json.Marshal(result)

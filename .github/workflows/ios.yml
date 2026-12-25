@@ -58,7 +58,7 @@ jobs:
           go version
           bash ci/prepare-engine.sh macosx iphoneos
           cd Engine
-          SAUGER_LANGS="$PWD/assets" go test -count=1 -v -timeout 10m ./...
+          SAUGER_LANGS="$PWD/assets" SAUGER_ARCHIVES="$PWD/../.vendor" go test -count=1 -v -timeout 10m ./...
 
       - name: Run Swift core and in-process Git tests on macOS
         env:

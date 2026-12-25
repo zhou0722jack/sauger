@@ -16,7 +16,7 @@ func TestExtras(t *testing.T) {
 		{"rust", "main.rs", "fn main(){println!(\"{}\",21*2);}"},
 	} {
 		t.Run(s.lang, func(t *testing.T) {
-			got := evaluate(context.Background(), os.DirFS(os.Getenv("SAUGER_LANGS")), Request{Language: s.lang, Entry: s.entry, Files: map[string]string{s.entry: s.code}}, 150*time.Second)
+			got := evaluate(context.Background(), os.DirFS(installedPack(t, s.lang)), Request{Language: s.lang, Entry: s.entry, Files: map[string]string{s.entry: s.code}}, 150*time.Second)
 			t.Logf("exit=%d %.900s", got.Code, got.Output)
 			if got.Code != 0 || !strings.Contains(got.Output, "42") {
 				t.Fail()

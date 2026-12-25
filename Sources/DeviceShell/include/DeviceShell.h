@@ -2,6 +2,8 @@
 #include <stdint.h>
 #include <stddef.h>
 unsigned long long sg_runtime_begin(void);
+int sg_toolchain_root(const char *path);
+int sg_toolchain_manage(const char *language, const char *operation, const char *archive);
 void sg_runtime_cancel(unsigned long long id);
 char *sg_runtime_execute(unsigned long long id, const char *request, int seconds);
 void sg_runtime_free(char *result);

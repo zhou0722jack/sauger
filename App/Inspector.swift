@@ -81,6 +81,7 @@ struct Inspector: View {
 
 struct ChangeList: View {
     @EnvironmentObject var app: Session
+    @State private var compare = false
     var body: some View {
         if app.changes.isEmpty {
             VStack(spacing:15) {
@@ -91,6 +92,10 @@ struct ChangeList: View {
             }.frame(maxWidth:.infinity,maxHeight:.infinity)
         } else {
             ScrollView {
+                Button("左右对照",systemImage:"rectangle.split.2x1") { compare = true }
+                    .buttonStyle(.bordered).disabled(app.busy)
+                    .accessibilityIdentifier("compare-git")
+                    .fullScreenCover(isPresented:$compare) { GitDiffView(report:app.changes) }
                 LazyVStack(alignment:.leading,spacing:0) {
                     ForEach(Array(app.changes.components(separatedBy:"\n").enumerated()),id:\.offset) { _,line in
                         let file = line.hasPrefix("diff --git") || line.hasPrefix("##")

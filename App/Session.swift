@@ -18,6 +18,7 @@ final class Session: ObservableObject {
     @Published var projects: [ProjectStore.Project] = []
     @Published var creationReport = ""
     @Published var entries: [Entry] = []
+    @Published var attachments: [ChatAttachment] = []
     @Published var draft = "" {
         didSet {
             draftJob?.cancel()
@@ -140,6 +141,7 @@ final class Session: ObservableObject {
         loading = true
         defer { loading = false }
         currentID = state?.id
+        attachments = []
         workerCount = 0
         workers = []
         legacy = state?.legacy ?? false
@@ -197,6 +199,7 @@ final class Session: ObservableObject {
             if delete {
                 try journal.remove(id)
                 if currentID == id { loadConversation(nil); reset() }
+                try TurnSnapshot.clear(conversation:id)
             } else if let rename { try journal.rename(id,title:rename) }
             else { try journal.pin(id) }
             conversations = try journal.list(scope:scope)
@@ -205,7 +208,12 @@ final class Session: ObservableObject {
 
     func clear() {
         guard !busy, let id = currentID else { return }
-        do { try journal?.clear(id); loadConversation(nil); reset() }
+        do {
+            try journal?.clear(id)
+            loadConversation(nil)
+            reset()
+            try TurnSnapshot.clear(conversation:id)
+        }
         catch { self.error = error.localizedDescription }
     }
 
@@ -222,10 +230,13 @@ final class Session: ObservableObject {
 
     func configure(_ config: Connection) throws {
         guard !busy else { throw Failure("请先停止当前任务") }
+        try RelayProfiles.remember(endpoint:endpoint,model:model,customPatch:customPatch)
+        let keyChanged = try Vault.read(config.endpoint) != config.key
         let changed = endpoint != config.endpoint.absoluteString || model != config.model
         let initialDraft = endpoint.isEmpty || model.isEmpty ? draft : ""
         try Vault.save(config.key,for:config.endpoint)
         try config.options.save(config.endpoint,config.model)
+        try RelayProfiles.remember(endpoint:config.endpoint.absoluteString,model:config.model,customPatch:config.customPatch)
         options = config.options
         endpoint = config.endpoint.absoluteString
         model = config.model
@@ -236,7 +247,7 @@ final class Session: ObservableObject {
         defaults.set(customPatch,forKey:"custom")
         diagnostics = ""
         probe = ""
-        if changed {
+        if changed || keyChanged {
             // Only carry a draft from the initial unconfigured workspace.
             // Later changes of model or endpoint must keep their drafts separate.
             reset()
@@ -389,9 +400,34 @@ final class Session: ObservableObject {
         }
     }
 
+    func noteUndo() {
+        guard let currentID else { return }
+        let note = "已撤销最近一轮的工作区文件修改。Git 暂存区和提交未回退。请重新读取文件和 Git 状态后再继续。"
+        history.append(["role":"user","content":note])
+        append(Entry("撤销",note))
+        updateContext()
+        do { try journal?.checkpoint(history,id:currentID,finished:true,draft:draft) }
+        catch { self.error = error.localizedDescription }
+    }
+
+    private func startSnapshot(_ folder: URL, _ conversation: String) async throws -> TurnSnapshot? {
+        do {
+            return try await Task.detached(priority:.userInitiated) {
+                try TurnSnapshot.begin(root:folder,conversation:conversation)
+            }.value
+        } catch {
+            let reason = error.localizedDescription + "\n这次不能撤销，继续前请自行备份。"
+            guard await ask(Review(title:"跳过本轮快照？",detail:reason)) != nil else { throw CancellationError() }
+            return nil
+        }
+    }
+
     func send() {
-        let prompt = draft.trimmingCharacters(in:.whitespacesAndNewlines)
-        guard !busy, !prompt.isEmpty else { return }
+        let typed = draft.trimmingCharacters(in:.whitespacesAndNewlines)
+        let files = attachments
+        guard !busy, !typed.isEmpty || !files.isEmpty else { return }
+        let prompt = typed.isEmpty ? "请分析所附文件。" : typed
+        let visible = ChatAttachment.display(prompt,files)
         guard let folder = activeProject() else { return }
         let config: Connection
         do { config = try connection() }
@@ -411,24 +447,29 @@ final class Session: ObservableObject {
                 let details = """
                 \(folder.lastPathComponent) → \(config.endpoint.absoluteString)
 
-                将发送你的消息、项目指令、模型读取的代码、图片及命令结果。仅对可信项目和中转站继续。记录保存在本机，可随时清除。
+                将发送你的消息、所选附件、项目指令、模型读取的代码、图片及命令结果。仅对可信项目和中转站继续。记录保存在本机，可随时清除。
                 """
                 guard await ask(Review(title:"允许本次会话共享源码？",detail:details + "\n恢复的上下文也将发送至此地址。启用协作后，辅助 Agent 将使用同一模型并额外消耗额度。")) != nil else { return }
                 consent = true
             }
             guard !Task.isCancelled else { return }
+            let snapshot: TurnSnapshot?
+            do { snapshot = try await startSnapshot(folder,conversation) }
+            catch { return }
+            guard !Task.isCancelled else { try? snapshot?.discard(); return }
             draftJob?.cancel()
             do {
-                try journal.begin(prompt,id:conversation)
+                try journal.begin(visible,id:conversation)
                 conversations = try journal.list(scope:scope)
-            } catch { self.error = error.localizedDescription; return }
+            } catch { try? snapshot?.discard(); self.error = error.localizedDescription; return }
             inFlight = true
             defer {
                 inFlight = false
                 if let list = try? journal.list(scope:scope) { conversations = list }
             }
             draft = ""
-            entries.append(Entry("你",prompt))
+            attachments = []
+            entries.append(Entry("你",visible))
             workers = []
             if count > 0 { inspector = true; showTeam = true }
             lastUsage = nil
@@ -444,7 +485,7 @@ final class Session: ObservableObject {
                     emit:{ event in events.continuation.yield(event) },
                     fullAccess:{ @MainActor in self.fullAccess && self.turnID == id && self.folder == folder })
                 let relay = Relay { usage in events.continuation.yield(.usage(usage)) }
-                let completed = try await Agent(connection:config,relay:relay).turn(prompt,history:history,tools:tools,workers:count)
+                let completed = try await Agent(connection:config,relay:relay).turn(prompt,history:history,tools:tools,workers:count,attachments:files)
                 events.continuation.finish()
                 await renderer.value
                 try Task.checkCancellation()
@@ -456,13 +497,18 @@ final class Session: ObservableObject {
                 await renderer.value
                 updateContext()
                 contextNote = ""
-                if draft.isEmpty { draft = prompt }
+                if draft.isEmpty { draft = typed; attachments = files }
                 for i in workers.indices where workers[i].phase == .running {
                     workers[i] = WorkerUpdate(role:workers[i].role,phase:.failed,text:"已停止")
                 }
                 do { try journal.checkpoint(history,id:conversation,finished:true,draft:draft) }
                 catch { self.error = error.localizedDescription }
                 append(Entry("已停止", (Task.isCancelled ? "用户取消" : error.localizedDescription) + "。已保留最近一次完整上下文，本轮已完成的文件改动不会回滚。请先检查变更。"))
+            }
+            if let snapshot {
+                do {
+                    try await Task.detached(priority:.utility) { try snapshot.finish() }.value
+                } catch { append(Entry("快照","未完成快照，无法安全撤销本轮修改。"+error.localizedDescription)) }
             }
         }
     }

@@ -105,6 +105,8 @@ struct Connection {
 // Only completed responses may dispatch tools. A partially streamed edit must never run.
 struct EventStream {
     private(set) var usage: TokenUsage?
+    private(set) var cachedTokens: Int?
+    private(set) var terminal = false
     private var fields: [String] = []
     private var bytes = 0
 
@@ -119,7 +121,15 @@ struct EventStream {
         fields.removeAll()
         if data == "[DONE]" { throw Failure("中转站未发送完整的 response.completed") }
         let event = try object(data)
-        switch event["type"] as? String {
+        let type = event["type"] as? String
+        if type == "response.completed" || type == "response.incomplete" || type == "response.failed" {
+            terminal = true
+            if let response = event["response"] as? Object, let counts = response["usage"] as? Object {
+                usage = TokenUsage(counts)
+                cachedTokens = (counts["input_tokens_details"] as? Object)?["cached_tokens"] as? Int
+            }
+        }
+        switch type {
         case "response.output_text.delta":
             if let text = event["delta"] as? String { delta(text) }
         case "response.completed":
@@ -128,7 +138,6 @@ struct EventStream {
                   let output = response["output"] as? [Object], !output.isEmpty else {
                 throw Failure("响应缺少完整的 output")
             }
-            if let counts = response["usage"] as? Object { usage = TokenUsage(counts) }
             return output
         case "response.failed", "response.incomplete", "error":
             throw Failure("模型响应未完成，请检查模型、上下文长度和工具协议")
@@ -160,10 +169,12 @@ struct Relay: Transport {
         return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
     }()
     private let session: URLSession
+    private let ledger: UsageLedger?
     private let onUsage: (TokenUsage) -> Void
 
-    init(session: URLSession? = nil, onUsage: @escaping (TokenUsage) -> Void = { _ in }) {
+    init(session: URLSession? = nil, ledger: UsageLedger? = nil, onUsage: @escaping (TokenUsage) -> Void = { _ in }) {
         self.session = session ?? Self.shared
+        self.ledger = ledger ?? (session == nil ? UsageLedger.shared : nil)
         self.onUsage = onUsage
     }
 
@@ -198,6 +209,16 @@ struct Relay: Transport {
 
     func send(_ request: URLRequest, delta: @escaping (String) -> Void) async throws -> [Object] {
         var stream = EventStream()
+        // Attribute the request to the configured ID even when a relay returns a model alias.
+        struct Target: Decodable { let model: String }
+        defer {
+            if stream.terminal, let ledger, let url = request.url,
+               let endpoint = try? Connection.resolve(url.absoluteString), let data = request.httpBody,
+               let target = try? JSONDecoder().decode(Target.self,from:data) {
+                ledger.record(stream.usage,cached:stream.cachedTokens,
+                              for:UsageKey(endpoint:endpoint.absoluteString,model:target.model))
+            }
+        }
         #if canImport(FoundationNetworking)
         let (data, response) = try await session.data(for: request)
         #else

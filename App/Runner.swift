@@ -18,6 +18,7 @@ struct ProjectRunner: View {
     @State private var start = Date()
     @State private var elapsed: TimeInterval?
     @State private var preview: PreviewPage?
+    @State private var toolchains = false
     private var web: Bool { ["html","htm"].contains((selected as NSString).pathExtension.lowercased()) }
 
     var body: some View {
@@ -28,6 +29,10 @@ struct ProjectRunner: View {
                         Text("选择文件").tag("")
                         ForEach(entries,id:\.self) { path in Text(path).tag(path) }
                     }.disabled(running != nil)
+                    if ["swift","m","mm","rs"].contains((selected as NSString).pathExtension.lowercased()) {
+                        Button("下载与管理工具链",systemImage:"arrow.down.circle") { toolchains = true }
+                            .disabled(running != nil)
+                    }
                     if !web {
                         TextField("标准输入（可选，按行填写）",text:$stdin,axis:.vertical)
                             .lineLimit(1...6).font(.body.monospaced()).autocorrectionDisabled()
@@ -87,6 +92,7 @@ struct ProjectRunner: View {
                 }
             }
             .onAppear { refresh() }
+            .sheet(isPresented:$toolchains) { ToolchainView() }
             .sheet(item:$preview) { page in
                 WebPreview(folder:folder, initial:page)
             }
