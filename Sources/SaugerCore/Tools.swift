@@ -131,6 +131,13 @@ struct LocalTools {
     }
 
     func run(_ name: String, _ args: Object) async throws -> Any {
+        if let runtime = features?.botRuntime {
+            try runtime.validate()
+            if name.hasPrefix("github_") || name.hasPrefix("actions_") || name.hasPrefix("mcp_") ||
+                name == "web_search" || name == "read_webpage" {
+                try BotConnectors.authorize(name,args,botID:runtime.bot.id,store:runtime.store)
+            }
+        }
         guard !isolated || Self.isolatedTools.contains(name) else { throw Failure("副本无此权限") }
         guard !readOnly || Self.workerTools.contains(name) else { throw Failure("协作 Agent 仅可读取和搜索") }
         func str(_ key: String) -> String { args[key] as? String ?? "" }

@@ -3,6 +3,7 @@ import Foundation
 /// The lead receives this capability only for the lifetime of one user turn.
 /// No credential provider, network tools or pool is passed to its children.
 struct TurnTools {
+    let botRuntime: BotRuntime?
     let memory: ProjectMemory
     let profile: ProjectMemory.Profile
     let token: () async throws -> String
@@ -11,20 +12,22 @@ struct TurnTools {
     let github: GitHubTools.Operations
 
     init(agent: Agent, tools: LocalTools, autonomous: Bool,
-         memoryDirectory: URL? = nil, github: GitHubTools.Operations = .init(),
+         botRuntime:BotRuntime? = nil, memoryDirectory: URL? = nil, github: GitHubTools.Operations = .init(),
          builds: BuildTools = BuildTools(), token: @escaping () async throws -> String) throws {
         let memory = try ProjectMemory(root:tools.workspace.root,endpoint:agent.connection.endpoint,directory:memoryDirectory)
         let profile = try memory.load()
+        self.botRuntime = botRuntime
         self.memory = memory
         self.profile = profile
         self.token = token
         self.github = github
         self.builds = builds
         let allowed = [agent.connection.model] + profile.allowedModels.filter { $0 != agent.connection.model }
-        self.pool = autonomous ? AgentPool(limit:3,models:allowed,onUpdate:{ task,state,detail in
-            tools.emit(.agent(task,state,detail))
+        self.pool = autonomous && (botRuntime?.policy.canDelegate ?? true) && (botRuntime?.policy.canWrite ?? true) ? AgentPool(limit:3,models:allowed,onUpdate:{ task,state,detail in
+            if botRuntime == nil { tools.emit(.agent(task,state,detail)) }
         }) { request in
-            try await agent.delegate(request, parent:tools)
+            if let botRuntime { return try await botRuntime.worker(request,parent:tools) }
+            return try await agent.delegate(request, parent:tools)
         } : nil
     }
 
@@ -50,10 +53,12 @@ struct TurnTools {
             You may delegate independent subtasks using spawn_agent. Use one batch for parallel tasks, up to three concurrent. Only use writable=true for requested edits. Assign disjoint paths and wait_agent before concluding. Workers edit isolated copies. Check merge results and re-read files after any conflict. Run final tests yourself. Each worker costs extra model requests.
             """
         }
+        if let botRuntime { guide += "\n" + botRuntime.instructions }
         return guide
     }
 
     func run(_ name: String,_ args: Object,tools: LocalTools) async throws -> String {
+        if let botRuntime, let value = try await botRuntime.extra(name,args:args,parent:tools) { return value }
         if let pool, AgentPool.names.contains(name) { return try await pool.run(name,args) }
         if name.hasPrefix("mcp_") { return try await MCPTools.run(name,args,review:tools.review) }
         if name == "web_search" || name == "read_webpage" {
@@ -81,7 +86,7 @@ extension Agent {
         return Agent(connection:config,relay:relay)
     }
 
-    fileprivate func delegate(_ request: AgentPool.Request,parent: LocalTools) async throws -> [Object] {
+    func delegate(_ request: AgentPool.Request,parent: LocalTools) async throws -> [Object] {
         try Task.checkCancellation()
         let agent = try usingModel(request.model)
         let copy = request.writable ? try ParallelWorkspace(root:parent.workspace.root) : nil

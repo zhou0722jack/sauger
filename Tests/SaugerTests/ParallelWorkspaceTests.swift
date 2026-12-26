@@ -123,7 +123,99 @@ final class ParallelWorkspaceTests: XCTestCase {
         XCTAssertThrowsError(try copy.preview())
     }
 
+    func testAbandonedCleanupIsScopedToOwnedInactiveCopies() throws {
+        let live = try ParallelWorkspace(root:project)
+        let base = live.root.deletingLastPathComponent()
+        let id = UUID().uuidString
+        let stale = base.appendingPathComponent(id,isDirectory:true)
+        let lease = base.appendingPathComponent(id + ".lease")
+        let unrelated = base.appendingPathComponent(UUID().uuidString,isDirectory:true)
+        try fm.createDirectory(at:stale,withIntermediateDirectories:false)
+        try fm.createDirectory(at:unrelated,withIntermediateDirectories:false)
+        defer {
+            try? fm.removeItem(at:unrelated)
+            try? fm.removeItem(at:lease)
+            try? fm.removeItem(at:stale)
+        }
+        let attr = try fm.attributesOfItem(atPath:stale.path)
+        let identity = "\(attr[.systemNumber] ?? ""):\(attr[.systemFileNumber] ?? "")"
+        try Data("SaugerWorker-v1\n\(id)\n\(identity)".utf8).write(to:lease,options:.withoutOverwriting)
+        ParallelWorkspace.cleanupAbandoned()
+        XCTAssertFalse(fm.fileExists(atPath:stale.path))
+        XCTAssertFalse(fm.fileExists(atPath:lease.path))
+        XCTAssertTrue(fm.fileExists(atPath:unrelated.path))
+        XCTAssertTrue(try live.preview().isEmpty)
+        live.cleanup()
+        XCTAssertThrowsError(try live.preview())
+        let invalid = base.appendingPathComponent(unrelated.lastPathComponent + ".lease")
+        try Data("invalid marker".utf8).write(to:invalid,options:.withoutOverwriting)
+        defer { try? fm.removeItem(at:invalid) }
+        ParallelWorkspace.cleanupAbandoned()
+        XCTAssertTrue(fm.fileExists(atPath:unrelated.path))
+    }
+
+    func testNoMergeAfterRepositoryAppearsOrCopyIsClosed() throws {
+        let copy = try ParallelWorkspace(root:project)
+        try Data("change".utf8).write(to:copy.root.appendingPathComponent("a.swift"))
+        let plan = try copy.preview()
+        try put(".git/config","")
+        XCTAssertThrowsError(try copy.merge(plan))
+        try fm.removeItem(at:project.appendingPathComponent(".git"))
+        copy.cleanup()
+        XCTAssertThrowsError(try copy.merge(plan))
+        XCTAssertEqual(try Workspace(project).read("a.swift"),"start\n")
+    }
+
+    #if SAUGER_NATIVE_GIT
+    func testBranchAndCommitMovementBlockStaleMerge() async throws {
+        let root = try await ProjectStore(documents:project).create("demo").url
+        let author = GitAuthor(name:"Tester",email:"test@example.invalid")
+        _ = try RepositoryReport.action(root,"add","README.md")
+        _ = try RepositoryReport.action(root,"commit","initial",author:author)
+        let copy = try ParallelWorkspace(root:root)
+        try Data("change".utf8).write(to:copy.root.appendingPathComponent("README.md"))
+        let plan = try copy.preview()
+        _ = try GitOperations.run(root,"create","feature")
+        _ = try GitOperations.run(root,"switch","feature")
+        XCTAssertThrowsError(try copy.merge(plan))
+        _ = try GitOperations.run(root,"switch","main")
+        try Data("unrelated".utf8).write(to:root.appendingPathComponent("other"))
+        _ = try RepositoryReport.action(root,"add","other")
+        _ = try RepositoryReport.action(root,"commit","move tip",author:author)
+        XCTAssertThrowsError(try copy.merge(plan))
+        XCTAssertEqual(try Workspace(root).read("README.md"),"# demo\n")
+    }
+    #else
+    func testDetachedHeadChangeRejectsMerge() throws {
+        try put(".git/HEAD",String(repeating:"a",count:40) + "\n")
+        let copy = try ParallelWorkspace(root:project)
+        try Data("edit".utf8).write(to:copy.root.appendingPathComponent("a.swift"))
+        let plan = try copy.preview()
+        try put(".git/HEAD",String(repeating:"b",count:40) + "\n")
+        XCTAssertThrowsError(try copy.merge(plan))
+        XCTAssertEqual(try Workspace(project).read("a.swift"),"start\n")
+    }
+    #endif
+
     #if canImport(Darwin)
+    func testPermissionChangeCannotOverrideReview() throws {
+        let url = project.appendingPathComponent("a.swift")
+        try fm.setAttributes([.posixPermissions:0o750],ofItemAtPath:url.path)
+        let copy = try ParallelWorkspace(root:project)
+        try Data("edit".utf8).write(to:copy.root.appendingPathComponent("a.swift"))
+        let plan = try copy.preview()
+        try fm.setAttributes([.posixPermissions:0o640],ofItemAtPath:url.path)
+        XCTAssertThrowsError(try copy.merge(plan))
+        try fm.setAttributes([.posixPermissions:0o750],ofItemAtPath:url.path)
+        try copy.merge(plan)
+        XCTAssertEqual((try fm.attributesOfItem(atPath:url.path)[.posixPermissions] as? NSNumber)?.intValue,0o750)
+        try fm.setAttributes([.posixPermissions:0o440],ofItemAtPath:url.path)
+        let readonly = try ParallelWorkspace(root:project)
+        try Data("unauthorized".utf8).write(to:readonly.root.appendingPathComponent("a.swift"))
+        XCTAssertThrowsError(try readonly.merge(readonly.preview()))
+        XCTAssertEqual(try Workspace(project).read("a.swift"),"edit")
+    }
+
     func testRejectLinkedInputsAndReplacements() throws {
         let link = project.appendingPathComponent("linked")
         let target = project.appendingPathComponent("a.swift")

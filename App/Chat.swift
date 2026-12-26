@@ -43,7 +43,8 @@ struct ChatHeader: View {
             Button { panel = true } label: {
                 VStack(spacing:2) {
                     HStack(spacing:5) {
-                        ModelEmblem().frame(width:15,height:15)
+                        if let bot = app.currentBot { Text(bot.avatar + " " + bot.name) }
+                        else { ModelEmblem().frame(width:15,height:15) }
                         if app.branch != nil { Text("分支 ·").foregroundStyle(muted).fixedSize() }
                         Text(app.currentTitle).fontWeight(.semibold)
                     }.font(.system(size:15)).lineLimit(1)
@@ -69,6 +70,10 @@ struct ChatHeader: View {
 
     private var actions: some View {
         Menu {
+                Button("Bot 中心",systemImage:"person.2") {
+                    app.focusedBotID = app.currentBot?.id
+                    app.showBots = true
+                }.disabled(app.busy)
                 Button("会话设置与权限",systemImage:"slider.horizontal.3") { app.showControls = true }
                     .accessibilityIdentifier("chat-controls")
                 Button("协作与变更",systemImage:"sidebar.right") { panel = true }
@@ -281,7 +286,7 @@ private struct ConversationControls: View {
                 Section {
                     Toggle(isOn:$app.fullAccess) {
                         Label("完全访问权限",systemImage:app.fullAccess ? "lock.open.fill" : "lock.fill")
-                    }.tint(.orange).disabled(app.folder == nil).accessibilityIdentifier("full-access")
+                    }.tint(.orange).disabled(app.folder == nil || !app.allowsFullAccess).accessibilityIdentifier("full-access")
                 } footer: {
                     if app.fullAccess {
                         Text("自动改删文件、执行命令、提交全部暂存内容，并将图片和工具结果发送给模型。")

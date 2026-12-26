@@ -89,6 +89,7 @@ struct Agent {
             var specs = Tools.specs(customPatch:connection.customPatch,shellEnabled:tools.shell.enabled)
             if advanced != nil || tools.readOnly || tools.isolated { specs += ProjectSkills.specs() }
             specs += extras
+            if let runtime = advanced?.botRuntime { specs = try runtime.filter(specs) }
             if tools.isolated {
                 specs = round == rounds ? [] : specs.filter { LocalTools.isolatedTools.contains($0["name"] as? String ?? "") }
             }

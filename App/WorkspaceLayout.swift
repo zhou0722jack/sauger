@@ -46,6 +46,16 @@ struct WorkspaceLayout: View {
             .onChange(of:wide) { _,value in if value { app.shelf = false } }
         }
         .background(Color.white.ignoresSafeArea())
+        .sheet(isPresented:$app.showBots,onDismiss:{ app.refreshBots(); app.focusedBotID = nil }) {
+            BotHub(session:app)
+        }
+        .task(id:scenePhase) {
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                await app.tickBots()
+                do { try await Task.sleep(for:.seconds(30)) } catch { break }
+            }
+        }
         .onAppear { app.updateSidebar() }
         .onChange(of:scenePhase) { _,value in if value == .active { app.updateSidebar() } }
         .onChange(of:app.scope) { _,_ in app.updateSidebar() }
@@ -109,16 +119,39 @@ struct WorkspaceLayout: View {
             Divider().opacity(0.5)
             ScrollView {
                 LazyVStack(alignment:.leading,spacing:0) {
-                    if search.isEmpty {
+                    if search.isEmpty || app.bots.contains(where:{ $0.name.localizedCaseInsensitiveContains(search) }) {
                         groupHeader("Bots",key:"bots",add:true)
-                        if !folded.contains("bots") { assistant }
+                        if !folded.contains("bots") || !search.isEmpty {
+                            if search.isEmpty { assistant }
+                            ForEach(app.bots.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { bot in
+                                Button { app.focusedBotID = bot.id; app.shelf = false; app.showBots = true } label: {
+                                    HStack(spacing:12) {
+                                        Text(bot.avatar).font(.title2).frame(width:30)
+                                        VStack(alignment:.leading,spacing:4) {
+                                            Text(bot.name).font(.subheadline.weight(.medium))
+                                            Text(bot.enabled ? (bot.purpose.isEmpty ? "主会话与任务" : bot.purpose) : "已暂停")
+                                                .font(.caption).foregroundStyle(muted)
+                                        }.lineLimit(1)
+                                        Spacer()
+                                        if let n = app.botNotices[bot.id], n > 0 {
+                                            Text(String(n)).font(.caption.bold()).foregroundStyle(.orange)
+                                        }
+                                        Image(systemName:"chevron.right").font(.caption2).foregroundStyle(muted)
+                                    }.padding(.horizontal,15).frame(minHeight:54).contentShape(Rectangle())
+                                        .background(app.currentBot?.id == bot.id ? surface : .clear)
+                                }.accessibilityIdentifier("bot-row-" + bot.id)
+                            }
+                            if !app.botIssue.isEmpty { Text(app.botIssue).foregroundStyle(.orange).font(.caption).padding(.horizontal) }
+                        }
+                    }
+                    if search.isEmpty {
                         groupHeader("Home",key:"home")
                         if !folded.contains("home") { home }
                     }
                     ForEach(app.projects) { project in
                         projectGroup(project)
                     }
-                    if !search.isEmpty && !app.projects.contains(where:matches) {
+                    if !search.isEmpty && !app.projects.contains(where:matches) && !app.bots.contains(where:{ $0.name.localizedCaseInsensitiveContains(search) }) {
                         Text("没有匹配的项目或会话").foregroundStyle(muted).font(.subheadline).padding()
                     }
                 }.padding(.bottom,24)
@@ -158,9 +191,9 @@ struct WorkspaceLayout: View {
                     .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
             }
             if add {
-                Button { if app.folder != nil { app.newChat() } else { go(1) } } label: {
+                Button { app.shelf = false; app.focusedBotID = nil; app.showBots = true } label: {
                     Image(systemName:"plus").font(.system(size:14,weight:.medium)).frame(width:29,height:36)
-                }.accessibilityLabel("新建助理会话").disabled(app.busy)
+                }.accessibilityLabel("管理 Bots").accessibilityIdentifier("bots-manage").disabled(app.busy)
             }
             Button { fold(key) } label: {
                 Image(systemName:folded.contains(key) ? "chevron.right" : "chevron.down")
@@ -176,7 +209,7 @@ struct WorkspaceLayout: View {
     }
 
     private var assistant: some View {
-        Button { go(0) } label: {
+        Button { if app.currentBot != nil { app.reset() }; go(0) } label: {
             HStack(spacing:13) {
                 AssistantPortrait().frame(width:30,height:30)
                 VStack(alignment:.leading,spacing:6) {
@@ -194,7 +227,7 @@ struct WorkspaceLayout: View {
                     }.font(.system(size:12.5)).foregroundStyle(muted)
                 }.lineLimit(1)
             }.padding(.horizontal,15).frame(minHeight:60).contentShape(Rectangle())
-        }.accessibilityIdentifier("sidebar-0").keyboardShortcut("1",modifiers:.command)
+        }.disabled(app.busy && app.currentBot != nil).accessibilityIdentifier("sidebar-0").keyboardShortcut("1",modifiers:.command)
     }
 
     private var home: some View {
@@ -205,7 +238,7 @@ struct WorkspaceLayout: View {
     }
 
     private func chats(_ project:ProjectStore.Project) -> [Conversation] {
-        project.url == app.folder ? app.conversations : app.otherConversations[project.id] ?? []
+        project.url == app.folder && app.currentBot == nil ? app.conversations : app.otherConversations[project.id] ?? []
     }
 
     private func matches(_ project:ProjectStore.Project) -> Bool {

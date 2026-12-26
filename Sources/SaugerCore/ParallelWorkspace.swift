@@ -21,13 +21,103 @@ final class ParallelWorkspace: Sendable {
     }
 
     let root: URL
-    private let project: Workspace
+    private let projectRoot: URL
     private let identity: String
+    private let checkout: Checkout?
+    private let replicaIdentity: String
     private let id = UUID()
     private let original: [String:String]
+    private let modes: [String:Int]
     private static let fm = FileManager.default
     private static let gate = NSRecursiveLock()
     private static let mib = 1_048_576
+
+    // Compare the symbolic reference as bytes too: two branches can have
+    // identical tips and the same branch can move while edits are reviewed.
+    private struct Checkout: Equatable, Sendable {
+        let metadata: String
+        let reference: Data
+        let tip: String
+
+        static func read(_ root: URL) throws -> Checkout? {
+            let git = root.appendingPathComponent(".git")
+            if (try? fm.destinationOfSymbolicLink(atPath:git.path)) != nil {
+                throw Failure("不支持链接的 Git 元数据")
+            }
+            guard fm.fileExists(atPath:git.path) else { return nil }
+            let metadata = try directoryID(git)
+            let url = git.appendingPathComponent("HEAD")
+            guard (try? fm.destinationOfSymbolicLink(atPath:url.path)) == nil else {
+                throw Failure("Git HEAD 无法安全读取")
+            }
+            guard fm.fileExists(atPath:url.path) else {
+                return Checkout(metadata:metadata,reference:Data(),tip:"")
+            }
+            let attrs = try fm.attributesOfItem(atPath:url.path)
+            guard attrs[.type] as? FileAttributeType == .typeRegular,
+                  (attrs[.referenceCount] as? NSNumber)?.intValue ?? 1 == 1,
+                  let size = attrs[.size] as? NSNumber, (1...4096).contains(size.intValue)
+            else { throw Failure("Git HEAD 格式无效") }
+            let reference = try Data(contentsOf:url)
+            #if SAUGER_NATIVE_GIT
+            guard try GitOperations.run(root,"state") == "none" else {
+                throw Failure("请先完成或取消当前 Git 操作")
+            }
+            let tip = try RepositoryReport.action(root,"head-oid")
+            #else
+            // Without libgit2, no symbolic tip can be validated. An isolated
+            // write to a real checkout must fail closed in this build.
+            guard !reference.starts(with:"ref:".utf8) else { throw Failure("当前构建无法核对 Git 分支") }
+            let tip = ""
+            #endif
+            return Checkout(metadata:metadata,reference:reference,tip:tip)
+        }
+    }
+
+    // A sibling lease stays outside the worker's accessible directory.
+    // No caller can supply a directory to the sweeper.
+    // All accesses are guarded by gate. The iOS app runs in a single process.
+    private final class LiveCopies: @unchecked Sendable { var ids = Set<UUID>() }
+    private static let active = LiveCopies()
+
+    private static func storage() throws -> URL {
+        let temp = fm.temporaryDirectory.resolvingSymlinksInPath()
+        let base = temp.appendingPathComponent("SaugerWorkerCopies-v1",isDirectory:true)
+        if !fm.fileExists(atPath:base.path) {
+            try fm.createDirectory(at:base,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+        }
+        _ = try directoryID(base)
+        return base
+    }
+
+    private static func marker(_ id: UUID, identity: String) -> Data {
+        Data("SaugerWorker-v1\n\(id.uuidString)\n\(identity)".utf8)
+    }
+
+    private static func removeReplica(_ id: UUID, identity: String? = nil) throws {
+        let base = try storage()
+        let replica = base.appendingPathComponent(id.uuidString,isDirectory:true)
+        let lease = base.appendingPathComponent(id.uuidString + ".lease")
+        let info = try fm.attributesOfItem(atPath:lease.path)
+        guard info[.type] as? FileAttributeType == .typeRegular,
+              (info[.referenceCount] as? NSNumber)?.intValue ?? 1 == 1,
+              let bytes = info[.size] as? NSNumber, bytes.intValue < 512 else { return }
+        let current = try directoryID(replica)
+        guard identity == nil || current == identity,
+              try Data(contentsOf:lease) == marker(id,identity:current) else { return }
+        try fm.removeItem(at:replica)
+        try fm.removeItem(at:lease)
+    }
+
+    static func cleanupAbandoned() {
+        gate.lock()
+        defer { gate.unlock() }
+        guard let base = try? storage(), let names = try? fm.contentsOfDirectory(atPath:base.path) else { return }
+        for name in names {
+            guard let id = UUID(uuidString:name), id.uuidString == name, !active.ids.contains(id) else { continue }
+            try? removeReplica(id)
+        }
+    }
 
     /// Only synchronous local edits belong in this critical section. Never
     /// wait for the user, another worker or a network response inside it.
@@ -41,28 +131,46 @@ final class ParallelWorkspace: Sendable {
     init(root projectURL: URL) throws {
         let project = try Workspace(projectURL)
         let identity = try Self.directoryID(projectURL)
-        let temp = Self.fm.temporaryDirectory.resolvingSymlinksInPath()
-            .appendingPathComponent("SaugerWorker-" + id.uuidString, isDirectory:true)
+        Self.gate.lock()
+        defer { Self.gate.unlock() }
+        let base = try Self.storage()
+        let temp = base.appendingPathComponent(id.uuidString, isDirectory:true)
         guard !temp.pathComponents.starts(with:project.root.pathComponents) else {
             throw Failure("子任务目录不能位于项目内")
         }
         try Self.fm.createDirectory(at:temp,withIntermediateDirectories:false,
                                     attributes:[.posixPermissions:0o700])
+        let owner = try Self.directoryID(temp)
         do {
+            try Self.marker(id,identity:owner).write(to:base.appendingPathComponent(id.uuidString + ".lease"),
+                                                   options:.withoutOverwriting)
             let replica = try Workspace(temp)
-            let image = try Self.scan(project,copyTo:replica)
-            guard try Self.directoryID(project.root) == identity else { throw Failure("项目目录已改变") }
+            var modes = [String:Int]()
+            let checkout = try GitOperations.withLock { try Checkout.read(project.root) }
+            let image = try Self.scan(project,copyTo:replica,modes:&modes)
+            guard try Self.directoryID(project.root) == identity,
+                  try GitOperations.withLock({ try Checkout.read(project.root) }) == checkout
+            else { throw Failure("复制期间项目目录、分支或提交已变化") }
             self.root = replica.root
-            self.project = project
+            self.projectRoot = project.root
             self.identity = identity
+            self.replicaIdentity = owner
+            self.checkout = checkout
             self.original = image
+            self.modes = modes
+            Self.active.ids.insert(id)
         } catch {
-            try? Self.fm.removeItem(at:temp)
+            try? Self.removeReplica(id,identity:owner)
             throw error
         }
     }
 
-    func cleanup() { try? Self.fm.removeItem(at:root) }
+    func cleanup() {
+        Self.gate.lock()
+        defer { Self.gate.unlock() }
+        guard Self.active.ids.remove(id) != nil else { return }
+        try? Self.removeReplica(id,identity:replicaIdentity)
+    }
     deinit { cleanup() }
 
     private static func directoryID(_ url: URL) throws -> String {
@@ -89,7 +197,7 @@ final class ParallelWorkspace: Sendable {
     /// Use the same bytes for the private replica and the conflict baseline.
     /// Existing binary files are omitted. A non-text replacement in the
     /// replica must fail review rather than masquerade as a deletion.
-    private static func scan(_ workspace: Workspace, copyTo replica: Workspace? = nil) throws -> [String:String] {
+    private static func scan(_ workspace: Workspace, copyTo replica: Workspace? = nil, modes: inout [String:Int]) throws -> [String:String] {
         var image = [String:String]()
         var pending = ["."], size = 0, count = 0
         #if canImport(Darwin)
@@ -138,6 +246,7 @@ final class ParallelWorkspace: Sendable {
                 }
                 size += data.count
                 guard size <= 16 * mib else { throw Failure("子任务文本快照超过 16 MiB") }
+                if let mode = info[.posixPermissions] as? NSNumber { modes[key] = mode.intValue }
                 image[key] = text
                 if let replica { try data.write(to:replica.url(key),options:.withoutOverwriting) }
             }
@@ -146,8 +255,9 @@ final class ParallelWorkspace: Sendable {
     }
 
     func preview() throws -> Plan {
-        _ = try Self.directoryID(root)
-        let updated = try Self.scan(Workspace(root))
+        try checkReplica()
+        var ignored = [String:Int]()
+        let updated = try Self.scan(Workspace(root),modes:&ignored)
         var edits = [Workspace.Change]()
         var seen = Set<String>(), summary = ""
         for key in Set(original.keys).union(updated.keys).sorted() {
@@ -163,6 +273,14 @@ final class ParallelWorkspace: Sendable {
             guard summary.utf8.count <= 128 * 1024 else { throw Failure("子任务差异过长，请拆分任务后再合并") }
         }
         return Plan(owner:id,edits:edits,summary:summary)
+    }
+
+    private func checkReplica() throws {
+        Self.gate.lock()
+        defer { Self.gate.unlock() }
+        guard Self.active.ids.contains(id), try Self.directoryID(root) == replicaIdentity else {
+            throw Failure("副本已关闭或替换，无法继续")
+        }
     }
 
     private static func diff(_ edit: Workspace.Change) throws -> String {
@@ -189,8 +307,10 @@ final class ParallelWorkspace: Sendable {
     func merge(_ plan: Plan) throws {
         guard plan.owner == id else { throw Failure("此审阅属于另一子任务") }
         try Self.serialized {
-            guard try Self.directoryID(project.root) == identity else { throw Failure("项目目录已替换，无法合并") }
-            _ = try Self.directoryID(root)
+            try checkReplica()
+            guard try Self.directoryID(projectRoot) == identity else { throw Failure("项目目录已替换，无法合并") }
+            let project = try Workspace(projectRoot)
+            guard try Checkout.read(project.root) == checkout else { throw Failure("Git 分支或提交已变化，请重新派发任务") }
             for edit in plan.edits {
                 let url = try project.url(edit.path)
                 if let before = edit.before {
@@ -200,13 +320,53 @@ final class ParallelWorkspace: Sendable {
                           current.utf8.elementsEqual(before.utf8) else {
                         throw Failure("子任务合并冲突，原文件已改变 · \(edit.path)")
                     }
+                    #if canImport(Darwin)
+                    guard let mode = modes[edit.path], mode == (info[.posixPermissions] as? NSNumber)?.intValue,
+                          mode & 0o200 != 0, mode & 0o7000 == 0 else {
+                        throw Failure("子任务合并冲突，文件只读、权限已变或含特殊权限 · \(edit.path)")
+                    }
+                    #endif
                 } else if Self.fm.fileExists(atPath:url.path) {
                     throw Failure("子任务合并冲突，目标已存在 · \(edit.path)")
                 }
             }
             // Only the immutable, reviewed payload can be applied. A later
             // edit to the private directory cannot change a pending review.
-            try project.commit(plan.edits)
+            do {
+                try project.commit(plan.edits)
+            } catch {
+                #if canImport(Darwin)
+                // Workspace rolls back content using atomic replacement.
+                try restorePermissions(project,edits:plan.edits,rolledBack:true)
+                #endif
+                throw error
+            }
+            #if canImport(Darwin)
+            try restorePermissions(project,edits:plan.edits,rolledBack:false)
+            #endif
         }
     }
+
+    #if canImport(Darwin)
+    // Atomic file replacement may lose the executable bit. Never grant the
+    // permissions of one file to a different file that appeared concurrently.
+    private func restorePermissions(_ project: Workspace, edits:[Workspace.Change], rolledBack: Bool) throws {
+        let directory = open(project.root.path,O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard directory >= 0 else { throw Failure("无法验证合并后的目录权限") }
+        defer { close(directory) }
+        for edit in edits {
+            guard let mode = modes[edit.path], let text = rolledBack ? edit.before : edit.after else { continue }
+            let fd = openat(directory,edit.path,O_RDONLY | O_NOFOLLOW_ANY | O_NONBLOCK)
+            guard fd >= 0 else { throw Failure("无法验证文件权限 · \(edit.path)") }
+            let reader = FileHandle(fileDescriptor:fd,closeOnDealloc:true)
+            defer { try? reader.close() }
+            var st = stat()
+            guard fstat(fd,&st) == 0, st.st_nlink == 1, (st.st_mode & 0o170000) == 0o100000,
+                  (try reader.read(upToCount:text.utf8.count+1) ?? Data()) == Data(text.utf8),
+                  fchmod(fd,mode_t(mode & 0o777)) == 0 else {
+                throw Failure("合并后无法恢复原始文件权限 · \(edit.path)")
+            }
+        }
+    }
+    #endif
 }
