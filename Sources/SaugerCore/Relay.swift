@@ -97,7 +97,7 @@ struct Connection {
         }
     }
 
-    func request(input: [Object], tools: [Object], choice: Any = "auto", summary: Bool = false, context: String = "") throws -> URLRequest {
+    func request(input: [Object], tools: [Object], choice: Any = "auto", summary: Bool = false, context: String = "", reasoningSummary: Bool = false) throws -> URLRequest {
         var req = URLRequest(url: endpoint, timeoutInterval: 90)
         req.httpMethod = "POST"
         req.setValue("Bearer " + key, forHTTPHeaderField: "Authorization")
@@ -118,8 +118,13 @@ struct Connection {
             "instructions": instructions,
             "input": input, "tools": tools, "tool_choice": choice
         ]
-        if options.effort != .automatic && !summary {
-            body["reasoning"] = ["effort":options.effort.rawValue]
+        if !summary {
+            var reasoning = [String:String]()
+            if options.effort != .automatic { reasoning["effort"] = options.effort.rawValue }
+            if reasoningSummary && modelProtocol == .responses && options.effort != .none {
+                reasoning["summary"] = "auto"
+            }
+            if !reasoning.isEmpty { body["reasoning"] = reasoning }
         }
         if summary {
             body["max_output_tokens"] = min(4096,max(512,options.limit/6))
@@ -149,6 +154,7 @@ struct EventStream {
         fields.removeAll()
         if data == "[DONE]" { throw Failure("中转站未发送完整的 response.completed") }
         let event = try object(data)
+        ResponseSummary.current?.consume(event)
         let type = event["type"] as? String
         if type == "response.completed" || type == "response.incomplete" || type == "response.failed" {
             terminal = true
@@ -254,6 +260,20 @@ struct Relay: Transport {
         #endif
         let code = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200...299).contains(code) else {
+            if [400,422].contains(code), let body = request.httpBody,
+               let requestJSON = try? JSONSerialization.jsonObject(with:body) as? Object,
+               (requestJSON["reasoning"] as? Object)?["summary"] as? String == "auto" {
+                #if canImport(FoundationNetworking)
+                let rejection = Data(data.prefix(16384))
+                #else
+                var rejection = Data()
+                for try await byte in data {
+                    guard rejection.count < 16384 else { break }
+                    rejection.append(byte)
+                }
+                #endif
+                if UnsupportedSummary.matches(rejection) { throw UnsupportedSummary() }
+            }
             let reason = [401:"请检查密钥", 403:"访问被拒绝", 404:"请检查接口地址和模型",
                           429:"请求过于频繁或额度不足", 400:"请检查模型、上下文和工具协议，或将思考强度改为模型默认"].first { $0.key == code }?.value
             throw RelayHTTPFailure(status:code,retryAfter:(response as? HTTPURLResponse)?.value(forHTTPHeaderField:"Retry-After"),

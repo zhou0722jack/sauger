@@ -26,16 +26,31 @@ final class TabletTests: XCTestCase {
         let welcome = app.staticTexts["chat-welcome"]
         XCTAssertTrue(welcome.waitForExistence(timeout:15))
         XCTAssertGreaterThan(welcome.frame.minX,chat.frame.maxX)
+        func controls() {
+            let button = app.buttons["chat-actions"]
+            XCTAssertTrue(button.waitForExistence(timeout:10))
+            button.tap()
+            let action = app.descendants(matching:.any)["chat-controls"].firstMatch
+            XCTAssertTrue(action.waitForExistence(timeout:10))
+            action.tap()
+            XCTAssertTrue(app.buttons["controls-done"].waitForExistence(timeout:10))
+        }
+        func closeControls() {
+            app.buttons["controls-done"].tap()
+            XCTAssertTrue(app.buttons["controls-done"].waitForNonExistence(timeout:10))
+        }
+        capture("landscape")
+        controls()
         let access = app.switches["full-access"]
         XCTAssertTrue(access.waitForExistence(timeout:10))
         XCTAssertFalse(access.isEnabled)
-        capture("landscape")
         app.buttons["context-details"].tap()
         let manual = app.buttons["manual-compact"]
         XCTAssertTrue(manual.waitForExistence(timeout:10))
         XCTAssertFalse(manual.isEnabled)
         capture("context")
         app.buttons["dismiss-context"].tap()
+        closeControls()
         app.descendants(matching:.any)["sidebar-3"].firstMatch.tap()
         let fetch = app.buttons["fetch-models"]
         XCTAssertTrue(fetch.waitForExistence(timeout:15))
@@ -65,8 +80,10 @@ final class TabletTests: XCTestCase {
         XCTAssertTrue(app.textFields["github-repository"].waitForExistence(timeout:15))
         capture("github-sync")
         chat.tap()
+        controls()
         XCTAssertTrue(access.waitForExistence(timeout:10))
         XCTAssertTrue(access.isEnabled)
+        closeControls()
         let draft = app.descendants(matching:.any)["chat-input"].firstMatch
         guard draft.waitForExistence(timeout:10) else { return XCTFail("Missing composer: \(app.debugDescription)") }
         draft.tap()
@@ -82,6 +99,7 @@ final class TabletTests: XCTestCase {
         XCTAssertTrue(draft.waitForExistence(timeout:15))
         XCTAssertEqual(draft.value as? String,"saved draft")
         capture("restored")
+        controls()
         let team = app.descendants(matching:.any)["composer-team"].firstMatch
         team.tap()
         app.descendants(matching:.any)["四人 · 加入测试设计"].firstMatch.tap()
@@ -96,6 +114,7 @@ final class TabletTests: XCTestCase {
         toggle.tap()
         XCTAssertTrue(app.staticTexts["automatic-approval-note"].waitForNonExistence(timeout:5))
         XCTAssertEqual(access.value as? String,"0")
+        closeControls()
         app.descendants(matching:.any)["sidebar-1"].firstMatch.tap()
         terminal.tap()
         let input = app.textFields["terminal-input"]

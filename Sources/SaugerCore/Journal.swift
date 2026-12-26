@@ -4,7 +4,18 @@ struct Entry: Identifiable {
     let id = Foundation.UUID()
     let title: String
     let text: String
-    init(_ title: String, _ text: String) { self.title = title; self.text = text }
+    let created: Date?
+    let command: String?
+    let files: [PatchSummary]
+    let thinkingSeconds: Int?
+    init(_ title: String, _ text: String, created: Date? = Date(), command: String? = nil, files: [PatchSummary] = [], thinkingSeconds: Int? = nil) {
+        self.title = title
+        self.text = text
+        self.created = created
+        self.command = command
+        self.files = files
+        self.thinkingSeconds = thinkingSeconds
+    }
 }
 
 struct Conversation: Identifiable, Equatable {
@@ -51,6 +62,9 @@ final class Journal {
         try run("PRAGMA secure_delete=ON",[])
         try run("CREATE TABLE IF NOT EXISTS entries (scope TEXT, title TEXT, body TEXT)",[])
         try run("CREATE INDEX IF NOT EXISTS entry_scope ON entries(scope)",[])
+        var columns = Set<String>()
+        try run("PRAGMA table_info(entries)",[]) { columns.insert(self.text($0,1)) }
+        if !columns.contains("presentation") { try run("ALTER TABLE entries ADD COLUMN presentation TEXT",[]) }
         try run("""
             CREATE TABLE IF NOT EXISTS conversations(
                 id TEXT PRIMARY KEY, scope TEXT NOT NULL, title TEXT NOT NULL,
@@ -107,10 +121,18 @@ final class Journal {
         }
     }
 
+    private struct Presentation: Codable {
+        let date: Date?
+        let command: String?
+        let files: [PatchSummary]
+        let thinkingSeconds: Int?
+    }
+
     private func messages(_ id: String) throws -> [Entry] {
         var items = [Entry]()
-        try run("SELECT title,body FROM entries WHERE scope=? ORDER BY rowid",[id]) {
-            items.append(Entry(self.text($0,0),self.text($0,1)))
+        try run("SELECT title,body,presentation FROM entries WHERE scope=? ORDER BY rowid",[id]) {
+            let meta = try? JSONDecoder().decode(Presentation.self,from:Data(self.text($0,2).utf8))
+            items.append(Entry(self.text($0,0),self.text($0,1),created:meta?.date,command:meta?.command,files:meta?.files ?? [],thinkingSeconds:meta?.thinkingSeconds))
         }
         return items
     }
@@ -187,7 +209,8 @@ final class Journal {
     }
 
     func write(_ entry: Entry, id: String) throws {
-        try run("INSERT INTO entries VALUES (?,?,?)",[id,entry.title,entry.text])
+        let data = try JSONEncoder().encode(Presentation(date:entry.created,command:entry.command,files:entry.files,thinkingSeconds:entry.thinkingSeconds))
+        try run("INSERT INTO entries(scope,title,body,presentation) VALUES (?,?,?,?)",[id,entry.title,entry.text,String(decoding:data,as:UTF8.self)])
     }
 
     func saveDraft(_ draft: String,id: String) throws {

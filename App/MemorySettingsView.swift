@@ -21,7 +21,7 @@ struct MemorySettingsView: View {
                 if let store {
                     Section {
                         LabeledContent("项目",value:store.root.lastPathComponent)
-                        LabeledContent("主模型",value:session.model)
+                        LabeledContent("主模型",value:session.activeModel)
                         Text(store.endpoint.absoluteString)
                             .font(.caption.monospaced()).textSelection(.enabled)
                     } footer: {
@@ -120,7 +120,7 @@ struct MemorySettingsView: View {
                 .lineLimit(2...12).font(.body.monospaced())
                 .autocorrectionDisabled().textInputAutocapitalization(.never)
                 .accessibilityIdentifier("memory-allowlist")
-            ForEach(choices.filter { $0 != session.model },id:\.self) { model in
+            ForEach(choices.filter { $0 != session.activeModel },id:\.self) { model in
                 Button {
                     if draft.allowedModels.contains(model) { draft.allowedModels.removeAll { $0 == model } }
                     else { draft.allowedModels.append(model) }
@@ -141,7 +141,7 @@ struct MemorySettingsView: View {
             draft = baseline
             let existing = (try? RelayProfiles.list()) ?? []
             let models = existing.filter { $0.endpoint == endpoint.absoluteString }.map(\.model)
-            choices = Array(Set(models + [session.model])).filter { !$0.isEmpty }.sorted()
+            choices = Array(Set(models + session.availableModels.map(\.id) + [session.activeModel])).filter { !$0.isEmpty }.sorted()
             store = saved
         } catch { self.error = error.localizedDescription }
     }

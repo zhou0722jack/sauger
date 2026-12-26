@@ -1,191 +1,306 @@
 import SwiftUI
 
 struct WorkspaceLayout: View {
-    @EnvironmentObject var app: Session
-    @State private var hideShelf = false
+    @EnvironmentObject private var app: Session
+    @State private var collapsed = false
     @State private var search = ""
-    private let sections = [("会话","bubble.left.and.bubble.right"),("项目","folder"),
-                            ("变更","arrow.triangle.branch"),("设置","gearshape")]
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var folded = Set<String>()
 
     var body: some View {
         GeometryReader { proxy in
             let wide = proxy.size.width >= 740
-            let split = wide && (hideShelf ? proxy.size.width >= 860 : proxy.size.width >= 1060)
+            let shown = wide && !collapsed
+            let width = max(220,min(318,proxy.size.width * 0.208))
             HStack(spacing:0) {
-                if wide {
-                    rail
-                    if !hideShelf { shelf.frame(width:proxy.size.width >= 1100 ? 245 : 213) }
+                if shown {
+                    shelf.frame(width:width).transition(.move(edge:.leading))
                     Divider()
                 }
                 VStack(spacing:0) {
                     if app.tab == 0 {
-                        ChatHeader(wide:wide,split:split,sidebar:{
-                            if wide { withAnimation(.easeInOut(duration:0.18)) { hideShelf.toggle() } }
-                            else { app.shelf = true }
-                        })
-                        Divider()
-                        Chat(split:split).id(app.currentID)
-                    } else if app.tab == 1 { Project() }
-                    else if app.tab == 2 { Changes() }
-                    else { SettingsPage() }
-                    if !wide {
-                        Divider()
-                        HStack(spacing:0) {
-                            ForEach(sections.indices,id:\.self) { i in navigation(i,compact:true) }
-                        }.padding(.top,4).background(Color(white:0.11))
+                        ChatHeader(sidebar:{ if wide { toggleShelf() } else { app.shelf = true } },sidebarVisible:shown)
+                        Chat().id(app.currentID)
+                    } else {
+                        if !shown {
+                            HStack {
+                                Button { if wide { toggleShelf() } else { app.shelf = true } } label: {
+                                    Image(systemName:"sidebar.left").frame(width:44,height:40)
+                                }.accessibilityLabel("侧栏")
+                                Spacer()
+                                Button("返回会话") { app.tab = 0 }.padding(.trailing,16)
+                            }.font(.subheadline)
+                        }
+                        switch app.tab {
+                        case 1: Project()
+                        case 2: Changes()
+                        default: SettingsPage()
+                        }
                     }
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
-                if app.tab == 0 && split && app.inspector {
-                    Divider()
-                    Inspector().frame(width:min(360,max(284,proxy.size.width*0.265)))
-                }
             }
-            .background(ink)
+            .background(Color.white)
             .sheet(isPresented:$app.shelf) {
                 shelf.presentationDetents([.large]).presentationDragIndicator(.visible)
             }
-        }.background(ink.ignoresSafeArea())
-    }
-
-    private var rail: some View {
-        VStack(spacing:6) {
-            Image(systemName:"square.stack.3d.up.fill").font(.title3).foregroundStyle(mint).frame(height:46)
-            ForEach(0..<3,id:\.self) { i in navigation(i,compact:false) }
-            Spacer()
-            navigation(3,compact:false)
-        }.padding(.vertical,6).frame(width:52).background(Color(white:0.12))
-    }
-
-    private func navigation(_ index: Int,compact: Bool) -> some View {
-        let item = sections[index]
-        return Button { app.tab = index } label: {
-            VStack(spacing:4) {
-                Image(systemName:item.1).font(.system(size:17,weight:.medium))
-                if compact { Text(item.0).font(.caption2) }
-            }
-            .frame(maxWidth:.infinity,minHeight:compact ? 47 : 40)
-            .background(!compact && app.tab == index ? Color.white.opacity(0.1) : .clear,in:RoundedRectangle(cornerRadius:10))
-            .foregroundStyle(app.tab == index ? (compact ? mint : .white) : muted)
-            .contentShape(Rectangle())
+            .onChange(of:wide) { _,value in if value { app.shelf = false } }
         }
-        .padding(.horizontal,6)
-        .keyboardShortcut(KeyEquivalent(Character(String(index+1))),modifiers:.command)
-        .accessibilityIdentifier("sidebar-\(index)").accessibilityLabel(item.0)
-        .accessibilityAddTraits(app.tab == index ? .isSelected : [])
-        .buttonStyle(.plain)
+        .background(Color.white.ignoresSafeArea())
+        .onAppear { app.updateSidebar() }
+        .onChange(of:scenePhase) { _,value in if value == .active { app.updateSidebar() } }
+        .onChange(of:app.scope) { _,_ in app.updateSidebar() }
+        .onChange(of:app.projects.map(\.id)) { _,_ in app.updateSidebar() }
+        .onChange(of:app.busy) { _,busy in if !busy { app.updateSidebar() } }
+        .onChange(of:app.tab) { _,tab in
+            if tab != 0 { app.showControls = false }
+            app.updateSidebar()
+        }
+        .onChange(of:app.currentID) { _,_ in
+            if let project = app.folder { folded.remove("folder:" + project.lastPathComponent) }
+        }
+    }
+
+    private func toggleShelf() {
+        withAnimation(.easeInOut(duration:0.18)) { collapsed.toggle() }
+    }
+
+    private func go(_ tab: Int) {
+        app.shelf = false
+        app.tab = tab
+    }
+
+    private var identity: String {
+        if let host = URL(string:app.endpoint)?.host { return host }
+        return "Sauger"
     }
 
     private var shelf: some View {
         VStack(alignment:.leading,spacing:0) {
-            HStack {
-                Text("Sauger").font(.headline)
-                Spacer()
-                Button { app.newChat() } label: { Image(systemName:"square.and.pencil").frame(width:34,height:34) }
-                    .accessibilityLabel("新建会话").accessibilityIdentifier("shelf-new-chat")
-                    .disabled(app.folder == nil || app.busy)
-                    .keyboardShortcut("n",modifiers:.command)
-            }.padding(.top,10).padding(.horizontal,14)
-            HStack(spacing:7) {
-                Image(systemName:"magnifyingglass")
-                TextField("搜索会话或项目",text:$search)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                if !search.isEmpty { Button { search = "" } label: { Image(systemName:"xmark.circle.fill") } }
-            }.font(.subheadline).foregroundStyle(muted).padding(9)
-                .background(Color.white.opacity(0.065),in:RoundedRectangle(cornerRadius:9)).padding(12)
+            HStack(spacing:0) {
+                Button { go(app.tab == 0 ? 1 : 0) } label: {
+                    Image(systemName:"chevron.left").font(.system(size:16,weight:.semibold)).frame(width:36,height:44)
+                }.accessibilityLabel(app.tab == 0 ? "项目" : "会话")
+                Button { if app.shelf { app.shelf = false } else { toggleShelf() } } label: {
+                    Image(systemName:"sidebar.leading").font(.system(size:17,weight:.medium)).frame(width:37,height:44)
+                }.accessibilityLabel("收起侧栏")
+                Button { go(3) } label: {
+                    VStack(alignment:.leading,spacing:2) {
+                        Text(identity).font(.system(size:15,weight:.semibold))
+                        HStack(spacing:4) {
+                            Circle().fill(app.endpoint.isEmpty ? Color.gray : Color(red:0.04,green:0.48,blue:0.25))
+                                .frame(width:7,height:7)
+                            Text("本机 · " + (UIDevice.current.userInterfaceIdiom == .pad ? "iPadOS" : "iOS"))
+                                .font(.system(size:12)).foregroundStyle(muted)
+                        }
+                    }.frame(maxWidth:.infinity,alignment:.leading).lineLimit(1).padding(.leading,5)
+                }
+                Menu {
+                    Button("会话",systemImage:"bubble.left") { go(0) }
+                    Button("项目",systemImage:"folder") { go(1) }
+                    Button("变更",systemImage:"arrow.triangle.branch") { go(2) }
+                        .accessibilityIdentifier("sidebar-2").keyboardShortcut("3",modifiers:.command)
+                    Button("设置",systemImage:"gearshape") { go(3) }
+                    Button("刷新项目",systemImage:"arrow.clockwise") { app.refreshProjects(); app.updateSidebar() }
+                        .disabled(app.busy)
+                } label: {
+                    Image(systemName:"ellipsis").font(.system(size:16,weight:.bold)).frame(width:42,height:44)
+                }.accessibilityLabel("工作区菜单")
+            }.padding(.horizontal,2).frame(height:48)
+            Divider().opacity(0.5)
             ScrollView {
-                LazyVStack(alignment:.leading,spacing:3) {
-                    HStack {
-                        Text("项目")
-                        Spacer()
-                        Button { app.shelf = false; app.tab = 1 } label: { Image(systemName:"folder.badge.plus") }
-                            .accessibilityLabel("管理项目")
-                    }.font(.caption.weight(.medium)).foregroundStyle(muted).padding(.horizontal,10).padding(.vertical,8)
-                    if app.projects.isEmpty {
-                        Button("添加项目",systemImage:"plus") { app.shelf = false; app.tab = 1 }
-                            .font(.subheadline).padding(10)
+                LazyVStack(alignment:.leading,spacing:0) {
+                    if search.isEmpty {
+                        groupHeader("Bots",key:"bots",add:true)
+                        if !folded.contains("bots") { assistant }
+                        groupHeader("Home",key:"home")
+                        if !folded.contains("home") { home }
                     }
-                    ForEach(app.projects.filter { search.isEmpty || $0.id.localizedCaseInsensitiveContains(search) }) { project in
-                        Button {
-                            do { try app.select(project.id) }
-                            catch { app.error = error.localizedDescription }
-                        } label: {
-                            HStack(spacing:9) {
-                                Text(String(project.id.prefix(2)).uppercased())
-                                    .font(.system(size:11,weight:.bold,design:.rounded)).lineLimit(1)
-                                    .frame(width:29,height:29)
-                                    .background(Color.indigo.opacity(0.38),in:RoundedRectangle(cornerRadius:7))
-                                Text(project.id).lineLimit(1).truncationMode(.middle)
-                                Spacer()
-                                if project.url == app.folder { Image(systemName:"checkmark").font(.caption).foregroundStyle(mint) }
-                            }.padding(.horizontal,8).frame(height:41).contentShape(Rectangle())
-                        }.disabled(app.busy)
+                    ForEach(app.projects) { project in
+                        projectGroup(project)
                     }
-                    Divider().padding(.vertical,12)
-                    HStack {
-                        Text("会话")
-                        Spacer()
-                        Text(app.folder?.lastPathComponent ?? "未选择项目").lineLimit(1)
-                    }.font(.caption).foregroundStyle(muted).padding(.horizontal,10).padding(.bottom,7)
-                    let visible = app.conversations.filter { search.isEmpty || $0.title.localizedCaseInsensitiveContains(search) }
-                    if visible.isEmpty {
-                        Text(search.isEmpty ? "打开项目后开始会话" : "没有匹配的会话").font(.caption).foregroundStyle(muted).padding(10)
+                    if !search.isEmpty && !app.projects.contains(where:matches) {
+                        Text("没有匹配的项目或会话").foregroundStyle(muted).font(.subheadline).padding()
                     }
-                    ForEach(visible) { item in ConversationRow(item:item) }
-                }.padding(.horizontal,8)
+                }.padding(.bottom,24)
+            }.scrollDismissesKeyboard(.interactively)
+            HStack(spacing:7) {
+                Button { go(3) } label: {
+                    Image(systemName:"slider.horizontal.3").font(.system(size:16,weight:.medium))
+                        .frame(width:39,height:39).background(surface,in:Circle())
+                }.accessibilityIdentifier("sidebar-3").accessibilityLabel("设置").keyboardShortcut("4",modifiers:.command)
+                HStack(spacing:7) {
+                    Image(systemName:"magnifyingglass").font(.system(size:14,weight:.medium))
+                    TextField("搜索",text:$search).foregroundStyle(Color.primary)
+                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        .accessibilityIdentifier("sidebar-search")
+                    if !search.isEmpty {
+                        Button { search = "" } label: { Image(systemName:"xmark.circle.fill") }
+                    }
+                }.font(.system(size:14)).foregroundStyle(muted)
+                    .padding(.horizontal,11).frame(height:39).background(surface,in:Capsule())
+                    .overlay(Capsule().stroke(Color.black.opacity(0.045),lineWidth:0.8))
+                Button {
+                    if app.folder == nil { go(1) } else { app.newChat() }
+                } label: {
+                    Image(systemName:"plus").font(.system(size:16,weight:.medium))
+                        .foregroundStyle(.white).frame(width:39,height:39).background(Color(white:0.09),in:Circle())
+                }.disabled(app.busy).accessibilityLabel("新建会话").accessibilityIdentifier("new-chat")
+                    .keyboardShortcut("n",modifiers:.command)
+            }.padding(.horizontal,11).padding(.top,8).padding(.bottom,7)
+        }.buttonStyle(.plain).background(Color.white)
+            .padding(.top,app.shelf ? 10 : 0)
+    }
+
+    private func groupHeader(_ title:String,key:String,add:Bool = false) -> some View {
+        HStack(spacing:0) {
+            Button { fold(key) } label: {
+                Text(title).font(.system(size:15.5,weight:.semibold)).lineLimit(1)
+                    .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
             }
-            Divider()
-            Button { app.tab = 3; app.shelf = false } label: {
-                HStack {
-                    Image(systemName:"cpu")
-                    Text(app.model.isEmpty ? "连接模型" : app.model).lineLimit(1).truncationMode(.middle)
-                    Spacer()
-                    Image(systemName:"chevron.up.chevron.down").font(.caption2)
-                }.padding(15).font(.caption).foregroundStyle(muted)
+            if add {
+                Button { if app.folder != nil { app.newChat() } else { go(1) } } label: {
+                    Image(systemName:"plus").font(.system(size:14,weight:.medium)).frame(width:29,height:36)
+                }.accessibilityLabel("新建助理会话").disabled(app.busy)
             }
-        }.buttonStyle(.plain).background(Color(white:0.145))
+            Button { fold(key) } label: {
+                Image(systemName:folded.contains(key) ? "chevron.right" : "chevron.down")
+                    .font(.system(size:10,weight:.semibold)).frame(width:25,height:36)
+            }.accessibilityLabel((folded.contains(key) ? "展开" : "收起") + title)
+        }.padding(.leading,14).padding(.trailing,8).frame(height:36).padding(.top,8)
+    }
+
+    private func fold(_ key:String) {
+        withAnimation(.easeInOut(duration:0.17)) {
+            if folded.contains(key) { folded.remove(key) } else { folded.insert(key) }
+        }
+    }
+
+    private var assistant: some View {
+        Button { go(0) } label: {
+            HStack(spacing:13) {
+                AssistantPortrait().frame(width:30,height:30)
+                VStack(alignment:.leading,spacing:6) {
+                    HStack {
+                        Text("助理").font(.system(size:14.5,weight:.medium))
+                        Spacer()
+                        Image(systemName:"chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(muted)
+                    }
+                    HStack(spacing:8) {
+                        Text(verbatim:app.entries.last(where:{$0.title == "Sauger"}).map { String($0.text.prefix(72)) } ?? "你好！今天想做什么？")
+                            .frame(maxWidth:.infinity,alignment:.leading)
+                        if let item = app.conversations.first(where:{$0.id == app.currentID}) {
+                            Text(item.modified,style:.relative).font(.caption2)
+                        }
+                    }.font(.system(size:12.5)).foregroundStyle(muted)
+                }.lineLimit(1)
+            }.padding(.horizontal,15).frame(minHeight:60).contentShape(Rectangle())
+        }.accessibilityIdentifier("sidebar-0").keyboardShortcut("1",modifiers:.command)
+    }
+
+    private var home: some View {
+        Button { go(1) } label: {
+            SidebarLabel(title:"My Workspace",subtitle:app.folder?.lastPathComponent ?? "打开项目",
+                         date:nil,active:false,pinned:false)
+        }.accessibilityIdentifier("sidebar-1").keyboardShortcut("2",modifiers:.command)
+    }
+
+    private func chats(_ project:ProjectStore.Project) -> [Conversation] {
+        project.url == app.folder ? app.conversations : app.otherConversations[project.id] ?? []
+    }
+
+    private func matches(_ project:ProjectStore.Project) -> Bool {
+        search.isEmpty || project.id.localizedCaseInsensitiveContains(search)
+            || app.branches[project.id]?.localizedCaseInsensitiveContains(search) == true
+            || chats(project).contains { $0.title.localizedCaseInsensitiveContains(search) }
+    }
+
+    @ViewBuilder private func projectGroup(_ project:ProjectStore.Project) -> some View {
+        if matches(project) {
+            let key = "folder:" + project.id
+            let branch = app.branches[project.id]
+            let all = chats(project)
+            let rows = search.isEmpty || project.id.localizedCaseInsensitiveContains(search)
+                || branch?.localizedCaseInsensitiveContains(search) == true
+                ? all : all.filter { $0.title.localizedCaseInsensitiveContains(search) }
+            groupHeader(project.id,key:key)
+            if !folded.contains(key) || !search.isEmpty {
+                if rows.isEmpty {
+                    Button { app.openThread(project:project.id,id:nil) } label: {
+                        SidebarLabel(title:branch ?? "本地项目",subtitle:"打开会话",date:nil,active:false,pinned:false)
+                    }.disabled(app.busy)
+                }
+                ForEach(rows) { item in
+                    ConversationRow(project:project.id,branch:branch,item:item)
+                }
+            }
+        }
+    }
+}
+
+private struct SidebarLabel: View {
+    let title: String
+    let subtitle: String
+    let date: Date?
+    let active: Bool
+    let pinned: Bool
+    var body: some View {
+        HStack(alignment:.top,spacing:13) {
+            Group {
+                if active { ProgressView().controlSize(.mini).tint(.orange) }
+                else if pinned { Image(systemName:"pin.fill").font(.caption2) }
+                else { Circle().fill(Color(white:0.79)).frame(width:7,height:7) }
+            }.frame(width:16,height:18)
+            VStack(alignment:.leading,spacing:4) {
+                HStack(spacing:6) {
+                    Text(title).font(.system(size:14.5))
+                    Spacer(minLength:0)
+                    ModelEmblem().frame(width:13,height:13).foregroundStyle(muted)
+                }
+                HStack(spacing:6) {
+                    Text(subtitle).font(.system(size:12.5)).frame(maxWidth:.infinity,alignment:.leading)
+                    if let date { Text(date,style:.relative).font(.system(size:11.5)).fixedSize() }
+                }.foregroundStyle(muted)
+            }.lineLimit(1)
+        }.padding(.horizontal,16).frame(minHeight:56).contentShape(Rectangle())
     }
 }
 
 private struct ConversationRow: View {
     @EnvironmentObject var app: Session
+    let project: String
+    let branch: String?
     let item: Conversation
     @State private var title = ""
     @State private var renaming = false
     @State private var deleting = false
 
     var body: some View {
-        HStack(spacing:0) {
-            Button { app.switchChat(item.id) } label: {
-                VStack(alignment:.leading,spacing:6) {
-                    HStack(spacing:6) {
-                        if item.pinned { Image(systemName:"pin.fill").font(.caption2).foregroundStyle(mint) }
-                        Text(item.title).lineLimit(1).font(.subheadline.weight(.medium))
-                    }
-                    HStack(spacing:6) {
-                        Text(item.count == 0 ? "空白会话" : "\(item.count) 条")
-                        Text("·")
-                        Text(item.modified,style:.relative)
-                    }.font(.caption2).foregroundStyle(muted).lineLimit(1)
-                }.frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
-            }
-            .accessibilityElement(children:.combine)
-            .accessibilityIdentifier("thread-\(item.id)")
-            Menu {
-                Button(item.pinned ? "取消置顶" : "置顶",systemImage:"pin") { app.manage(item.id) }
-                Button("重命名",systemImage:"pencil") { title = item.title; renaming = true }
-                Button("删除会话",systemImage:"trash",role:.destructive) { deleting = true }
-            } label: { Image(systemName:"ellipsis").frame(width:30,height:37).foregroundStyle(muted) }
+        let selected = item.id == app.currentID
+        Button { if selected { app.shelf = false; app.tab = 0 } else { app.openThread(project:project,id:item.id) } } label: {
+            SidebarLabel(title:branch ?? project,subtitle:item.title,date:item.modified,
+                         active:selected && app.busy,pinned:item.pinned)
+                .background(selected ? Color(white:0.978) : Color.clear)
         }
-        .disabled(app.busy).padding(.leading,10).padding(.trailing,3).padding(.vertical,9)
-        .background(item.id == app.currentID ? Color.white.opacity(0.11) : .clear,in:RoundedRectangle(cornerRadius:9))
+        .accessibilityIdentifier("thread-\(item.id)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .disabled(app.busy && !selected)
+        .contextMenu {
+            Button(item.pinned ? "取消置顶" : "置顶",systemImage:"pin") { manage() }
+            Button("重命名",systemImage:"pencil") { title = item.title; renaming = true }
+            Button("删除会话",systemImage:"trash",role:.destructive) { deleting = true }
+        }
         .alert("重命名会话",isPresented:$renaming) {
             TextField("名称",text:$title)
             Button("取消",role:.cancel) {}
-            Button("保存") { app.manage(item.id,rename:title) }
+            Button("保存") { manage(rename:title) }
         }
         .alert("删除“\(item.title)”及其上下文？",isPresented:$deleting) {
             Button("取消",role:.cancel) {}
-            Button("删除",role:.destructive) { app.manage(item.id,delete:true) }
+            Button("删除",role:.destructive) { manage(delete:true) }
         } message: { Text("仅删除本地会话，不会修改项目文件。") }
+    }
+
+    private func manage(rename:String? = nil,delete:Bool = false) {
+        app.manage(item.id,project:project,rename:rename,delete:delete)
     }
 }

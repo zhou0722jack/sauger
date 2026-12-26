@@ -64,7 +64,7 @@ struct ModelOptions: Codable, Equatable {
     }
 }
 
-struct ModelInfo: Identifiable, Equatable {
+struct ModelInfo: Identifiable, Equatable, Codable {
     let id: String
     let context: Int?
     let efforts: [ReasoningEffort]?
@@ -104,5 +104,33 @@ struct ModelInfo: Identifiable, Equatable {
             return (Array(unique.values),cursor)
         }
         return (Array(unique.values),nil)
+    }
+}
+
+/// Remember only the public model metadata for the exact normalized API URL.
+enum ModelCatalog {
+    private static func key(_ endpoint: URL) -> String { "sauger.models.v1." + endpoint.absoluteString }
+
+    static func read(_ endpoint: URL, defaults: UserDefaults = .standard) -> [ModelInfo] {
+        guard let data = defaults.data(forKey:key(endpoint)) else { return [] }
+        return (try? JSONDecoder().decode([ModelInfo].self,from:data)) ?? []
+    }
+
+    static func save(_ items: [ModelInfo], for endpoint: URL, defaults: UserDefaults = .standard) throws {
+        guard !items.isEmpty else { return }
+        defaults.set(try JSONEncoder().encode(items),forKey:key(endpoint))
+    }
+
+    static func clear(_ endpoint: URL, defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey:key(endpoint))
+    }
+
+    static func choices(_ items: [ModelInfo], current: String, saved: [String]) -> [ModelInfo] {
+        var result = items
+        var names = Set(items.map(\.id))
+        for name in [current] + saved where !name.isEmpty && names.insert(name).inserted {
+            result.append(ModelInfo(id:name,context:nil,efforts:nil))
+        }
+        return result
     }
 }

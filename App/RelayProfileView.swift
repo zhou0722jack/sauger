@@ -106,7 +106,10 @@ struct RelayProfileView: View {
     private func remove(_ item: RelayProfile) {
         guard !session.busy else { return }
         do {
-            try RelayProfiles.remove(item, removeSecret: Vault.remove)
+            try RelayProfiles.remove(item) { address in
+                try Vault.remove(address)
+                session.forgetModels(address)
+            }
             if isCurrent(item) {
                 for key in ["endpoint", "model", "custom"] { UserDefaults.standard.removeObject(forKey: key) }
                 session.endpoint = ""
@@ -211,6 +214,7 @@ private struct RelayProfileForm: View {
                 let secret = try key.isEmpty ? Vault.read(address) : key
                 let values = try await Relay().models(address.absoluteString, key: secret)
                 try Task.checkCancellation()
+                try session.rememberModels(values,address:address,secret:secret)
                 models = values
                 choosing = true
             } catch { if !Task.isCancelled { problem = error.localizedDescription } }
@@ -233,6 +237,7 @@ private struct RelayProfileForm: View {
                 return
             }
             try session.configure(connection)
+            try session.rememberModels(models,address:address,secret:connection.key)
             try RelayProfiles.remember(endpoint: profile.endpoint, model: profile.model,
                                        customPatch: profile.customPatch, label: profile.label)
             key = ""

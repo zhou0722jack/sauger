@@ -2,7 +2,8 @@ import Foundation
 
 extension Array where Element == Object {
     var reply: String {
-        flatMap { $0["content"] as? [Object] ?? [] }
+        filter { $0["type"] as? String != "reasoning" }
+            .flatMap { $0["content"] as? [Object] ?? [] }
             .compactMap { $0["text"] as? String ?? $0["refusal"] as? String }
             .joined(separator: "\n")
     }
@@ -11,6 +12,7 @@ extension Array where Element == Object {
 struct Agent {
     let connection: Connection
     var relay: Transport = RetryingTransport(Relay())
+    var showSummary = false
 
     // Nothing from the project is included in the probe.
     func probe() async throws -> String {
@@ -68,6 +70,7 @@ struct Agent {
         let runtimeContext = [advanced?.instructions,advanced?.profile.guidance].compactMap { $0 }.joined(separator:"\n")
         let extras = advanced.map { TurnTools.specs(autonomous:$0.pool != nil) } ?? []
         var needsReports = false
+        var requestSummary = showSummary && !tools.readOnly && !tools.isolated
         input.append(["role":"user","content":ChatAttachment.display(prompt,attachments)])
         let attachmentCost = attachments.reduce(runtimeContext.utf8.count / 3) { $0 + $1.estimate }
         var seen = Set(history.compactMap { $0["call_id"] as? String })
@@ -112,9 +115,24 @@ struct Agent {
             }
             tools.emit(.context("",cost))
             let items = try ChatAttachment.requestItems(input,prompt:prompt,files:attachments)
-            let req = try connection.request(input: items, tools: specs, context:runtimeContext)
-            let output = try await relay.send(req) { tools.emit(.delta($0)) }
+            let summaries = showSummary && !tools.readOnly && !tools.isolated
+            let trace = summaries ? ResponseSummary { tools.emit(.thinking($0)) } : nil
+            let req = try connection.request(input:items,tools:specs,context:runtimeContext,reasoningSummary:requestSummary)
+            let output: [Object]
+            do {
+                output = try await ResponseSummary.$current.withValue(trace) {
+                    try await relay.send(req) { tools.emit(.delta($0)) }
+                }
+            } catch is UnsupportedSummary {
+                // Retry only a structured rejection of the summary parameter.
+                // No model output or tool has executed for this request.
+                try Task.checkCancellation()
+                requestSummary = false
+                let fallback = try connection.request(input:items,tools:specs,context:runtimeContext)
+                output = try await relay.send(fallback) { tools.emit(.delta($0)) }
+            }
             try Task.checkCancellation()
+            if let summary = trace?.finish(output) { tools.emit(.summary(summary.text,summary.seconds)) }
             input += output
             let calls = output.filter { ["function_call","custom_tool_call"].contains($0["type"] as? String ?? "") }
             if calls.isEmpty, needsReports, let pool = advanced?.pool {

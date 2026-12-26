@@ -38,7 +38,7 @@ struct Console: View {
                     }
                 }
                 HStack {
-                    Text(sessionID == nil ? "$" : "›").foregroundStyle(.mint)
+                    Text(sessionID == nil ? "$" : "›").foregroundStyle(mint)
                     TextField(sessionID == nil ? "输入命令" : "输入一行，或点轮询",text:$text)
                         .accessibilityIdentifier("terminal-input")
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -48,7 +48,7 @@ struct Console: View {
                         .accessibilityIdentifier("terminal-run")
                 }.font(.body.monospaced()).padding()
             }
-            .background(Color.black)
+            .background(ink)
             .navigationTitle(folder.lastPathComponent)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -17,10 +17,10 @@ struct Inspector: View {
         VStack(spacing:0) {
             HStack(spacing:16) {
                 Button { app.showTeam = true } label: {
-                    Label("协作",systemImage:"person.2").foregroundStyle(app.showTeam ? .white : muted)
+                    Label("协作",systemImage:"person.2").foregroundStyle(app.showTeam ? .black : muted)
                 }
                 Button { app.showTeam = false } label: {
-                    Label("变更",systemImage:"arrow.triangle.branch").foregroundStyle(!app.showTeam ? .white : muted)
+                    Label("变更",systemImage:"arrow.triangle.branch").foregroundStyle(!app.showTeam ? .black : muted)
                 }
                 Spacer()
                 if !app.showTeam {
@@ -28,7 +28,6 @@ struct Inspector: View {
                         .labelStyle(.iconOnly).disabled(app.busy || app.folder == nil)
                 }
                 Button {
-                    app.inspector = false
                     dismiss()
                 } label: { Image(systemName:"xmark").frame(width:28,height:32) }.accessibilityLabel("关闭面板")
             }.font(.subheadline).buttonStyle(.plain).padding(.horizontal,15).frame(height:51)
@@ -80,7 +79,7 @@ struct Inspector: View {
                     }.frame(maxWidth:.infinity,alignment:.leading).padding(16)
                 }
             } else { ChangeList() }
-        }.background(Color(white:0.105))
+        }.background(ink)
     }
 }
 

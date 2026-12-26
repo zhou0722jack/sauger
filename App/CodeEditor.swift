@@ -62,7 +62,7 @@ private struct SourceTextView: UIViewRepresentable {
         view.font = UIFontMetrics(forTextStyle:.callout)
             .scaledFont(for:.monospacedSystemFont(ofSize:15,weight:.regular))
         view.adjustsFontForContentSizeCategory = true
-        view.textColor = .white
+        view.textColor = .label
         view.tintColor = UIColor(mint)
         view.textContainerInset = UIEdgeInsets(top:12,left:9,bottom:36,right:9)
         view.alwaysBounceVertical = true
@@ -170,16 +170,16 @@ private final class EditorController: NSObject, ObservableObject, UITextViewDele
             // Edit color attributes only, leaving selection, scroll and undo intact.
             let storage = view.textStorage
             storage.beginEditing()
-            storage.addAttribute(.foregroundColor,value:UIColor.white,
+            storage.addAttribute(.foregroundColor,value:UIColor.label,
                                  range:NSRange(location:0,length:storage.length))
             for span in spans ?? [] {
                 let color: UIColor
                 switch span.kind {
                 case .keyword: color = .systemPink
-                case .comment: color = .lightGray
-                case .string: color = .systemMint
-                case .number: color = .systemOrange
-                case .symbol: color = .systemCyan
+                case .comment: color = .secondaryLabel
+                case .string: color = UIColor(mint)
+                case .number: color = .systemBrown
+                case .symbol: color = .systemBlue
                 }
                 storage.addAttribute(.foregroundColor,value:color,range:span.range)
             }

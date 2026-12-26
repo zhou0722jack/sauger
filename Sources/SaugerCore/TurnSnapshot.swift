@@ -138,7 +138,8 @@ struct TurnSnapshot: Sendable {
         return Self(id: id, created: created, changes: [], root: root, file: file)
     }
 
-    func finish() throws {
+    @discardableResult
+    func finish() throws -> [Change] {
         Self.lock.lock()
         defer { Self.lock.unlock() }
         let record = try Record.load(file)
@@ -158,6 +159,24 @@ struct TurnSnapshot: Sendable {
             try Record(id: id, created: created, project: record.project, original: nil, changes: edits).save(to: file)
             try Self.prune(in: file.deletingLastPathComponent())
         }
+        return edits
+    }
+
+    static func fileChange(root: URL, conversation: String, snapshotID: String, path: String,
+                           directory: URL? = nil) throws -> Change? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard UUID(uuidString:snapshotID) != nil else { return nil }
+        let key = try prefix(conversation)
+        let folder = try storage(directory)
+        let project = try projectID(root)
+        for url in try archives(in:folder) where url.lastPathComponent.hasPrefix(key)
+            && url.lastPathComponent.hasSuffix("-" + snapshotID + ".snapshot") {
+            let record = try Record.load(url)
+            guard record.id == snapshotID, record.project == project else { return nil }
+            return record.changes?.first { $0.path == path }
+        }
+        return nil
     }
 
     static func latest(root: URL, conversation: String, directory: URL? = nil) throws -> Self? {

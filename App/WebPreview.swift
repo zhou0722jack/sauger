@@ -40,7 +40,7 @@ struct WebPreview: View {
                             .font(.caption.monospaced()).textSelection(.enabled)
                             .frame(maxWidth:.infinity,alignment:.leading).padding(12)
                             .accessibilityIdentifier("web-logs")
-                    }.frame(maxHeight:160).background(Color.black)
+                    }.frame(maxHeight:160).background(surface)
                 }
             }
             .navigationTitle(page.name).navigationBarTitleDisplayMode(.inline)

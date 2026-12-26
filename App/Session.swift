@@ -4,6 +4,62 @@ import SwiftUI
 final class Session: ObservableObject {
     @Published var endpoint = UserDefaults.standard.string(forKey:"endpoint") ?? ""
     @Published var model = UserDefaults.standard.string(forKey:"model") ?? ""
+    @Published private(set) var availableModels = [ModelInfo]()
+    @Published private(set) var selectedModel: String?
+    var activeModel: String { selectedModel ?? model }
+
+    private func restoreModels() {
+        selectedModel = nil
+        availableModels = []
+        guard let address = try? Connection.resolve(endpoint) else { options = ModelOptions(); return }
+        availableModels = ModelCatalog.read(address)
+        if let currentID { selectedModel = UserDefaults.standard.string(forKey:"chatModel." + currentID) }
+        options = .load(address,activeModel)
+        if let info = availableModels.first(where:{ $0.id == activeModel }) { options.apply(info) }
+    }
+
+    func rememberModels(_ list:[ModelInfo],address:URL,secret:String) throws {
+        guard !list.isEmpty, try Vault.read(address) == secret else { return }
+        try ModelCatalog.save(list,for:address)
+        if endpoint == address.absoluteString {
+            availableModels = list
+            if let info = list.first(where:{ $0.id == activeModel }) { options.apply(info) }
+        }
+    }
+
+    func forgetModels(_ address:URL) {
+        ModelCatalog.clear(address)
+        if endpoint == address.absoluteString { availableModels = [] }
+    }
+
+    func refreshModels() async throws {
+        let config = try connection()
+        let values = try await Relay().models(config.endpoint.absoluteString,key:config.key)
+        try Task.checkCancellation()
+        guard endpoint == config.endpoint.absoluteString else { return }
+        try rememberModels(values,address:config.endpoint,secret:config.key)
+    }
+
+    // The profile owns the history. A model override changes the next request
+    // without moving this conversation to another profile or touching its draft.
+    func chooseModel(_ item:ModelInfo) throws {
+        guard !busy,let currentID else { throw Failure("请先选择空闲会话") }
+        let address = try Connection.resolve(endpoint)
+        var next = ModelOptions.load(address,item.id)
+        next.apply(item)
+        try next.save(address,item.id)
+        if activeModel != item.id {
+            consent = false
+            fullAccess = false
+            lastUsage = nil
+            contextNote = ""
+        }
+        selectedModel = model == item.id ? nil : item.id
+        UserDefaults.standard.set(selectedModel,forKey:"chatModel." + currentID)
+        options = next
+        updateContext()
+    }
+
     @Published var authorName = UserDefaults.standard.string(forKey:"authorName") ?? ""
     @Published var authorEmail = UserDefaults.standard.string(forKey:"authorEmail") ?? ""
     var author: GitAuthor { GitAuthor(name:authorName,email:authorEmail) }
@@ -19,6 +75,7 @@ final class Session: ObservableObject {
     @Published var creationReport = ""
     @Published var entries: [Entry] = []
     @Published var attachments: [ChatAttachment] = []
+    @Published private(set) var sentImages = [UUID:[Data]]()
     @Published var draft = "" {
         didSet {
             draftJob?.cancel()
@@ -36,9 +93,48 @@ final class Session: ObservableObject {
     @Published var agentStates = [String:String]()
     @Published var workerCount = 0
     @Published var workers = [WorkerUpdate]()
-    @Published var inspector = true
+    @Published private(set) var thinkingSince: Date?
+    @Published private(set) var runningCommand: String?
+    private var patchSummary = [PatchSummary]()
+    @Published private(set) var otherConversations = [String:[Conversation]]()
+    @Published private(set) var branches = [String:String]()
+    private var branchTask: Task<Void,Never>?
+    var branch: String? { folder.flatMap { branches[$0.lastPathComponent] } }
+
+    func updateSidebar() {
+        guard !busy else { return }
+        var groups = [String:[Conversation]]()
+        for project in projects where project.url != folder {
+            let key = [project.id,endpoint,model].joined(separator:"\n")
+            groups[project.id] = (try? journal?.list(scope:key)) ?? []
+        }
+        otherConversations = groups
+        let repos = projects.filter(\.isRepository).map(\.url)
+        branchTask?.cancel()
+        branchTask = Task {
+            let result = await Task.detached(priority:.utility) {
+                var names = [String:String]()
+                for root in repos {
+                    names[root.lastPathComponent] = try? GitOperations.run(root,"current")
+                }
+                return names
+            }.value
+            if !Task.isCancelled { branches = result }
+        }
+    }
+
+    func openThread(project:String,id:String?) {
+        guard !busy else { return }
+        do {
+            try select(project,openChat:false)
+            if let id { switchChat(id) }
+            else { tab = 0; shelf = false }
+        } catch { self.error = error.localizedDescription }
+    }
+
     @Published var showTeam = true
     @Published var shelf = false
+    @Published var showControls = false
     @Published var legacy = false
     private var inFlight = false
     private var loading = false
@@ -143,9 +239,12 @@ final class Session: ObservableObject {
         loading = true
         defer { loading = false }
         currentID = state?.id
+        restoreModels()
         recovery = state?.recovery
         agentStates.removeAll()
         attachments = []
+        runningCommand = nil
+        patchSummary = []
         workerCount = 0
         workers = []
         legacy = state?.legacy ?? false
@@ -160,6 +259,7 @@ final class Session: ObservableObject {
         canCompact = false
         draft = state?.draft ?? ""
         live = ""
+        sentImages.removeAll()
         entries = state?.entries ?? []
         consent = false
         updateContext()
@@ -197,16 +297,20 @@ final class Session: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
-    func manage(_ id: String, rename: String? = nil, delete: Bool = false) {
-        guard !busy, let journal, conversations.contains(where:{ $0.id == id }) else { return }
+    func manage(_ id: String, project: String, rename: String? = nil, delete: Bool = false) {
+        guard !busy, let journal else { return }
+        let key = [project,endpoint,model].joined(separator:"\n")
         do {
+            guard try journal.list(scope:key).contains(where:{ $0.id == id }) else { return }
             if delete {
                 try journal.remove(id)
+                UserDefaults.standard.removeObject(forKey:"chatModel." + id)
                 if currentID == id { loadConversation(nil); reset() }
                 try TurnSnapshot.clear(conversation:id)
             } else if let rename { try journal.rename(id,title:rename) }
             else { try journal.pin(id) }
-            conversations = try journal.list(scope:scope)
+            if key == scope { conversations = try journal.list(scope:key) }
+            else { otherConversations[project] = try journal.list(scope:key) }
         } catch { self.error = error.localizedDescription }
     }
 
@@ -239,6 +343,7 @@ final class Session: ObservableObject {
         let changed = endpoint != config.endpoint.absoluteString || model != config.model
         let initialDraft = endpoint.isEmpty || model.isEmpty ? draft : ""
         try Vault.save(config.key,for:config.endpoint)
+        if keyChanged { forgetModels(config.endpoint) }
         try config.options.save(config.endpoint,config.model)
         try RelayProfiles.remember(endpoint:config.endpoint.absoluteString,model:config.model,customPatch:config.customPatch)
         options = config.options
@@ -257,7 +362,7 @@ final class Session: ObservableObject {
             reset()
             if draft.isEmpty && !initialDraft.isEmpty { draft = initialDraft }
         }
-        else { updateContext() }
+        else { restoreModels(); updateContext() }
     }
 
     func setEffort(_ effort: ReasoningEffort) {
@@ -265,14 +370,14 @@ final class Session: ObservableObject {
         do {
             var next = options
             next.effort = effort
-            try next.save(Connection.resolve(endpoint),model)
+            try next.save(Connection.resolve(endpoint),activeModel)
             options = next
         } catch { self.error = error.localizedDescription }
     }
 
     func connection() throws -> Connection {
         let url = try Connection.resolve(endpoint)
-        return try Connection(endpoint,model:model,key:Vault.read(url),customPatch:customPatch,options:options)
+        return try Connection(endpoint,model:activeModel,key:Vault.read(url),customPatch:customPatch,options:options)
     }
 
     private func updateContext() {
@@ -430,7 +535,18 @@ final class Session: ObservableObject {
         case .usage(let usage): lastUsage = usage
         case .delta(let fragment): live += fragment
         case .message(let text): live = ""; append(Entry("Sauger",text))
-        case .tool(let name,let detail): append(Entry(name,detail))
+        case .thinking(let active):
+            thinkingSince = active ? (thinkingSince ?? Date()) : nil
+        case .summary(let text,let duration):
+            append(Entry("思考摘要",text,thinkingSeconds:duration))
+        case .runningCommand(let command): runningCommand = command
+        case .patchSummary(let files): patchSummary = files
+        case .tool(let name,let detail):
+            let cmd = name == "exec_command" ? runningCommand : nil
+            let files = name == "apply_patch" ? patchSummary : []
+            if name == "exec_command" { runningCommand = nil }
+            if name == "apply_patch" { patchSummary = [] }
+            append(Entry(name,detail,command:cmd,files:files))
         case .plan(let text): append(Entry("计划",text))
         }
     }
@@ -478,10 +594,10 @@ final class Session: ObservableObject {
         let shell = Shell(root:folder,author:author)
         activeShell = shell
         task = Task {
-            defer { live = ""; task = nil; activeShell = nil }
+            defer { live = ""; thinkingSince = nil; runningCommand = nil; patchSummary = []; task = nil; activeShell = nil }
             if !consent {
                 let details = """
-                \(folder.lastPathComponent) → \(config.endpoint.absoluteString)
+                \(folder.lastPathComponent) → \(config.endpoint.absoluteString) · \(config.model)
 
                 将发送你的消息、所选附件、项目指令、模型读取的代码、图片及命令结果。仅对可信项目和中转站继续。记录保存在本机，可随时清除。
                 """
@@ -509,9 +625,19 @@ final class Session: ObservableObject {
             // while waiting for consent or preparing the current request.
             if draft.utf8.elementsEqual(originalDraft.utf8) { draft = "" }
             attachments = []
-            entries.append(Entry("你",visible))
+            let message = Entry("你",visible)
+            let images = files.filter { $0.kind == .image }.map(\.data)
+            if !images.isEmpty {
+                let keep = Set(entries.suffix(60).map(\.id))
+                sentImages = sentImages.filter { keep.contains($0.key) }
+                if sentImages.count >= 3, let oldest = entries.first(where:{ sentImages[$0.id] != nil }) {
+                    sentImages.removeValue(forKey:oldest.id)
+                }
+                sentImages[message.id] = images
+            }
+            entries.append(message)
             workers = []
-            if count > 0 { inspector = true; showTeam = true }
+            if count > 0 { showTeam = true }
             lastUsage = nil
             contextNote = ""
             changes = ""
@@ -526,7 +652,7 @@ final class Session: ObservableObject {
                     fullAccess:{ @MainActor in self.fullAccess && self.turnID == id && self.folder == folder })
                 let transport = Relay { usage in events.continuation.yield(.usage(usage)) }
                 let relay = RetryingTransport(transport,onRetry:{ text in events.continuation.yield(.tool("网络重试",text)) })
-                let agent = Agent(connection:config,relay:relay)
+                let agent = Agent(connection:config,relay:relay,showSummary:UserDefaults.standard.object(forKey:"showSummary") as? Bool ?? true)
                 tools.features = try TurnTools(agent:agent,tools:tools,autonomous:count == 4) {
                     try await MainActor.run {
                         guard try GitHubAccount.login() != nil else { return "" }
@@ -556,7 +682,12 @@ final class Session: ObservableObject {
             }
             if let snapshot {
                 do {
-                    try await Task.detached(priority:.utility) { try snapshot.finish() }.value
+                    let files = try await Task.detached(priority:.utility) {
+                        try snapshot.finish().map(PatchSummary.from)
+                    }.value
+                    if !files.isEmpty || !TimelineBlock.pendingFiles(entries).isEmpty {
+                        append(Entry(PatchSummary.turnTitle,snapshot.id,files:files))
+                    }
                 } catch { append(Entry("快照","未完成快照，无法安全撤销本轮修改。"+error.localizedDescription)) }
             }
         }

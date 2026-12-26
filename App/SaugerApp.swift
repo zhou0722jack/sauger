@@ -1,11 +1,11 @@
 import SwiftUI
 import UIKit
 
-let mint = Color(red:0.48,green:0.87,blue:0.75)
-let ink = Color(white:0.078)
-let surface = Color(white:0.145)
-let diffDivider = Color.white.opacity(0.095)
-let muted = Color(white:0.64)
+let mint = Color(red:0.065,green:0.38,blue:0.31)
+let ink = Color.white
+let surface = Color(white:0.96)
+let diffDivider = Color.black.opacity(0.10)
+let muted = Color(white:0.435)
 
 @main
 struct SaugerApp: App {
@@ -15,7 +15,7 @@ struct SaugerApp: App {
     var body: some Scene {
         WindowGroup {
             WorkspaceLayout()
-            .tint(mint).preferredColorScheme(.dark)
+            .tint(Color(white:0.09)).preferredColorScheme(.light)
             .onChange(of:phase) { _, value in
                 if value == .active { session.refreshProjects() } else { session.flushDraft() }
             }
@@ -266,6 +266,7 @@ struct SettingsPage: View {
                 let secret = try enteredKey.isEmpty ? Vault.read(endpoint) : enteredKey
                 let result = try await Relay().models(endpoint.absoluteString,key:secret)
                 guard !Task.isCancelled, token == generation else { return }
+                try app.rememberModels(result,address:endpoint,secret:secret)
                 models = result
                 if let match = result.first(where:{ $0.id == model }) {
                     let previous = options.limit
@@ -291,6 +292,7 @@ struct SettingsPage: View {
             chosen.limit = limit
             let config = try Connection(address.absoluteString,model:model,key:secret,customPatch:custom,options:chosen)
             try app.configure(config)
+            try app.rememberModels(models,address:address,secret:config.key)
             options = chosen
             key = ""
             saved = true
@@ -354,7 +356,9 @@ struct SettingsPage: View {
                 Section {
                     Button("删除该地址的密钥",role:.destructive) {
                         do {
-                            try Vault.remove(Connection.resolve(url,using:api))
+                            let address = try Connection.resolve(url,using:api)
+                            try Vault.remove(address)
+                            app.forgetModels(address)
                             key = ""; resetLookup(); app.reset()
                         } catch { app.error = error.localizedDescription }
                     }

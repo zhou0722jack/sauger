@@ -59,7 +59,7 @@ struct ProjectTree: View {
                 }
             }
             .font(.subheadline).padding(9)
-            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 9))
+            .background(surface, in: RoundedRectangle(cornerRadius: 9))
             .padding(.horizontal, 10).padding(.bottom, 8)
             if !error.isEmpty {
                 HStack {

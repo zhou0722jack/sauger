@@ -9,8 +9,8 @@ struct UsageView: View {
     @State private var resetting = false
 
     private var current: UsageKey? {
-        guard let endpoint = try? Connection.resolve(session.endpoint), !session.model.isEmpty else { return nil }
-        return UsageKey(endpoint:endpoint.absoluteString, model:session.model)
+        guard let endpoint = try? Connection.resolve(session.endpoint), !session.activeModel.isEmpty else { return nil }
+        return UsageKey(endpoint:endpoint.absoluteString, model:session.activeModel)
     }
 
     var body: some View {
