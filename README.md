@@ -1,6 +1,14 @@
-# Sauger
+# Sauger 1.0.0
 
 面向 iPhone 和 iPad 的编程 Agent 原型，最低系统版本为 iOS / iPadOS 17。完整目标见 [V1 计划](docs/v1-plan.md)。
+
+独立代理工具 `native_build` 可检查已有 iOS 应用并导出未签名 IPA。带 MDK 的构建另支持进程内 Swift、Clang 和 LLD。详见[调用示例、SDK 兼容性与本地打包](docs/native-build.md)。
+
+## 1.0.0（构建 17）
+
+- 更新 Bot 面板、模板、头像和分组，侧栏按项目和工作树组织会话。
+- 在「设置 → 开发工具链 → iPhoneOS SDK」预填 Nyxian 第三方 iPhoneOS 26.5 ZIP（约 33.88 MB，非 Apple 官方分发）。确认有权使用后手动下载，或自定义 HTTPS 来源、导入本地 ZIP / 目录。应用不附带 SDK。
+- 原生构建使用 Sauger 自己的任务计划，可通过 `native_build` 探测当前包的编译器和 SDK。导出的 IPA 未签名。
 
 ## 0.15.0 输入框模型选择
 

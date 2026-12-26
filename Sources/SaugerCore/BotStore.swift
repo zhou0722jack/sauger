@@ -74,10 +74,11 @@ final class BotStore: @unchecked Sendable {
             try BotWake(store:self).remove(botID:id)
             try BotMailbox.erase(botID:id,store:self)
             try BotConnectors.clear(botID:id,store:self)
-            for prefix in ["upkeep.","github-monitor.","workers-","schedules-","policy-","policy-v2-"] {
+            for prefix in ["upkeep.","github-monitor.","workers-","schedules-","policy-","policy-v2-","prefs-"] {
                 try remove(prefix + id)
             }
             try BotDocuments(botID:id,directory:directory).erase()
+            try? BotFiles(botID:id,directory:directory).erase()
         }
     }
 }

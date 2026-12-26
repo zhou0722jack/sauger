@@ -52,6 +52,7 @@ enum Tools {
         specs.append(function("git_status","Read the current branch and changed paths in-process without Bash. Prefer this to shell git status."))
         specs.append(function("git_diff","Read local status, staged and unstaged patches without Bash. Prefer this to shell git diff."))
         #endif
+        if shellEnabled { specs.append(NativeBuild.spec) }
         if !shellEnabled {
             specs.removeAll { ["exec_command","write_stdin"].contains($0["name"] as? String ?? "") }
         }
@@ -164,7 +165,7 @@ struct LocalTools {
         func number(_ key: String, _ fallback: Int) -> Int { args[key] as? Int ?? fallback }
         let path = str("path")
         let wait = number("yield_time_ms",1000)
-        if ["exec_command","write_stdin"].contains(name), !shell.enabled {
+        if ["exec_command","write_stdin","native_build"].contains(name), !shell.enabled {
             throw Failure("Command tools are disabled. Use native file and Git tools. No command was run.")
         }
         switch name {
@@ -200,6 +201,13 @@ struct LocalTools {
             try ParallelWorkspace.serialized { try workspace.commit(changes) }
             emit(.patchSummary(PatchSummary.describe(patch,changes:changes)))
             return "已写入 " + changes.map(\.path).joined(separator:", ")
+        case "native_build":
+            try Tools.validate(args,against:NativeBuild.spec)
+            if str("action") != "probe" {
+                try await ask("原生构建 · " + str("action"),
+                    (args["path"] as? String ?? ".") + "\n读取项目源码、资源和依赖，编译或打包可能在项目内新建产物。诊断会发送给模型。不会执行、签名、安装或上传产物。")
+            }
+            return try await NativeBuild.run(args,workspace:workspace)
         case "exec_command":
             if isolated { try Self.checkIsolatedCommand(str("cmd")) }
             let relative = args["workdir"] as? String ?? "."

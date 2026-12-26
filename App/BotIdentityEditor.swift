@@ -12,6 +12,7 @@ struct BotIdentityEditor: View {
     @State private var editing = false
     @State private var loaded = false
     @State private var selectingModel = false
+    @State private var selectingAvatar = false
     @State private var deleting = false
     @State private var discarding = false
     @State private var issue = ""
@@ -80,6 +81,11 @@ struct BotIdentityEditor: View {
             .sheet(isPresented:$selectingModel) {
                 ModelList(models:models,selected:draft.model) { draft.model = $0.id }
             }
+            .sheet(isPresented:$selectingAvatar) {
+                BotAvatarPickerSheet(avatar:$draft.avatar,colorHex:$draft.avatarColor)
+                    .presentationDetents([.medium,.large])
+                    .presentationDragIndicator(.visible)
+            }
             .alert("删除“\(initial.name)”？",isPresented:$deleting) {
                 Button("取消",role:.cancel) {}
                 Button("删除",role:.destructive) { commit(delete:true) }
@@ -99,24 +105,41 @@ struct BotIdentityEditor: View {
     private var identity: some View {
         Section {
             HStack(spacing:14) {
-                TextField("🤖",text:$draft.avatar)
-                    .font(.system(size:32)).multilineTextAlignment(.center)
-                    .frame(width:52,height:52).background(.quaternary,in:Circle())
-                    .accessibilityLabel("头像表情").accessibilityIdentifier("bot-avatar")
+                ZStack(alignment:.bottomTrailing) {
+                    Button { selectingAvatar = true } label: {
+                        BotAvatarView(avatar:draft.avatar,colorHex:draft.avatarColor,size:56,circular:false)
+                    }.buttonStyle(.plain).accessibilityLabel("选择头像").accessibilityIdentifier("bot-avatar")
+                    Button {
+                        draft.avatar = BotAvatar.randomMascot(excluding:draft.avatar)
+                    } label: {
+                        Image(systemName:"shuffle").font(.system(size:10,weight:.semibold))
+                            .frame(width:22,height:22)
+                            .background(Color.white,in:Circle())
+                            .overlay(Circle().stroke(Color.black.opacity(0.1),lineWidth:0.7))
+                    }.buttonStyle(.plain).offset(x:4,y:4).accessibilityLabel("随机换头像")
+                }
                 TextField("Bot 名称",text:$draft.name)
                     .font(.headline).accessibilityIdentifier("bot-name")
             }
             ScrollView(.horizontal,showsIndicators:false) {
                 HStack(spacing:8) {
-                    ForEach(["🤖","🧑‍💻","🦦","🐳","🐈","🦉","🧪","📚","🔍","🚀","🛠️","🌱"],id:\.self) { emoji in
+                    ForEach(BotAvatar.pickableMascotIDs.prefix(12),id:\.self) { id in
+                        let value = BotAvatar.mascotValue(id)
                         Button {
-                            draft.avatar = emoji
+                            draft.avatar = value
                         } label: {
-                            Text(emoji).font(.title2).frame(width:44,height:44)
-                                .background(draft.avatar == emoji ? Color.accentColor.opacity(0.14) : Color.clear,in:Circle())
-                        }.buttonStyle(.plain).accessibilityAddTraits(draft.avatar == emoji ? .isSelected : [])
+                            BotAvatarView(avatar:value,colorHex:draft.avatarColor,size:40,circular:false)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius:10,style:.continuous)
+                                        .stroke(draft.avatar == value ? Color.primary : Color.clear,lineWidth:2)
+                                )
+                        }.buttonStyle(.plain).accessibilityAddTraits(draft.avatar == value ? .isSelected : [])
                     }
-                }
+                    Button("更多头像…") { selectingAvatar = true }
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal,10).frame(height:36)
+                        .background(surface,in:Capsule())
+                }.padding(.vertical,2)
             }
             TextField("描述职责和风格，例如：审查代码，并用中文说明测试结果。",text:$draft.purpose,axis:.vertical)
                 .lineLimit(4...12).accessibilityIdentifier("bot-purpose")
@@ -124,7 +147,7 @@ struct BotIdentityEditor: View {
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(draft.purpose.utf8.count > BotIdentity.purposeLimit ? Color.red : Color.secondary)
         } header: { Text("身份与职责") } footer: {
-            Text("可点头像输入其他表情。职责会随 Bot 的请求发送给模型，请勿填写密钥或隐私。")
+            Text("可点头像自选吉祥物、背景色或表情符号。职责会随 Bot 的请求发送给模型，请勿填写密钥或隐私。")
         }
     }
 

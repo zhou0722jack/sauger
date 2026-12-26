@@ -16,6 +16,8 @@ import subprocess
 import tarfile
 import tempfile
 import zipfile
+import nyxian
+import local_sdk
 
 from verify import verify, asset_probes, commands, string_arg
 from node_mobile import strip_debug
@@ -29,6 +31,7 @@ IPA = "Sauger-unsigned.ipa"
 GO = "go1.27.5.linux-amd64.tar.gz"
 # go.dev/dl/?mode=json, Linux x86_64
 PINS = {
+    **nyxian.PINS,
     GO: ("https://dl.google.com/go/" + GO,
          "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"),
     "libgit2.zip": ("https://github.com/Lakr233/libgit2.xcframework/releases/download/"
@@ -59,17 +62,17 @@ def fetch(name):
     return target
 
 
-def setup():
+def setup(sdk=None):
     for tool in ("xtool", "swift", "clang", "ld64.lld", "llvm-ar", "curl", "unzip"):
         if not shutil.which(tool):
             raise SystemExit(f"Missing {tool}")
     sdks = Path.home() / ".swiftpm/swift-sdks"
-    sdk = None
-    for spec in sorted(sdks.glob("*.artifactbundle/swift-sdk.json")):
-        triple = json.loads(spec.read_text()).get("targetTriples", {}).get("arm64-apple-ios")
-        if triple and (spec.parent / triple["sdkRootPath"] / "usr/include").is_dir():
-            sdk = spec.parent / triple["sdkRootPath"]
-            break
+    if sdk is None:
+        for spec in sorted(sdks.glob("*.artifactbundle/swift-sdk.json")):
+            triple = json.loads(spec.read_text()).get("targetTriples", {}).get("arm64-apple-ios")
+            if triple and (spec.parent / triple["sdkRootPath"] / "usr/include").is_dir():
+                sdk = spec.parent / triple["sdkRootPath"]
+                break
     if sdk is None:
         raise SystemExit(f"No Swift SDK with arm64-apple-ios in {sdks}")
     tools = CACHE / "tools"
@@ -90,7 +93,7 @@ def setup():
     return sdk, versions
 
 
-def snapshot(stage, head_only):
+def snapshot(stage, head_only, native=False):
     gitfile = ROOT / ".git"
     windows_tree = gitfile.is_file() and re.match(r"gitdir: [A-Za-z]:", gitfile.read_text())
     git = "git.exe" if windows_tree else "git"
@@ -102,8 +105,12 @@ def snapshot(stage, head_only):
     paths = ["App", "Sources/DeviceShell", "Sources/SaugerCore", "Engine", "Info.plist",
              "Sauger.xcconfig", "ci/prepare-languages.py", "ci/extra-languages.py",
              "ci/frontend.py", "ci/frontend-sfc.js"]
+    if native:
+        paths.append("xtool")
     allowed = re.compile(r"(?:App/.+\.swift|App/NativeNode\.c|App/Assets\.xcassets/AppIcon\.appiconset/AppIcon\.png"
+                         r"|App/BotMascots/[A-Z][0-9]\.webp|App/BotMascots/Orca-Bot-Assets-LICENSE\.txt"
                          r"|Sources/DeviceShell/.+\.(?:c|h)|Sources/SaugerCore/.+\.swift"
+                         r"|xtool/native/(?:NyxianBridge\.m|cmark\.txt)"
                          r"|Engine/(?!assets/)(?:.+\.(?:go|js|mod|sum)|notices/.+\.txt)"
                          r"|Info\.plist|Sauger\.xcconfig|ci/[^/]+\.(?:py|js))")
     with tarfile.open(fileobj=io.BytesIO(read("archive", commit, *paths))) as tar:
@@ -122,13 +129,15 @@ def snapshot(stage, head_only):
     for name, data in files.items():
         target = stage / name
         target.parent.mkdir(exist_ok=True, parents=True)
-        if target.suffix != ".png":
+        if target.suffix not in (".png", ".webp"):
             data = data.replace(b"\r\n", b"\n")
         target.write_bytes(data)
-    def normalized(data):
-        return data.replace(b"\r\n", b"\n") if data is not None else None
+    def normalized(name, data):
+        if data is None:
+            return None
+        return data if Path(name).suffix in (".png", ".webp") else data.replace(b"\r\n", b"\n")
     changed = sorted(k for k in files.keys() | stable.keys()
-                     if normalized(files.get(k)) != normalized(stable.get(k)))
+                     if normalized(k, files.get(k)) != normalized(k, stable.get(k)))
     hashes = {k: sha(v) for k, v in files.items()}
     fingerprint = sha(json.dumps(hashes, sort_keys=True).encode())
     print(commit, fingerprint, "Changes:", changed, flush=True)
@@ -162,15 +171,27 @@ def prepare(stage, sdk):
                 shutil.copyfile(src, target)
 
 
-def generate(stage):
+def generate(stage, native=False, selected_sdk=None):
     cfg = dict(re.findall(r"^(\w+)\s*=\s*(\S+)", (stage / "Sauger.xcconfig").read_text(), re.M))
     yml = re.sub(r"^bundleID: .+$", "bundleID: " + cfg["PRODUCT_BUNDLE_IDENTIFIER"],
                  (HERE / "xtool.yml").read_text(), flags=re.M)
     (stage / "xtool.yml").write_text(yml)
-    manifest = (HERE / "Package.swift.in").read_text()
+    manifest = (HERE / "Package.swift.in").read_text().replace("@STAGE@", str(stage))
+    manifest = manifest.replace("@NYXIAN_SWIFT@", '.define("SAUGER_NYXIAN"),' if native else "")
+    link = nyxian.linker_settings(stage) if native else ""
+    if selected_sdk:
+        # The Linux Swift driver passes --sysroot to clang. Darwin's Clang
+        # driver needs -isysroot as well to read the SDK version for LLD.
+        local_root = stage / "iPhoneOS.sdk"
+        local_root.symlink_to(selected_sdk, target_is_directory=True)
+        link += f'.unsafeFlags(["-Xclang-linker", "-isysroot", "-Xclang-linker", "{local_root}"]),\n'
+    manifest = manifest.replace("@NYXIAN_LINK@", link)
     (stage / "Package.swift").write_text(manifest.replace("@ENGINE@", str(stage / ".vendor/engine-iphoneos.a")))
     dest = stage / "XtoolSources"
     shutil.copytree(stage / "Sources/DeviceShell", dest / "DeviceShell")
+    if native:
+        with (dest / "DeviceShell/include/DeviceShell.h").open("a") as header:
+            header.write("\nchar *sg_nyxian_step(const char *json);\n")
     shutil.copyfile(stage / "App/NativeNode.c", dest / "DeviceShell/NativeNode.c")
     for folder in ("App", "Sources/SaugerCore"):
         for src in (stage / folder).rglob("*.swift"):
@@ -232,6 +253,22 @@ def package(stage, cfg, report):
         exe.chmod(0o755)
     shutil.copytree(stage / ".vendor/libgit2.xcframework/Licenses", app / "Notices/libgit2")
     shutil.copytree(stage / ".vendor/engine-licenses", app / "Notices/languages")
+    mascots_src = stage / "App/BotMascots"
+    if mascots_src.is_dir():
+        mascots_dst = app / "BotMascots"
+        mascots_dst.mkdir(parents=True, exist_ok=True)
+        mascot_hashes = {}
+        for asset in sorted(mascots_src.glob("*.webp")):
+            shutil.copyfile(asset, mascots_dst / asset.name)
+            mascot_hashes["BotMascots/" + asset.name] = sha(asset.read_bytes())
+        orca_notice = mascots_src / "Orca-Bot-Assets-LICENSE.txt"
+        if orca_notice.is_file():
+            (app / "Notices/orca").mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(orca_notice, app / "Notices/orca/LICENSE.txt")
+        if mascot_hashes:
+            report["botMascots"] = mascot_hashes
+    if "nyxian" in report:
+        shutil.copytree(stage / "nyxian", app, dirs_exist_ok=True)
     ipa = stage / IPA
     with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for path in sorted(app.rglob("*")):
@@ -244,30 +281,50 @@ def package(stage, cfg, report):
     verify(ipa, report)
     (stage / "build.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     (stage / (IPA + ".sha256")).write_text(report["sha256"] + "  " + IPA + "\n")
-    DIST.mkdir(exist_ok=True)
+    output = DIST / "mdk" if "nyxian" in report else DIST
+    if "selectedSDK" in report:
+        output /= "iphoneos-" + report["selectedSDK"]["version"]
+    output.mkdir(exist_ok=True, parents=True)
     for name in (IPA, IPA + ".sha256", "build.json"):
-        tmp = DIST / (name + ".partial")
+        tmp = output / (name + ".partial")
         shutil.copyfile(stage / name, tmp)
-        tmp.replace(DIST / name)
-    print(DIST / IPA, flush=True)
+        tmp.replace(output / name)
+    print(output / IPA, flush=True)
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--head", action="store_true", help="Use committed source instead of workspace")
+    parser.add_argument("--nyxian", action="store_true", help="Include the optional MDK compiler bundle")
+    local_sdk.add_options(parser)
     args = parser.parse_args()
+    try:
+        selected = local_sdk.select(args, release=True)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    if args.check_sdk:
+        with tempfile.TemporaryDirectory(prefix="sauger-sdk-") as tmp:
+            local_sdk.isolated_env(Path(tmp), selected[1], selected[0])
+        print("SDK check only. No compilation or packaging.")
+        return
     DOWNLOADS.mkdir(parents=True, exist_ok=True)
     with (CACHE / "build.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        sdk, versions = setup()
+        sdk, versions = setup(selected[0] if selected else None)
         with tempfile.TemporaryDirectory(dir=CACHE, prefix="release-") as tmp:
             stage = Path(tmp)
-            report = snapshot(stage, args.head)
+            env = local_sdk.isolated_env(stage, selected[1], sdk) if selected else None
+            report = snapshot(stage, args.head, args.nyxian)
             report.update(sdk=sdk.name, tools=versions, target="arm64-apple-ios17.0", configuration="Release")
-            cfg = generate(stage)
+            cfg = generate(stage, args.nyxian, sdk if selected else None)
+            if args.nyxian:
+                report["nyxian"] = nyxian.prepare(stage, sdk, fetch)
             prepare(stage, sdk)
             subprocess.run(["xtool", "dev", "build", "-c", "release", "--triple", report["target"]],
-                           cwd=stage, check=True)
+                           cwd=stage, env=env, check=True)
+            if selected:
+                report["selectedSDK"] = selected[2]
+                report["swiftBuildTasks"] = local_sdk.audit_build(stage, sdk, selected[2])
             package(stage, cfg, report)
 
 

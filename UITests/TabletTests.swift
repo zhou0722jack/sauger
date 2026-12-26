@@ -211,9 +211,10 @@ final class TabletTests: XCTestCase {
         let addWorktree = element("project-add-worktree-" + projectName)
         addWorktree.tap()
 
-        // Create linked worktree from main branch.
+        // Create linked worktree in detached HEAD mode (no new branch field).
         let sourceBranch = element("new-worktree-source-branch")
         XCTAssertTrue(sourceBranch.waitForExistence(timeout:15))
+        XCTAssertFalse(app.textFields["new-worktree-branch"].exists)
         let wtName = "sauger-" + String(UUID().uuidString.prefix(4)).lowercased()
         let wtNameField = element("new-worktree-name")
         wtNameField.tap()
@@ -221,11 +222,23 @@ final class TabletTests: XCTestCase {
         element("new-worktree-submit").tap()
 
         // Linked worktree is grouped under the project (not duplicated as a top-level project).
-        XCTAssertTrue(element("worktree-row-" + wtName).exists)
+        let wtRow = element("worktree-row-" + wtName)
+        XCTAssertTrue(wtRow.exists)
         XCTAssertFalse(app.descendants(matching:.any)["project-row-" + wtName].exists)
 
+        // Create a second linked worktree directly from the detached worktree.
+        addWorktree.tap()
+        XCTAssertTrue(element("new-worktree-source-branch").waitForExistence(timeout:15))
+        let wtName2 = "sauger2-" + String(UUID().uuidString.prefix(4)).lowercased()
+        let wtNameField2 = element("new-worktree-name")
+        wtNameField2.tap()
+        wtNameField2.typeText(wtName2)
+        element("new-worktree-submit").tap()
+        XCTAssertTrue(element("worktree-row-" + wtName2).exists)
+        XCTAssertFalse(app.descendants(matching:.any)["project-row-" + wtName2].exists)
+
         // Toggling worktree collapse/expand works independently of sibling worktrees.
-        let toggleWT = element("worktree-toggle-" + wtName)
+        let toggleWT = element("worktree-toggle-" + wtName2)
         toggleWT.tap()
         toggleWT.tap()
         XCTAssertTrue(element("worktree-row-" + projectName).exists)

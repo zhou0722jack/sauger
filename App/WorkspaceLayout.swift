@@ -6,6 +6,13 @@ struct WorkspaceLayout: View {
     @State private var collapsed = false
     @State private var tray = false
     @State private var tool: WorkspaceTool?
+    @State private var botPanel = false
+    @State private var botPanelTab: BotPanelTab = .items
+    @State private var botPanelInSettings = false
+    @State private var botPanelSettingsSubpage: BotPanelSettingsView.Subpage?
+    @State private var showingNewBot = false
+    @State private var showingNewGroup = false
+    @State private var activeGroupRoom: BotGroup?
     @State private var hiddenTabs = [String:Set<String>]()
     @State private var search = ""
     @Environment(\.scenePhase) private var scenePhase
@@ -38,7 +45,8 @@ struct WorkspaceLayout: View {
         return ProjectWorktreeGrouper.provisionalGroups(
             projects: app.projects,
             previous: [],
-            branches: app.branches
+            branches: app.branches,
+            cachedParents: WorkspaceModelDefaults.allCachedParentProjects()
         )
     }
 
@@ -61,19 +69,44 @@ struct WorkspaceLayout: View {
         }
     }
 
+    @ViewBuilder
+    private func botSidePanel(compact:Bool) -> some View {
+        if let bot = app.currentBot {
+            BotPanelView(
+                bot: bot,
+                session: app,
+                tab: $botPanelTab,
+                showingSettings: $botPanelInSettings,
+                settingsInitialSubpage: $botPanelSettingsSubpage,
+                compact: compact
+            ) {
+                withAnimation(.easeInOut(duration:0.18)) {
+                    botPanel = false
+                    botPanelInSettings = false
+                    botPanelSettingsSubpage = nil
+                }
+            }
+        }
+    }
+
     var body: some View {
         GeometryReader { proxy in
             let wide = proxy.size.width >= 740
             let expanded = tray && app.tab == 0
+            let botPanelWanted = botPanel && app.currentBot != nil && app.tab == 0
             let rail = max(238,min(344,proxy.size.width * 0.227))
             let inspector = max(284,min(415,proxy.size.width * 0.241))
+            let botPanelWidth = max(292,min(352,proxy.size.width * 0.275))
             let split = app.splitSession != nil
-            let browserInline = app.browserPresented && !split && wide && !expanded
+            let browserInline = app.browserPresented && !split && wide && !expanded && !botPanelWanted
             let inline = expanded && wide && (!split || proxy.size.width >= 1024)
-            let minimumChat: CGFloat = split || browserInline ? 640 : 330
+            let botPanelInline = botPanelWanted && wide && !split && !browserInline && !expanded
+            let minimumChat: CGFloat = split || browserInline ? 640 : (botPanelInline ? 290 : 330)
             let showRail = inline && (tool == nil || proxy.size.width >= rail + inspector + minimumChat)
-            let reserved = (showRail ? rail : 0) + (inline && tool != nil ? inspector : 0)
-            let width = max(220,min(318,proxy.size.width * 0.208))
+            let reserved = (showRail ? rail : 0)
+                + (inline && tool != nil ? inspector : 0)
+                + (botPanelInline ? botPanelWidth : 0)
+            let width = max(210,min(300,proxy.size.width * 0.205))
             let shown = wide && !collapsed && proxy.size.width - reserved - width >= minimumChat
             HStack(spacing:0) {
                 if shown {
@@ -84,18 +117,31 @@ struct WorkspaceLayout: View {
                     if app.tab == 0 {
                         ChatHeader(sidebar:{
                             if wide {
-                                if !shown && (expanded || split || browserInline) { app.shelf = true }
+                                if !shown && (expanded || split || browserInline || botPanelInline) { app.shelf = true }
                                 else { toggleShelf() }
                             } else { app.shelf = true }
-                        },sidebarVisible:shown,tabCount:tabs.count,trayVisible:expanded) {
+                        },sidebarVisible:shown,tabCount:tabs.count,trayVisible:expanded,toggleTray:{
                             withAnimation(.easeInOut(duration:0.18)) {
-                                if !tray { app.browserPresented = false }
+                                if !tray { app.browserPresented = false; botPanel = false }
                                 tray.toggle()
                                 if !tray { tool = nil }
                             }
-                        }
+                        },botPanelVisible:botPanelWanted,toggleBotPanel:{
+                            withAnimation(.easeInOut(duration:0.18)) {
+                                if !botPanel {
+                                    app.browserPresented = false
+                                    tray = false
+                                    tool = nil
+                                }
+                                botPanel.toggle()
+                                if !botPanel {
+                                    botPanelInSettings = false
+                                    botPanelSettingsSubpage = nil
+                                }
+                            }
+                        })
                         HStack(spacing:0) {
-                            Chat().id(app.currentID)
+                            Chat().id(app.currentID ?? app.currentBot?.id ?? "empty")
                                 .frame(minWidth:0,maxWidth:.infinity).clipped()
                             if let secondary = app.splitSession {
                                 Divider()
@@ -135,6 +181,9 @@ struct WorkspaceLayout: View {
                 if showRail {
                     Divider()
                     sideTray(compact:false).frame(width:rail).transition(.move(edge:.trailing))
+                } else if botPanelInline {
+                    Divider()
+                    botSidePanel(compact:false).frame(width:botPanelWidth).transition(.move(edge:.trailing))
                 }
             }
             .background(Color.white)
@@ -142,6 +191,14 @@ struct WorkspaceLayout: View {
                 if let tool {
                     WorkspaceInspector(tool:tool) { self.tool = nil }.id(app.folder)
                 } else { sideTray(compact:true) }
+            }
+            .sheet(isPresented:Binding(
+                get:{ botPanelWanted && !botPanelInline },
+                set:{ if !$0 { botPanel = false; botPanelInSettings = false; botPanelSettingsSubpage = nil } }
+            )) {
+                botSidePanel(compact:true)
+                    .presentationDetents([.large])
+                    .presentationDragIndicator(.visible)
             }
             .sheet(isPresented:Binding(
                 get:{ app.tab == 0 && app.browserPresented && !browserInline && !expanded },
@@ -162,6 +219,33 @@ struct WorkspaceLayout: View {
         .background(Color.white.ignoresSafeArea())
         .sheet(isPresented:$app.showBots,onDismiss:{ app.refreshBots(); app.focusedBotID = nil }) {
             BotHub(session:app)
+        }
+        .sheet(isPresented:$showingNewBot) {
+            NewBotSheet(session:app) { created in
+                openBotFromSidebar(created)
+            }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented:$showingNewGroup) {
+            NewBotGroupSheet(session:app) { room in
+                activeGroupRoom = room
+            }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(item:$activeGroupRoom,onDismiss:{ app.refreshBotGroups() }) { room in
+            BotGroupRoomSheet(session:app,room:room)
+        }
+        .onChange(of:app.currentBot?.id) { previous,current in
+            if current == nil {
+                botPanel = false
+                botPanelInSettings = false
+                botPanelSettingsSubpage = nil
+            } else if previous != current {
+                botPanelInSettings = false
+                botPanelSettingsSubpage = nil
+            }
         }
         .task(id:scenePhase) {
             guard scenePhase == .active else { return }
@@ -187,16 +271,16 @@ struct WorkspaceLayout: View {
             }
         }
         .onChange(of:app.browserPresented) { _,show in
-            if show { tray = false; tool = nil; app.shelf = false }
+            if show { tray = false; tool = nil; botPanel = false; app.shelf = false }
         }
         .onChange(of:app.splitSession?.currentID) { _,id in
-            if id != nil { tray = false; tool = nil; app.browserPresented = false }
+            if id != nil { tray = false; tool = nil; botPanel = false; app.browserPresented = false }
         }
         .onChange(of:app.scope) { _,_ in app.updateSidebar() }
         .onChange(of:app.projects.map(\.id)) { _,_ in app.updateSidebar() }
         .onChange(of:app.busy) { _,busy in if !busy { relativeClock = Date(); app.updateSidebar() } }
         .onChange(of:app.tab) { _,tab in
-            if tab != 0 { app.showControls = false; tray = false; tool = nil }
+            if tab != 0 { app.showControls = false; tray = false; tool = nil; botPanel = false }
             app.updateSidebar()
         }
         .onChange(of:app.folder) { _,folder in
@@ -239,9 +323,23 @@ struct WorkspaceLayout: View {
         return "Sauger"
     }
 
+    private func openBotFromSidebar(_ bot: BotIdentity, openSettings: Bool = false) {
+        do {
+            try app.openBot(bot)
+            if openSettings {
+                botPanelInSettings = true
+                botPanelSettingsSubpage = nil
+                botPanel = true
+            }
+        } catch {
+            app.error = error.localizedDescription
+        }
+    }
+
     private var shelf: some View {
         let groups = displayedGroups
-        let matchedBots = app.bots.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
+        let matchedBots = app.bots.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || $0.purpose.localizedCaseInsensitiveContains(search) }
+        let matchedBotGroups = app.botGroups.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
         let matchedGroups = groups.filter { matches($0) }
         let activeExclusions: [String: Set<String>] = {
             guard app.currentBot == nil, let activeFolder = app.folder?.lastPathComponent,
@@ -298,33 +396,14 @@ struct WorkspaceLayout: View {
             Divider().opacity(0.5)
             ScrollView {
                 LazyVStack(alignment:.leading,spacing:0) {
-                    if search.isEmpty || !matchedBots.isEmpty {
-                        sectionHeader(
-                            "Bots",
-                            key:"bots",
-                            addLabel:"管理 Bots",
-                            addIdentifier:"bots-manage",
-                            addDisabled:app.busy,
-                            onAdd:{ app.shelf = false; app.focusedBotID = nil; app.showBots = true }
-                        )
+                    if search.isEmpty || !matchedBots.isEmpty || !matchedBotGroups.isEmpty {
+                        botsSectionHeader
                         if !folded.contains("bots") || !search.isEmpty {
                             ForEach(matchedBots) { bot in
-                                Button { app.focusedBotID = bot.id; app.shelf = false; app.showBots = true } label: {
-                                    HStack(spacing:12) {
-                                        Text(bot.avatar).font(.title2).frame(width:30)
-                                        VStack(alignment:.leading,spacing:4) {
-                                            Text(bot.name).font(.subheadline.weight(.medium))
-                                            Text(bot.enabled ? (bot.purpose.isEmpty ? "主会话与任务" : bot.purpose) : "已暂停")
-                                                .font(.caption).foregroundStyle(muted)
-                                        }.lineLimit(1)
-                                        Spacer()
-                                        if let n = app.botNotices[bot.id], n > 0 {
-                                            Text(String(n)).font(.caption.bold()).foregroundStyle(.orange)
-                                        }
-                                        Image(systemName:"chevron.right").font(.caption2).foregroundStyle(muted)
-                                    }.padding(.horizontal,15).frame(minHeight:54).contentShape(Rectangle())
-                                        .background(app.currentBot?.id == bot.id ? surface : .clear)
-                                }.accessibilityIdentifier("bot-row-" + bot.id)
+                                sidebarBotRow(bot)
+                            }
+                            ForEach(matchedBotGroups) { room in
+                                sidebarBotGroupRow(room)
                             }
                             if !app.botIssue.isEmpty { Text(app.botIssue).foregroundStyle(.orange).font(.caption).padding(.horizontal) }
                         }
@@ -386,7 +465,7 @@ struct WorkspaceLayout: View {
                         }
                     }
 
-                    if !search.isEmpty && matchedGroups.isEmpty && matchedBots.isEmpty {
+                    if !search.isEmpty && matchedGroups.isEmpty && matchedBots.isEmpty && matchedBotGroups.isEmpty {
                         Text("没有匹配的项目或会话").foregroundStyle(muted).font(.subheadline).padding()
                     }
                 }.padding(.bottom,24)
@@ -433,6 +512,175 @@ struct WorkspaceLayout: View {
                 .environmentObject(app)
             }
         }
+    }
+
+    private var botsSectionHeader: some View {
+        HStack(spacing:0) {
+            Button { fold("bots") } label: {
+                Text("Bots").font(.system(size:15.5,weight:.semibold)).lineLimit(1)
+                    .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+            }
+            Menu {
+                Button("新建 Bot",systemImage:"sparkles") {
+                    app.shelf = false
+                    showingNewBot = true
+                }
+                .accessibilityIdentifier("bots-new-bot")
+                Button("新建群组",systemImage:"person.2") {
+                    app.shelf = false
+                    showingNewGroup = true
+                }
+                .accessibilityIdentifier("bots-new-group")
+                Divider()
+                Button("管理 Bots",systemImage:"square.grid.2x2") {
+                    app.shelf = false
+                    app.focusedBotID = nil
+                    app.showBots = true
+                }
+                .accessibilityIdentifier("bots-manage")
+            } label: {
+                Image(systemName:"plus").font(.system(size:14,weight:.medium)).frame(width:29,height:36)
+            }
+            .disabled(app.busy)
+            .accessibilityLabel("新建 Bot 或群组")
+            .accessibilityIdentifier("bots-add-menu")
+
+            Button { fold("bots") } label: {
+                Image(systemName:folded.contains("bots") ? "chevron.right" : "chevron.down")
+                    .font(.system(size:10,weight:.semibold)).frame(width:25,height:36)
+                    .contentShape(Rectangle())
+            }
+            .accessibilityLabel((folded.contains("bots") ? "展开" : "收起") + "Bots")
+            .accessibilityIdentifier("section-toggle-bots")
+        }
+        .padding(.leading,14).padding(.trailing,8).frame(height:36).padding(.top,8)
+    }
+
+    private func sidebarBotRow(_ bot: BotIdentity) -> some View {
+        let isSelected = app.currentBot?.id == bot.id
+        let isRunning = isSelected && app.busy
+        let summary = app.botSummaries[bot.id]
+        let subtitle: String = {
+            if isRunning { return app.activityPreview?.title ?? "正在回复..." }
+            if !bot.enabled { return "已暂停" }
+            if let preview = summary?.preview, !preview.isEmpty { return preview }
+            return bot.purpose.isEmpty ? "主聊天" : bot.purpose
+        }()
+        let noticeCount = app.botNotices[bot.id] ?? 0
+        return Button {
+            openBotFromSidebar(bot)
+        } label: {
+            HStack(spacing:11) {
+                ZStack(alignment:.bottomTrailing) {
+                    BotAvatarView(avatar:bot.avatar,colorHex:bot.avatarColor,size:36,circular:true)
+                    if isRunning {
+                        ProgressView().controlSize(.mini).tint(.orange)
+                            .scaleEffect(0.75)
+                            .frame(width:14,height:14)
+                            .background(Color.white,in:Circle())
+                            .offset(x:2,y:2)
+                    }
+                }
+                VStack(alignment:.leading,spacing:3) {
+                    Text(verbatim:bot.name)
+                        .font(.system(size:14.5,weight:.semibold))
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                    Text(verbatim:subtitle)
+                        .font(.system(size:12.5))
+                        .foregroundStyle(isRunning ? Color.orange : muted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength:4)
+                VStack(alignment:.trailing,spacing:3) {
+                    HStack(spacing:4) {
+                        if noticeCount > 0 {
+                            Text(String(noticeCount))
+                                .font(.system(size:10.5,weight:.bold))
+                                .monospacedDigit()
+                                .foregroundStyle(.white)
+                                .padding(.horizontal,5)
+                                .padding(.vertical,1)
+                                .background(Color.orange,in:Capsule())
+                        }
+                        Image(systemName:"chevron.right")
+                            .font(.system(size:10,weight:.semibold))
+                            .foregroundStyle(muted.opacity(0.65))
+                    }
+                    if let modified = summary?.latestModified {
+                        Text(verbatim:SidebarRelativeTime.format(modified,relativeTo:relativeClock))
+                            .font(.system(size:11))
+                            .foregroundStyle(muted)
+                            .fixedSize()
+                    }
+                }
+            }
+            .padding(.horizontal,14)
+            .padding(.vertical,9)
+            .frame(minHeight:56)
+            .contentShape(Rectangle())
+            .background(
+                isSelected ? Color(white:0.935) : Color.clear,
+                in: RoundedRectangle(cornerRadius:11,style:.continuous)
+            )
+            .padding(.horizontal,6)
+        }
+        .disabled(app.busy && !isSelected)
+        .accessibilityIdentifier("bot-row-" + bot.id)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .contextMenu {
+            Button("打开主聊天",systemImage:"bubble.left") { openBotFromSidebar(bot) }
+                .disabled(app.busy && !isSelected)
+            Button("Bot 设置",systemImage:"gearshape") { openBotFromSidebar(bot,openSettings:true) }
+                .disabled(app.busy && !isSelected)
+            Button("在 Bot 中心管理",systemImage:"square.grid.2x2") {
+                app.shelf = false
+                app.focusedBotID = bot.id
+                app.showBots = true
+            }
+            .disabled(app.busy)
+        }
+    }
+
+    private func sidebarBotGroupRow(_ room: BotGroup) -> some View {
+        let members = app.bots.filter { room.members.contains($0.id) }
+        return Button {
+            app.shelf = false
+            activeGroupRoom = room
+        } label: {
+            HStack(spacing:11) {
+                BotGroupAvatarView(avatar:room.avatar,members:members,size:36)
+                VStack(alignment:.leading,spacing:3) {
+                    Text(verbatim:room.name)
+                        .font(.system(size:14.5,weight:.semibold))
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                    Text(verbatim:room.turns.last?.text ?? "\(room.members.count) 位 Bot 群聊")
+                        .font(.system(size:12.5))
+                        .foregroundStyle(muted)
+                        .lineLimit(1)
+                }
+                Spacer(minLength:4)
+                VStack(alignment:.trailing,spacing:3) {
+                    Image(systemName:"chevron.right")
+                        .font(.system(size:10,weight:.semibold))
+                        .foregroundStyle(muted.opacity(0.65))
+                    if let sent = room.turns.last?.sent {
+                        Text(verbatim:SidebarRelativeTime.format(sent,relativeTo:relativeClock))
+                            .font(.system(size:11))
+                            .foregroundStyle(muted)
+                            .fixedSize()
+                    }
+                }
+            }
+            .padding(.horizontal,14)
+            .padding(.vertical,9)
+            .frame(minHeight:56)
+            .contentShape(Rectangle())
+            .padding(.horizontal,6)
+        }
+        .disabled(app.busy)
+        .accessibilityIdentifier("bot-group-row-" + room.id)
     }
 
     private func sectionHeader(
@@ -659,7 +907,7 @@ struct WorkspaceLayout: View {
                 .disabled(!isActiveWorktree && app.busy)
                 .accessibilityIdentifier("worktree-row-" + worktree.folderID)
                 .accessibilityLabel(worktree.isMain ? "\(group.id) 主工作树 \(worktree.displayName)" : "\(group.id) 工作树 \(worktree.displayName)")
-                .accessibilityValue(branchName ?? (worktree.detached ? "分离 HEAD" : "本地目录"))
+                .accessibilityValue(branchName ?? (worktree.detached ? "分离 HEAD" : (worktree.isRepository ? "Git 工作树" : "本地目录")))
                 .accessibilityAddTraits(isActiveWorktree ? .isSelected : [])
 
                 Button {
@@ -685,13 +933,15 @@ struct WorkspaceLayout: View {
                 highlightWorktreeCard ? Color(white:0.935) : Color.clear,
                 in: RoundedRectangle(cornerRadius:11,style:.continuous)
             )
-            .padding(.horizontal,10)
+            .padding(.leading,24)
+            .padding(.trailing,10)
 
             if isExpanded {
                 if search.isEmpty {
                     let excludedListed = excludedActive.union(rows.map(\.id))
                     if let unlistedSummary = chatStatus.groupSummary(project:worktree.folderID,excludingChatIDs:excludedListed) {
                         GroupStatusActivityRow(summary:unlistedSummary)
+                            .padding(.leading,24)
                             .accessibilityElement(children:.ignore)
                             .accessibilityIdentifier("group-unlisted-" + worktree.folderID)
                             .accessibilityLabel("\(worktree.displayName) 后台会话")
@@ -723,7 +973,7 @@ struct WorkspaceLayout: View {
                         .frame(minHeight:32)
                         .contentShape(Rectangle())
                     }
-                    .padding(.leading,16).padding(.trailing,10)
+                    .padding(.leading,38).padding(.trailing,10)
                     .disabled(app.busy || hasRunning)
                     .accessibilityHint(hasRunning ? "会话正在运行，完成后可打开" : "打开会话")
                 } else {
@@ -950,7 +1200,7 @@ private struct ConversationRow: View {
                 in: RoundedRectangle(cornerRadius:9,style:.continuous)
             )
         }
-        .padding(.leading,16)
+        .padding(.leading,38)
         .padding(.trailing,10)
         .accessibilityIdentifier("thread-\(item.id)")
         .accessibilityAddTraits(selected ? .isSelected : [])

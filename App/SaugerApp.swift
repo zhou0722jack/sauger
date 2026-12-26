@@ -85,33 +85,62 @@ struct Project: View {
                 } footer: {
                     Text("文件 → 我的 \(UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone") → Sauger → 项目\n把已有项目文件夹复制到这里，再返回应用即可打开。")
                 }
-                Section("我的项目 · \(app.projects.count)") {
-                    if app.projects.isEmpty {
+                Section("我的项目 · \(app.projectGroups.isEmpty ? app.projects.count : app.projectGroups.count)") {
+                    let groups = app.projectGroups.isEmpty && !app.projects.isEmpty
+                        ? ProjectWorktreeGrouper.provisionalGroups(
+                            projects: app.projects,
+                            previous: [],
+                            branches: app.branches,
+                            cachedParents: WorkspaceModelDefaults.allCachedParentProjects()
+                        )
+                        : app.projectGroups
+                    if groups.isEmpty {
                         Text("还没有项目。新建项目将创建 main 分支和 README.md。")
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
-                    ForEach(app.projects) { project in
-                        let parentID = app.parentProjectID(for: project.id)
-                        let isLinkedWorktree = parentID != project.id
-                        let branchName = app.branches[project.id]
+                    ForEach(groups) { group in
+                        let main = group.mainProject
+                        let mainBranch = group.mainWorktree.actualBranch ?? app.branches[main.id]
                         Button {
-                            do { try app.select(project.id) }
+                            do { try app.select(main.id) }
                             catch { app.error = error.localizedDescription }
                         } label: {
                             HStack(spacing:14) {
-                                Image(systemName:project.isRepository ? "arrow.triangle.branch" : "folder")
+                                ProjectMonogramBadge(name: group.id)
                                     .frame(width:32,height:36)
                                 VStack(alignment:.leading,spacing:4) {
-                                    Text(project.id).font(.headline).foregroundStyle(.primary)
-                                    Text(isLinkedWorktree
-                                         ? "工作树 · 所属 \(parentID)" + (branchName.map { " · \($0)" } ?? "")
-                                         : (project.isRepository ? ("Git 仓库" + (branchName.map { " · \($0)" } ?? "")) : "本地目录"))
+                                    Text(main.id).font(.headline).foregroundStyle(.primary)
+                                    Text(main.isRepository
+                                         ? ("Git 仓库" + (mainBranch.map { " · \($0)" } ?? (group.mainWorktree.detached ? " · 分离 HEAD" : "")))
+                                         : "本地目录")
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                if project.url == app.folder { Image(systemName:"checkmark.circle.fill") }
+                                if main.url == app.folder { Image(systemName:"checkmark.circle.fill") }
                             }
                         }.disabled(app.busy)
+                        ForEach(group.worktrees.dropFirst()) { wt in
+                            let wtBranch = wt.actualBranch ?? app.branches[wt.folderID]
+                            Button {
+                                do { try app.select(wt.folderID) }
+                                catch { app.error = error.localizedDescription }
+                            } label: {
+                                HStack(spacing:12) {
+                                    Image(systemName:"arrow.triangle.branch")
+                                        .font(.subheadline)
+                                        .foregroundStyle(muted)
+                                        .frame(width:24,height:32)
+                                    VStack(alignment:.leading,spacing:3) {
+                                        Text(wt.folderID).font(.subheadline.weight(.medium)).foregroundStyle(.primary)
+                                        Text("工作树 · " + (wtBranch ?? (wt.detached ? "分离 HEAD" : "已关联")))
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if wt.url == app.folder { Image(systemName:"checkmark.circle.fill") }
+                                }
+                                .padding(.leading,18)
+                            }.disabled(app.busy)
+                        }
                     }
                 }
                 if let folder = app.folder {
@@ -727,7 +756,7 @@ struct SettingsPage: View {
                 SettingsNavRowContent(
                     icon: "wrench.and.screwdriver",
                     title: "开发工具链",
-                    subtitle: "按需管理 Swift、Objective-C 与 Rust 离线环境",
+                    subtitle: "管理 iPhoneOS SDK 26.5 与 Swift、OC、Rust 离线环境",
                     showsChevron: true
                 )
             }

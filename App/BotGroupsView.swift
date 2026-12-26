@@ -25,13 +25,17 @@ struct BotGroupsView: View {
                 } header: { Text(session.folder?.lastPathComponent ?? "") }
                 footer: { Text("群聊按项目和中转站保存。使用 @ 指定回复者，不指定则由所有已启用成员回答。") }
                 ForEach(groups) { room in
+                    let roomMembers = bots.filter { room.members.contains($0.id) }
                     NavigationLink {
-                        BotRoom(session:session,room:room,bots:bots,store:store)
+                        BotGroupRoomView(session:session,room:room,bots:bots,store:store)
                     } label: {
-                        VStack(alignment:.leading,spacing:5) {
-                            Text(room.name).font(.headline)
-                            Text(room.turns.last?.text ?? "尚无消息").lineLimit(1)
-                            Text("\(room.members.count) 位成员 · \(room.turns.count) 轮对话").font(.caption)
+                        HStack(spacing:12) {
+                            BotGroupAvatarView(avatar:room.avatar,members:roomMembers,size:40)
+                            VStack(alignment:.leading,spacing:4) {
+                                Text(room.name).font(.headline)
+                                Text(room.turns.last?.text ?? "尚无消息").font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                                Text("\(room.members.count) 位成员 · \(room.turns.count) 轮对话").font(.caption).foregroundStyle(.secondary)
+                            }
                         }
                     }
                     .swipeActions { Button("删除",role:.destructive) { deleting = room } }
@@ -46,15 +50,13 @@ struct BotGroupsView: View {
         .onAppear { reload() }
         .onChange(of:session.scope) { _,_ in reload() }
         .sheet(isPresented:$creating) {
-            if let store {
-                GroupEditor(store:store,bots:bots,previous:nil) { _ in reload() }
-            }
+            NewBotGroupSheet(session:session) { _ in reload() }
         }
         .alert("删除这组对话？",isPresented:Binding(get:{deleting != nil},set:{if !$0 { deleting = nil }}),
                presenting:deleting) { room in
             Button("取消",role:.cancel) {}
             Button("删除",role:.destructive) {
-                do { try store?.remove(room); reload() }
+                do { try store?.remove(room); session.refreshBotGroups(); reload() }
                 catch { problem = error.localizedDescription }
             }
         } message: { room in Text("删除“\(room.name)”和群聊记录，保留所有 Bot。") }
@@ -96,8 +98,9 @@ private struct GroupEditor: View {
                             if members.contains(bot.id) { members.remove(bot.id) }
                             else { members.insert(bot.id) }
                         } label: {
-                            HStack {
-                                Text(bot.avatar + " " + bot.name)
+                            HStack(spacing:10) {
+                                BotAvatarView(avatar:bot.avatar,colorHex:bot.avatarColor,size:30,circular:true)
+                                Text(verbatim:bot.name)
                                 if !bot.enabled { Text("已暂停").foregroundStyle(.secondary) }
                                 Spacer()
                                 Image(systemName:members.contains(bot.id) ? "checkmark.circle.fill" : "circle")
@@ -132,7 +135,43 @@ private struct GroupEditor: View {
 }
 
 @MainActor
-private struct BotRoom: View {
+struct BotGroupRoomSheet: View {
+    @ObservedObject var session: Session
+    let room: BotGroup
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            if let folder = session.folder, !session.endpoint.isEmpty {
+                BotGroupRoomView(
+                    session: session,
+                    room: room,
+                    bots: session.bots,
+                    store: BotGroups(project: folder.lastPathComponent, endpoint: session.endpoint)
+                )
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { dismiss() }
+                            .disabled(session.busy)
+                            .accessibilityIdentifier("bot-group-room-close")
+                    }
+                }
+            } else {
+                ContentUnavailableView("请先选择项目和模型接口", systemImage: "person.2")
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("关闭") { dismiss() }
+                        }
+                    }
+            }
+        }
+        .tint(Color(white: 0.09))
+        .preferredColorScheme(.light)
+    }
+}
+
+@MainActor
+struct BotGroupRoomView: View {
     @ObservedObject var session: Session
     @State var room: BotGroup
     let bots: [BotIdentity]
@@ -158,7 +197,11 @@ private struct BotRoom: View {
                     Text(verbatim:turn.text).font(.body.weight(.medium)).textSelection(.enabled)
                     ForEach(turn.replies) { reply in
                         VStack(alignment:.leading,spacing:6) {
-                            Text(reply.avatar + " " + reply.name).font(.subheadline.bold())
+                            HStack(spacing:8) {
+                                let memberColor = bots.first(where: { $0.id == reply.id })?.avatarColor
+                                BotAvatarView(avatar:reply.avatar,colorHex:memberColor,size:22,circular:true)
+                                Text(verbatim:reply.name).font(.subheadline.bold())
+                            }
                             switch reply.status {
                             case .answered: Text(verbatim:reply.text).textSelection(.enabled)
                             case .pending: ProgressView("等待回复")
@@ -178,7 +221,10 @@ private struct BotRoom: View {
                 .disabled(session.busy)
         }
         .sheet(isPresented:$editing) {
-            GroupEditor(store:store,bots:bots,previous:room) { room = $0 }
+            GroupEditor(store:store,bots:bots,previous:room) { updated in
+                room = updated
+                session.refreshBotGroups()
+            }
         }
         .safeAreaInset(edge:.bottom) { composer }
         .navigationBarBackButtonHidden(sending)
@@ -194,7 +240,7 @@ private struct BotRoom: View {
             HStack(alignment:.bottom) {
                 Menu {
                     ForEach(bots.filter { room.members.contains($0.id) }) { bot in
-                        Button(bot.avatar + " " + bot.name) {
+                        Button(BotAvatar.plainPrefix(bot.avatar) + bot.name) {
                             if !draft.isEmpty && draft.last?.isWhitespace != true { draft += " " }
                             draft += "@" + bot.name + " "
                         }.disabled(!bot.enabled)

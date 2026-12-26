@@ -187,7 +187,7 @@ struct BotHub: View {
         } catch { issue = error.localizedDescription }
     }
 
-    private func create() { draft = BotIdentity(name:"") }
+    private func create() { draft = BotIdentity(name:"",avatar:BotAvatar.randomMascot(),avatarColor:BotAvatar.defaultColorHex) }
 }
 
 private struct BotHubCounts: Sendable {
@@ -213,9 +213,7 @@ private struct BotHubRow: View {
     let counts: BotHubCounts?
     var body: some View {
         HStack(spacing:12) {
-            Text(verbatim:bot.avatar).font(.system(size:27))
-                .frame(width:44,height:44).background(Color.black.opacity(0.045),in:Circle())
-                .accessibilityHidden(true)
+            BotAvatarView(avatar:bot.avatar,colorHex:bot.avatarColor,size:44,circular:true)
             VStack(alignment:.leading,spacing:4) {
                 HStack {
                     Text(verbatim:bot.name).font(.body.weight(.medium)).lineLimit(1)
@@ -249,8 +247,7 @@ private struct BotHomeDashboard: View {
             Section {
                 HStack(alignment:.top,spacing:14) {
                     Button(action:edit) {
-                        Text(verbatim:bot.avatar).font(.system(size:38))
-                            .frame(width:60,height:60).background(Color.black.opacity(0.04),in:Circle())
+                        BotAvatarView(avatar:bot.avatar,colorHex:bot.avatarColor,size:60,circular:false)
                     }.buttonStyle(.plain).disabled(session.busy).accessibilityLabel("编辑头像和职责")
                     VStack(alignment:.leading,spacing:6) {
                         Text(verbatim:bot.name).font(.title3.weight(.semibold))

@@ -39,6 +39,19 @@ enum GitOperations {
         return try body()
     }
 
+    static func withWaitingLock<T>(timeout: TimeInterval = 2.0, _ body: () throws -> T) throws -> T {
+        let deadline = Date().addingTimeInterval(max(0.05, timeout))
+        while !gate.try() {
+            try Task.checkCancellation()
+            if Date() >= deadline {
+                throw Failure("另一个 Git 操作正在进行，请稍后再试")
+            }
+            Thread.sleep(forTimeInterval: 0.015)
+        }
+        defer { gate.unlock() }
+        return try body()
+    }
+
     static func run(_ root: URL, _ op: String, _ arg: String = "", author: GitAuthor = GitAuthor()) throws -> String {
         guard ["state","current","branches","create","switch","delete","track","conflicts",
                "stash-list","stash-save","stash-pop","stash-apply","stash-drop",

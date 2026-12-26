@@ -1,6 +1,5 @@
 import Security
 import SwiftUI
-import SafariServices
 import UIKit
 
 @MainActor
@@ -67,22 +66,127 @@ enum GitHubAccount {
     }
 }
 
+/// Coordinates device-flow polling cleanly across external system browser switches.
+/// Pauses polling while backgrounded and wakes immediately upon returning to foreground.
+@MainActor
+private final class GitHubAuthLifecycle: ObservableObject {
+    private var isActive = true
+    private var activeWaiters = [UUID: CheckedContinuation<Void, Error>]()
+    private var sleepWaiters = [UUID: CheckedContinuation<Void, Error>]()
+    private var backgroundTaskID: UIBackgroundTaskIdentifier = .invalid
+
+    func setActive(_ active: Bool) {
+        let becameActive = !isActive && active
+        isActive = active
+        if active {
+            let waiters = activeWaiters
+            activeWaiters.removeAll()
+            for waiter in waiters.values { waiter.resume() }
+            if becameActive {
+                let sleepers = sleepWaiters
+                sleepWaiters.removeAll()
+                for sleeper in sleepers.values { sleeper.resume() }
+            }
+        }
+    }
+
+    func beginBackgroundGrace() {
+        endBackgroundGrace()
+        backgroundTaskID = UIApplication.shared.beginBackgroundTask(withName: "Sauger.GitHubDeviceAuth") { [weak self] in
+            Task { @MainActor in self?.endBackgroundGrace() }
+        }
+    }
+
+    func endBackgroundGrace() {
+        guard backgroundTaskID != .invalid else { return }
+        let id = backgroundTaskID
+        backgroundTaskID = .invalid
+        UIApplication.shared.endBackgroundTask(id)
+    }
+
+    func cancelAll() {
+        endBackgroundGrace()
+        let active = activeWaiters
+        activeWaiters.removeAll()
+        for waiter in active.values { waiter.resume(throwing: CancellationError()) }
+        let sleepers = sleepWaiters
+        sleepWaiters.removeAll()
+        for sleeper in sleepers.values { sleeper.resume(throwing: CancellationError()) }
+    }
+
+    func waitUntilActive() async throws {
+        try Task.checkCancellation()
+        guard !isActive else { return }
+        let token = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if isActive {
+                    continuation.resume()
+                } else {
+                    activeWaiters[token] = continuation
+                }
+            }
+        } onCancel: {
+            Task { @MainActor in
+                if let waiter = self.activeWaiters.removeValue(forKey: token) {
+                    waiter.resume(throwing: CancellationError())
+                }
+            }
+        }
+    }
+
+    func sleepOrWakeOnForeground(seconds: Int) async throws {
+        try Task.checkCancellation()
+        let token = UUID()
+        let timer = Task { @MainActor [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(seconds))
+                if let waiter = self?.sleepWaiters.removeValue(forKey: token) {
+                    waiter.resume()
+                }
+            } catch {
+                if let waiter = self?.sleepWaiters.removeValue(forKey: token) {
+                    waiter.resume(throwing: CancellationError())
+                }
+            }
+        }
+        defer { timer.cancel() }
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                sleepWaiters[token] = continuation
+            }
+        } onCancel: {
+            timer.cancel()
+            Task { @MainActor in
+                if let waiter = self.sleepWaiters.removeValue(forKey: token) {
+                    waiter.resume(throwing: CancellationError())
+                }
+            }
+        }
+    }
+}
+
 struct GitHubAccountView: View {
+    @Environment(\.openURL) private var openURL
+    @Environment(\.scenePhase) private var scenePhase
+    @StateObject private var lifecycle = GitHubAuthLifecycle()
+
     @State private var login: String?
     @State private var candidate = ""
     @State private var problem: String?
-    @State private var task: Task<Void,Never>?
+    @State private var browserLaunchNotice: String?
+    @State private var copiedFeedback = false
+    @State private var task: Task<Void, Never>?
     @State private var attempt = UUID()
     @State private var challenge: GitHubDeviceFlow.Challenge?
-    @State private var browser = false
     @State private var progress = ""
     @State private var privateRepos = false
     @State private var workflows = false
     @State private var manual = false
-    @State private var customID = UserDefaults.standard.string(forKey:"github.oauth.publicClientID") ?? ""
+    @State private var customID = UserDefaults.standard.string(forKey: "github.oauth.publicClientID") ?? ""
 
     private var builtInID: String {
-        let value = Bundle.main.object(forInfoDictionaryKey:"SaugerGitHubClientID") as? String ?? ""
+        let value = Bundle.main.object(forInfoDictionaryKey: "SaugerGitHubClientID") as? String ?? ""
         return value.hasPrefix("$(") ? "" : value
     }
 
@@ -110,6 +214,7 @@ struct GitHubAccountView: View {
                             login = nil
                             candidate = ""
                             problem = nil
+                            browserLaunchNotice = nil
                         } catch { problem = error.localizedDescription }
                     }
                     .disabled(task != nil)
@@ -129,13 +234,43 @@ struct GitHubAccountView: View {
                         Text(progress).font(.footnote).foregroundStyle(muted)
                     }
                     if let challenge {
-                        Text(challenge.userCode).font(.title.monospaced().bold()).textSelection(.enabled)
-                        Button("复制验证码并打开 GitHub") { present(challenge) }
-                        Text("验证码有效至 \(challenge.expiresAt.formatted(date: .omitted, time: .standard))")
-                            .font(.caption)
-                            .foregroundStyle(muted)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 8) {
+                                Text(challenge.userCode)
+                                    .font(.title.monospaced().bold())
+                                    .textSelection(.enabled)
+                                    .accessibilityIdentifier("github-device-code")
+                                Spacer(minLength: 8)
+                                if copiedFeedback {
+                                    SettingsBadge(text: "已复制", tone: .positive)
+                                }
+                            }
+                            Text("验证码有效至 \(challenge.expiresAt.formatted(date: .omitted, time: .standard))")
+                                .font(.caption)
+                                .foregroundStyle(muted)
+                        }
+                        .padding(.vertical, 2)
+
+                        Button {
+                            openExternalAuthorization(challenge)
+                        } label: {
+                            Label("复制验证码并在系统浏览器打开 GitHub", systemImage: "arrow.up.right.square")
+                        }
+                        .accessibilityIdentifier("github-open-external")
+
+                        Button {
+                            copyCode(challenge)
+                        } label: {
+                            Label("仅复制验证码", systemImage: "doc.on.doc")
+                        }
+                        .accessibilityIdentifier("github-copy-code")
+
+                        if let browserLaunchNotice {
+                            SettingsNotice(tone: .warning, text: browserLaunchNotice)
+                        }
                     }
                     Button("取消登录", role: .cancel) { cancel() }
+                        .accessibilityIdentifier("github-cancel-login")
                 } else {
                     if builtInID.isEmpty {
                         TextField("OAuth App Client ID", text: $customID)
@@ -166,7 +301,7 @@ struct GitHubAccountView: View {
             } header: {
                 Text("网页授权")
             } footer: {
-                Text("会复制一次性验证码并打开 GitHub 官方授权页。默认申请公开仓库读写权限，已启用的 Agent 可直接执行仓库操作。")
+                Text("会复制一次性验证码并调用系统外部浏览器打开 GitHub 官方授权页（github.com/login/device）。完成授权后返回 Sauger 即可自动继续登录。")
             }
             Section {
                 DisclosureGroup("使用个人访问令牌 (PAT)", isExpanded: $manual) {
@@ -194,61 +329,86 @@ struct GitHubAccountView: View {
         .navigationTitle("GitHub 账号")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            lifecycle.setActive(scenePhase == .active)
             do { login = try GitHubAccount.login() }
             catch { problem = error.localizedDescription }
         }
-        .sheet(isPresented:$browser) {
-            if let challenge {
-                VStack(spacing:0) {
-                    HStack {
-                        Text(challenge.userCode).font(.headline.monospaced())
-                        Spacer()
-                        Button("复制验证码") { copyCode(challenge) }
-                        Button("返回") { browser = false }
-                    }.padding()
-                    GitHubAuthorizationPage().ignoresSafeArea(edges:.bottom)
+        .onChange(of: scenePhase) { _, phase in
+            lifecycle.setActive(phase == .active)
+            if phase != .active, task != nil, challenge != nil {
+                lifecycle.beginBackgroundGrace()
+            } else if phase == .active {
+                lifecycle.endBackgroundGrace()
+                if task != nil && challenge != nil {
+                    progress = "已返回应用，正在确认 GitHub 授权…"
                 }
             }
         }
         .onDisappear { cancel() }
     }
 
-    private func copyCode(_ value:GitHubDeviceFlow.Challenge) {
-        UIPasteboard.general.setItems([["public.utf8-plain-text":value.userCode]],
-            options:[.localOnly:true,.expirationDate:value.expiresAt])
+    private func copyCode(_ value: GitHubDeviceFlow.Challenge) {
+        UIPasteboard.general.setItems([["public.utf8-plain-text": value.userCode]],
+            options: [.localOnly: true, .expirationDate: value.expiresAt])
+        copiedFeedback = true
     }
 
-    private func present(_ value:GitHubDeviceFlow.Challenge) {
+    private func openExternalAuthorization(_ value: GitHubDeviceFlow.Challenge) {
         copyCode(value)
-        browser = true
+        browserLaunchNotice = nil
+        lifecycle.beginBackgroundGrace()
+        openURL(GitHubDeviceFlow.verificationURL) { accepted in
+            Task { @MainActor in
+                if !accepted {
+                    lifecycle.endBackgroundGrace()
+                    browserLaunchNotice = "无法自动打开系统浏览器，请手动复制上方验证码并在系统浏览器访问 \(GitHubDeviceFlow.verificationURL.absoluteString)。"
+                }
+            }
+        }
     }
 
     private func signInWithBrowser() {
         start("正在获取验证码…") {
-            let flow = try GitHubDeviceFlow(clientID:builtInID.isEmpty ? customID : builtInID)
-            let value = try await flow.start(privateRepos:privateRepos,workflows:workflows)
+            let flow = try GitHubDeviceFlow(
+                clientID: builtInID.isEmpty ? customID : builtInID,
+                wait: { seconds in
+                    try await lifecycle.sleepOrWakeOnForeground(seconds: seconds)
+                },
+                waitUntilActive: {
+                    try await lifecycle.waitUntilActive()
+                }
+            )
+            let value = try await flow.start(privateRepos: privateRepos, workflows: workflows)
             try Task.checkCancellation()
-            if builtInID.isEmpty { UserDefaults.standard.set(customID,forKey:"github.oauth.publicClientID") }
+            if builtInID.isEmpty { UserDefaults.standard.set(customID, forKey: "github.oauth.publicClientID") }
             challenge = value
-            progress = "正在等待 GitHub 授权…"
-            present(value)
+            progress = "请在系统浏览器中粘贴验证码并完成授权，完成后返回 Sauger…"
+            openExternalAuthorization(value)
             let grant = try await flow.authorize(value)
             try Task.checkCancellation()
             progress = "正在验证账号…"
-            return try await GitHubAccount.signIn(grant.token,expiresAt:grant.expiresAt)
+            return try await GitHubAccount.signIn(grant.token, expiresAt: grant.expiresAt)
         }
     }
 
-    private func start(_ text:String,operation:@escaping @MainActor () async throws -> String) {
+    private func start(_ text: String, operation: @escaping @MainActor () async throws -> String) {
         guard task == nil else { return }
         problem = nil
+        browserLaunchNotice = nil
+        copiedFeedback = false
         progress = text
         candidate = ""
         let id = UUID()
         attempt = id
         task = Task { @MainActor in
             defer {
-                if id == attempt { task = nil; browser = false; challenge = nil }
+                if id == attempt {
+                    task = nil
+                    challenge = nil
+                    copiedFeedback = false
+                    browserLaunchNotice = nil
+                    lifecycle.endBackgroundGrace()
+                }
             }
             do {
                 let account = try await operation()
@@ -262,16 +422,10 @@ struct GitHubAccountView: View {
         attempt = UUID()
         task?.cancel()
         task = nil
-        browser = false
         challenge = nil
+        copiedFeedback = false
+        browserLaunchNotice = nil
         candidate = ""
+        lifecycle.cancelAll()
     }
-}
-
-private struct GitHubAuthorizationPage: UIViewControllerRepresentable {
-    func makeUIViewController(context:Context) -> SFSafariViewController {
-        SFSafariViewController(url:GitHubDeviceFlow.verificationURL)
-    }
-
-    func updateUIViewController(_ controller:SFSafariViewController, context:Context) {}
 }

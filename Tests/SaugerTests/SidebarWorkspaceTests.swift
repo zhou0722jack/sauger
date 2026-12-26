@@ -175,6 +175,61 @@ final class SidebarWorkspaceTests: XCTestCase {
         XCTAssertEqual(Set(strictGroups.map(\.id)), Set(["alpha", "beta", "foreign-wt", "spoofed-wt"]))
     }
 
+    func testGroupingWithRealVerifyMetadataAndLibgit2AbsoluteCommondirAndColdRestartProvisionalCache() throws {
+        let store = try ProjectStore(documents: baseDir)
+        let main = try makeGitDir(store, name: "1", branch: "main")
+        let independent = try makeGitDir(store, name: "standalone", branch: "main")
+        let (proton, protonAdmin) = try makeLinkedWorktreeStub(
+            store, main: main, folderName: "Proton", adminName: "sauger-proton-a1b2c3d4e5f6"
+        )
+        // Simulate libgit2 1.9.8 metadata format on iOS (absolute commondir with trailing slash + trailing slash in .git).
+        let commonDir = main.url.appendingPathComponent(".git", isDirectory: true)
+        try "gitdir: \(protonAdmin.path)/\n".write(
+            to: proton.url.appendingPathComponent(".git"), atomically: true, encoding: .utf8
+        )
+        try "\(commonDir.path)/\n".write(
+            to: protonAdmin.appendingPathComponent("commondir"), atomically: true, encoding: .utf8
+        )
+        try "\(proton.url.appendingPathComponent(".git").path)\n".write(
+            to: protonAdmin.appendingPathComponent("gitdir"), atomically: true, encoding: .utf8
+        )
+
+        let projects = try store.projects()
+        let entry = GitWorktrees.Entry(
+            name: "sauger-proton-a1b2c3d4e5f6", folderName: "Proton", branch: nil,
+            detached: true, headSHA: shaA, locked: false, valid: true,
+            appCreated: true, isSiblingProject: true, clean: true, url: proton.url
+        )
+        let listFn: @Sendable (URL, URL) throws -> [GitWorktrees.Entry] = { repo, _ in
+            repo.lastPathComponent == "1" ? [entry] : []
+        }
+        let probe = ProjectWorktreeGrouper.Probe(
+            listWorktrees: listFn,
+            validateMetadata: { url in try GitWorktrees.verifyMetadata(url, listWorktrees: listFn) },
+            readBranch: { url in
+                url.lastPathComponent == "Proton" ? (nil, true) : ("main", false)
+            }
+        )
+
+        let groups = ProjectWorktreeGrouper.group(projects: projects, projectsRoot: store.root, probe: probe)
+        XCTAssertEqual(groups.map(\.id), ["1", "standalone"])
+        let group1 = try XCTUnwrap(groups.first { $0.id == "1" })
+        XCTAssertEqual(group1.worktrees.map(\.folderID), ["1", "Proton"])
+        XCTAssertTrue(group1.worktree(folderID: "Proton")?.detached == true)
+        XCTAssertNil(group1.worktree(folderID: "Proton")?.actualBranch)
+
+        // Cold restart provisional grouping uses cached parent ONLY for linked `.git` files,
+        // and NEVER merges an independent `.git` directory even if stale cache points to another project.
+        WorkspaceModelDefaults.updateParentCache(from: groups, defaults: prefs)
+        WorkspaceModelDefaults.setCachedParentProject("1", for: independent.id, defaults: prefs)
+        let cached = WorkspaceModelDefaults.allCachedParentProjects(defaults: prefs)
+        let coldProvisional = ProjectWorktreeGrouper.provisionalGroups(
+            projects: projects, previous: [], branches: ["1": "main", "standalone": "main"], cachedParents: cached
+        )
+        XCTAssertEqual(coldProvisional.map(\.id), ["1", "standalone"])
+        XCTAssertEqual(coldProvisional.first { $0.id == "1" }?.worktrees.map(\.folderID), ["1", "Proton"])
+    }
+
     // MARK: - 2. Project Creation & Initial README Commit Safety
 
     func testProjectCreationUnbornVsValidatedInitialReadmeCommit() async throws {
@@ -320,8 +375,8 @@ final class SidebarWorkspaceTests: XCTestCase {
             var repo: URL?
             var root: URL?
             var folder: String?
-            var branch: String?
-            var baseBranch: String?
+            var branch: String? = "sentinel"
+            var baseSpec: String?
         }
         let captured = CaptureBox()
 
@@ -336,7 +391,7 @@ final class SidebarWorkspaceTests: XCTestCase {
             localBranches: { _ in ["main", "feat/sauger"] },
             hasUncommittedChanges: { _ in true },
             baseOID: { _, _, base in
-                XCTAssertEqual(base, "feat/sauger")
+                XCTAssertEqual(base, self.shaB)
                 return self.shaB
             },
             createWorktree: { repo, root, folder, branch, base in
@@ -344,11 +399,12 @@ final class SidebarWorkspaceTests: XCTestCase {
                 captured.root = root
                 captured.folder = folder
                 captured.branch = branch
-                captured.baseBranch = base
+                captured.baseSpec = base
                 return GitWorktrees.Created(
                     name: "sauger-next-1234",
                     folderName: folder,
                     branch: branch,
+                    detached: branch == nil,
                     baseSHA: self.shaB,
                     url: root.appendingPathComponent(folder, isDirectory: true)
                 )
@@ -357,26 +413,100 @@ final class SidebarWorkspaceTests: XCTestCase {
         )
 
         let inspection = WorktreeWorkflow.inspect(group: group, source: saugerNode, projectsRoot: store.root, ops: ops)
-        XCTAssertEqual(inspection.readiness, .ready(branch: "feat/sauger", headSHA: shaB, hasUncommittedChanges: true))
+        XCTAssertEqual(
+            inspection.readiness,
+            .ready(branch: "feat/sauger", headSHA: shaB, detached: false, hasUncommittedChanges: true)
+        )
 
         let created = try WorktreeWorkflow.create(
             group: group,
             source: saugerNode,
             projectsRoot: store.root,
             folderInput: "sauger-next",
-            branchInput: "",
             ops: ops
         )
         XCTAssertEqual(captured.repo, agent.url)
         XCTAssertEqual(captured.root, store.root)
         XCTAssertEqual(captured.folder, "sauger-next")
-        XCTAssertEqual(captured.branch, "sauger-next")
-        // Crucial: baseBranch MUST be the selected worktree's actual branch, NOT nil or main!
-        XCTAssertEqual(captured.baseBranch, "feat/sauger")
+        // Default creation MUST NOT create a new branch (detached HEAD at selected worktree's exact HEAD commit).
+        XCTAssertNil(captured.branch)
+        XCTAssertEqual(captured.baseSpec, shaB)
+        XCTAssertTrue(created.detached)
+        XCTAssertNil(created.branch)
         XCTAssertEqual(created.baseSHA, shaB)
     }
 
-    func testWorktreeInspectionRejectsNonGitEmptyDetachedAndBusyRepos() throws {
+    func testWorktreeCreateFromDetachedSourceWorktreeSucceedsWithoutCreatingBranch() throws {
+        let store = try ProjectStore(documents: baseDir)
+        let agent = try makeGitDir(store, name: "agent", branch: "main")
+        let (detachedWT, _) = try makeLinkedWorktreeStub(
+            store, main: agent, folderName: "wt-detached", adminName: "sauger-wt-det"
+        )
+        let mainNode = SidebarWorktreeNode(
+            folderID: "agent", url: agent.url, projectID: "agent",
+            isMain: true, isRepository: true, actualBranch: "main", detached: false, adminName: nil
+        )
+        let detachedNode = SidebarWorktreeNode(
+            folderID: "wt-detached", url: detachedWT.url, projectID: "agent",
+            isMain: false, isRepository: true, actualBranch: nil, detached: true, adminName: "sauger-wt-det"
+        )
+        let group = SidebarProjectGroup(id: "agent", mainProject: agent, worktrees: [mainNode, detachedNode])
+
+        final class CaptureBox: @unchecked Sendable {
+            var branch: String? = "sentinel"
+            var baseSpec: String?
+            var folder: String?
+        }
+        let captured = CaptureBox()
+
+        let ops = WorktreeWorkflow.Operations(
+            repoState: { _ in "none" },
+            headOID: { url in url.lastPathComponent == "wt-detached" ? self.shaB : self.shaA },
+            currentBranch: { _ in throw Failure("请先切换到本地分支") },
+            localBranches: { _ in ["main"] },
+            hasUncommittedChanges: { _ in false },
+            baseOID: { _, _, spec in
+                XCTAssertEqual(spec, self.shaB)
+                return self.shaB
+            },
+            createWorktree: { _, root, folder, branch, baseSpec in
+                captured.folder = folder
+                captured.branch = branch
+                captured.baseSpec = baseSpec
+                return GitWorktrees.Created(
+                    name: "sauger-wt-chain-1234",
+                    folderName: folder,
+                    branch: nil,
+                    detached: true,
+                    baseSHA: self.shaB,
+                    url: root.appendingPathComponent(folder, isDirectory: true)
+                )
+            },
+            existingFolderNames: { _ in Set(["agent", "wt-detached"]) }
+        )
+
+        let inspection = WorktreeWorkflow.inspect(group: group, source: detachedNode, projectsRoot: store.root, ops: ops)
+        XCTAssertEqual(
+            inspection.readiness,
+            .ready(branch: nil, headSHA: shaB, detached: true, hasUncommittedChanges: false)
+        )
+        XCTAssertTrue(inspection.readiness.canCreate)
+
+        let created = try WorktreeWorkflow.create(
+            group: group,
+            source: detachedNode,
+            projectsRoot: store.root,
+            folderInput: "",
+            ops: ops
+        )
+        XCTAssertEqual(captured.folder, "agent-wt-1")
+        XCTAssertNil(captured.branch)
+        XCTAssertEqual(captured.baseSpec, shaB)
+        XCTAssertTrue(created.detached)
+        XCTAssertNil(created.branch)
+    }
+
+    func testWorktreeInspectionRejectsNonGitEmptyAndBusyRepos() throws {
         let store = try ProjectStore(documents: baseDir)
         let plain = try makePlainFolder(store, name: "plain")
         let plainNode = SidebarWorktreeNode(
@@ -414,12 +544,12 @@ final class SidebarWorkspaceTests: XCTestCase {
         XCTAssertEqual(empty.readiness, .emptyRepository(unbornBranch: "main"))
         XCTAssertTrue(empty.readiness.issueMessage?.contains("尚无提交") == true)
 
-        // Detached HEAD
+        // Detached HEAD is NOW supported for creating a new detached worktree.
         var detachedOps = baseOps
         detachedOps.currentBranch = { _ in throw Failure("请先切换到本地分支") }
         let detached = WorktreeWorkflow.inspect(group: repoGroup, source: repoNode, projectsRoot: store.root, ops: detachedOps)
-        XCTAssertEqual(detached.readiness, .detachedHEAD(headSHA: shaA))
-        XCTAssertTrue(detached.readiness.issueMessage?.contains("分离 HEAD") == true)
+        XCTAssertEqual(detached.readiness, .ready(branch: nil, headSHA: shaA, detached: true, hasUncommittedChanges: false))
+        XCTAssertTrue(detached.readiness.canCreate)
 
         // Merging / rebasing repository
         var busyOps = baseOps

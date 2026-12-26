@@ -30,7 +30,7 @@ struct BotConnectorsView: View {
                     LabeledContent("GitHub 账号",value:account.map { "@" + $0 } ?? "未登录")
                 }
             } header: {
-                Text(bot.avatar + " " + bot.name)
+                Text(verbatim:BotAvatar.plainPrefix(bot.avatar) + bot.name)
             } footer: {
                 Text("允许该 Bot 请求仓库同步和构建工具。推送和构建会自动执行。事件监控需另外开启。")
             }

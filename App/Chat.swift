@@ -8,6 +8,8 @@ struct ChatHeader: View {
     let tabCount: Int
     let trayVisible: Bool
     let toggleTray: () -> Void
+    var botPanelVisible: Bool = false
+    var toggleBotPanel: () -> Void = {}
     @State private var panel = false
     @State private var terminal = false
     @State private var showPalette = false
@@ -44,6 +46,17 @@ struct ChatHeader: View {
                 }.accessibilityLabel("切换会话列表").accessibilityIdentifier("open-sessions")
                 Spacer()
                 actions
+                if app.currentBot != nil {
+                    Button(action:toggleBotPanel) {
+                        Image(systemName:"sidebar.right")
+                            .font(.system(size:15,weight:.semibold))
+                            .frame(minWidth:35,minHeight:35)
+                            .background(botPanelVisible ? Color(white:0.915) : .clear,in:RoundedRectangle(cornerRadius:11))
+                            .frame(minWidth:40,minHeight:44)
+                    }
+                    .accessibilityLabel(botPanelVisible ? "关闭 Bot 面板" : "打开 Bot 面板")
+                    .accessibilityIdentifier("bot-panel-toggle")
+                }
                 Button(action:toggleTray) {
                     Text("\(tabCount)").font(.system(size:11,weight:.bold)).monospacedDigit()
                         .padding(.horizontal,4).frame(minWidth:20,minHeight:20)
@@ -55,16 +68,25 @@ struct ChatHeader: View {
             }
             Button { panel = true } label: {
                 VStack(spacing:2) {
-                    HStack(spacing:5) {
-                        if let bot = app.currentBot { Text(bot.avatar + " " + bot.name) }
-                        else { ModelEmblem().frame(width:15,height:15) }
-                        if app.branch != nil { Text("分支 ·").foregroundStyle(muted).fixedSize() }
-                        Text(app.currentTitle).fontWeight(.semibold)
-                    }.font(.system(size:15)).lineLimit(1)
-                    Text(app.branch ?? app.folder?.lastPathComponent ?? "Sauger")
-                        .font(.system(size:12.5)).foregroundStyle(muted).lineLimit(1)
+                    if let bot = app.currentBot {
+                        HStack(spacing:6) {
+                            BotAvatarView(avatar:bot.avatar,colorHex:bot.avatarColor,size:19,circular:true)
+                            Text(app.isCurrentBotHomeChat() ? "主聊天" : app.currentTitle)
+                                .fontWeight(.semibold)
+                        }.font(.system(size:15)).lineLimit(1)
+                        Text(verbatim:"\(bot.name) · \(app.busy ? "工作中" : (bot.enabled ? "空闲" : "已暂停"))")
+                            .font(.system(size:12)).foregroundStyle(muted).lineLimit(1)
+                    } else {
+                        HStack(spacing:5) {
+                            ModelEmblem().frame(width:15,height:15)
+                            if app.branch != nil { Text("分支 ·").foregroundStyle(muted).fixedSize() }
+                            Text(app.currentTitle).fontWeight(.semibold)
+                        }.font(.system(size:15)).lineLimit(1)
+                        Text(app.branch ?? (app.isActiveWorktreeDetached ? "分离 HEAD" : (app.folder?.lastPathComponent ?? "Sauger")))
+                            .font(.system(size:12.5)).foregroundStyle(muted).lineLimit(1)
+                    }
                 }
-            }.padding(.horizontal,82).accessibilityLabel("协作与变更 · " + app.currentTitle)
+            }.padding(.horizontal,app.currentBot != nil ? 118 : 82).accessibilityLabel("协作与变更 · " + app.currentTitle)
         }.frame(height:48).padding(.horizontal,3).buttonStyle(.plain)
         .sheet(isPresented:$panel) { Inspector().presentationDragIndicator(.visible) }
         .sheet(isPresented:$terminal) { if let f = app.folder { Console(folder:f,author:app.author) } }
@@ -249,27 +271,92 @@ struct Chat: View {
 
     private var welcome: some View {
         VStack(alignment:.leading,spacing:14) {
-            HStack(spacing:10) {
-                ModelEmblem().frame(width:19,height:19)
-                Text(app.folder?.lastPathComponent ?? "Sauger").lineLimit(1)
-            }.font(.callout.weight(.medium)).foregroundStyle(muted)
-            Text(app.folder == nil ? "选择工作项目" : "今天想做什么？")
-                .font(.system(size:compact ? 22 : 29,weight:.semibold)).accessibilityIdentifier("chat-welcome")
-            if app.folder == nil {
-                Button("打开项目",systemImage:"folder") { app.tab = 1 }.buttonStyle(.bordered)
+            if let bot = app.currentBot {
+                HStack(spacing:12) {
+                    BotAvatarView(avatar:bot.avatar,colorHex:bot.avatarColor,size:52,circular:false)
+                    VStack(alignment:.leading,spacing:3) {
+                        Text(verbatim:bot.name)
+                            .font(.system(size:compact ? 20 : 24,weight:.semibold))
+                            .accessibilityIdentifier("bot-chat-welcome")
+                        Text(verbatim:app.folder?.lastPathComponent ?? "未选择项目")
+                            .font(.caption)
+                            .foregroundStyle(muted)
+                    }
+                }
+                if !bot.purpose.isEmpty {
+                    Text(verbatim:bot.purpose)
+                        .font(.subheadline)
+                        .foregroundStyle(muted)
+                        .lineLimit(4)
+                }
+                if !bot.enabled {
+                    SettingsNotice(tone:.warning,text:"该 Bot 当前已暂停，可在右上角设置中重新启用。")
+                }
+                if app.folder == nil {
+                    VStack(alignment:.leading,spacing:10) {
+                        Text("选择或新建一个工作项目后，即可开始与 \(bot.name) 对话。")
+                            .font(.subheadline)
+                            .foregroundStyle(muted)
+                        HStack(spacing:10) {
+                            if !app.projects.isEmpty {
+                                Menu {
+                                    ForEach(app.projects) { project in
+                                        Button(project.id) {
+                                            do { try app.select(project.id,preservingBot:bot) }
+                                            catch { app.error = error.localizedDescription }
+                                        }
+                                    }
+                                } label: {
+                                    Label("选择项目",systemImage:"folder")
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(Color(white:0.1))
+                                .foregroundStyle(.white)
+                            }
+                            Button("前往项目管理",systemImage:"plus.square") { app.tab = 1 }
+                                .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(14)
+                    .background(surface,in:RoundedRectangle(cornerRadius:14,style:.continuous))
+                } else if bot.enabled {
+                    ForEach(["梳理当前项目的关键模块与近期改动","检查尚未提交的变更并列出风险","协助拆解下一步任务计划"],id:\.self) { prompt in
+                        Button {
+                            app.draft = prompt
+                            typing = true
+                        } label: {
+                            HStack {
+                                Text(prompt)
+                                Spacer()
+                                Image(systemName:"arrow.up.left").foregroundStyle(muted)
+                            }.font(.subheadline).padding(.vertical,9).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                        Divider()
+                    }
+                }
             } else {
-                ForEach(["梳理这个项目的目录结构","审查尚未提交的改动","运行测试并修复失败用例"],id:\.self) { prompt in
-                    Button {
-                        app.draft = prompt
-                        typing = true
-                    } label: {
-                        HStack {
-                            Text(prompt)
-                            Spacer()
-                            Image(systemName:"arrow.up.left").foregroundStyle(muted)
-                        }.font(.subheadline).padding(.vertical,9).contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                    Divider()
+                HStack(spacing:10) {
+                    ModelEmblem().frame(width:19,height:19)
+                    Text(app.folder?.lastPathComponent ?? "Sauger").lineLimit(1)
+                }.font(.callout.weight(.medium)).foregroundStyle(muted)
+                Text(app.folder == nil ? "选择工作项目" : "今天想做什么？")
+                    .font(.system(size:compact ? 22 : 29,weight:.semibold)).accessibilityIdentifier("chat-welcome")
+                if app.folder == nil {
+                    Button("打开项目",systemImage:"folder") { app.tab = 1 }.buttonStyle(.bordered)
+                } else {
+                    ForEach(["梳理这个项目的目录结构","审查尚未提交的改动","运行测试并修复失败用例"],id:\.self) { prompt in
+                        Button {
+                            app.draft = prompt
+                            typing = true
+                        } label: {
+                            HStack {
+                                Text(prompt)
+                                Spacer()
+                                Image(systemName:"arrow.up.left").foregroundStyle(muted)
+                            }.font(.subheadline).padding(.vertical,9).contentShape(Rectangle())
+                        }.buttonStyle(.plain)
+                        Divider()
+                    }
                 }
             }
         }.padding(compact ? 16 : 26)

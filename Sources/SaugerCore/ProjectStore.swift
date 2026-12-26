@@ -35,7 +35,10 @@ struct ProjectStore {
     func projects() throws -> [Project] {
         try checkRoot()
         return try fm.contentsOfDirectory(at:root,includingPropertiesForKeys:nil,options:[.skipsHiddenFiles])
-            .compactMap { url -> Project? in
+            .compactMap { entry -> Project? in
+                // Reconstruct under canonical `root` so iOS `/var` vs `/private/var` prefixes stay consistent
+                // without resolving leaf symlinks.
+                let url = root.appendingPathComponent(entry.lastPathComponent, isDirectory: true)
                 guard (try? fm.attributesOfItem(atPath:url.path)[.type] as? FileAttributeType) == .typeDirectory
                 else { return nil }
                 let git = url.appendingPathComponent(".git")

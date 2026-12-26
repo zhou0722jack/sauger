@@ -25,9 +25,9 @@ enum ChatPaletteAction: String, CaseIterable, Identifiable {
 
     var tint: Color {
         switch self {
-        case .newChat: return Color(red: 0.30, green: 0.64, blue: 1.0)
-        case .terminal: return Color(red: 0.20, green: 0.80, blue: 0.52)
-        case .browser: return Color(red: 1.0, green: 0.64, blue: 0.22)
+        case .newChat: return Color(red: 0.16, green: 0.50, blue: 0.96)
+        case .terminal: return Color(red: 0.11, green: 0.66, blue: 0.42)
+        case .browser: return Color(red: 0.92, green: 0.52, blue: 0.12)
         }
     }
 
@@ -64,8 +64,8 @@ enum ChatPaletteAction: String, CaseIterable, Identifiable {
 }
 
 struct ChatActionPalette: View {
-    static let background = Color(red: 45.0 / 255.0, green: 45.0 / 255.0, blue: 45.0 / 255.0)
-    private static let separator = Color.white.opacity(0.11)
+    static let background = Color.white
+    private static let separator = Color.black.opacity(0.08)
 
     let canNewChat: Bool
     let canOpenTerminal: Bool
@@ -99,7 +99,7 @@ struct ChatActionPalette: View {
         .background(Self.background)
         .frame(minWidth: 240, idealWidth: 390, maxWidth: 390, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
-        .preferredColorScheme(.dark)
+        .preferredColorScheme(.light)
         .buttonStyle(.plain)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat-action-palette")
@@ -110,10 +110,10 @@ struct ChatActionPalette: View {
             TextField(
                 "",
                 text: $query,
-                prompt: Text("搜索操作或输入 URL").foregroundStyle(Color.white.opacity(0.45))
+                prompt: Text("搜索操作或输入 URL").foregroundStyle(muted.opacity(0.75))
             )
             .font(.system(size: 15.5, weight: .regular))
-            .foregroundStyle(Color.white)
+            .foregroundStyle(Color.primary)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
             .submitLabel(.go)
@@ -127,7 +127,7 @@ struct ChatActionPalette: View {
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 15))
-                        .foregroundStyle(Color.white.opacity(0.48))
+                        .foregroundStyle(muted.opacity(0.72))
                         .frame(width: 24, height: 24)
                 }
                 .accessibilityLabel("清除搜索")
@@ -174,7 +174,7 @@ struct ChatActionPalette: View {
             if filteredActions.isEmpty {
                 Text("没有匹配的操作")
                     .font(.system(size: 14))
-                    .foregroundStyle(Color.white.opacity(0.5))
+                    .foregroundStyle(muted)
                     .padding(.horizontal, 16)
                     .frame(height: 48, alignment: .leading)
                     .accessibilityIdentifier("palette-empty")
@@ -189,20 +189,20 @@ struct ChatActionPalette: View {
                                 .frame(width: 24, alignment: .center)
                             Text(action.title)
                                 .font(.system(size: 15.5, weight: .semibold))
-                                .foregroundStyle(Color.white)
+                                .foregroundStyle(Color.primary)
                                 .lineLimit(1)
                             Spacer(minLength: 8)
                             if action == .browser, let url = parsedURL {
                                 Text(verbatim: url.host ?? url.absoluteString)
                                     .font(.system(size: 12.5))
-                                    .foregroundStyle(Color.white.opacity(0.55))
+                                    .foregroundStyle(muted)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
                                     .layoutPriority(-1)
                             }
                             Image(systemName: "chevron.right")
                                 .font(.system(size: 12.5, weight: .medium))
-                                .foregroundStyle(Color.white.opacity(0.58))
+                                .foregroundStyle(muted.opacity(0.7))
                         }
                         .padding(.horizontal, 16)
                         .frame(maxWidth: .infinity, minHeight: 48, maxHeight: 48, alignment: .leading)
@@ -324,7 +324,7 @@ private struct PaletteHighlightButtonStyle: ButtonStyle {
         configuration.label
             .background(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(configuration.isPressed ? Color.white.opacity(0.09) : Color.clear)
+                    .fill(configuration.isPressed ? Color.black.opacity(0.06) : Color.clear)
             )
             .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }

@@ -7,16 +7,18 @@ struct BotIdentity: Codable, Identifiable, Equatable, Sendable {
     let id: String
     var name: String
     var avatar: String
+    var avatarColor: String?
     var purpose: String
     var model: String
     var effort: ReasoningEffort
     var enabled: Bool
 
     init(name: String, avatar: String = "🤖", purpose: String = "", model: String = "",
-         effort: ReasoningEffort = .automatic, enabled: Bool = true) {
+         effort: ReasoningEffort = .automatic, enabled: Bool = true, avatarColor: String? = nil) {
         id = Foundation.UUID().uuidString
         self.name = name
         self.avatar = avatar
+        self.avatarColor = avatarColor
         self.purpose = purpose
         self.model = model
         self.effort = effort
@@ -35,13 +37,16 @@ struct BotIdentity: Codable, Identifiable, Equatable, Sendable {
               !result.name.contains("@") else {
             throw Failure("请填写 1 至 48 个字符的名称，避免使用 @、换行或控制字符")
         }
-        // A single emoji can include a skin tone, variation selector and ZWJ.
-        let scalars = result.avatar.unicodeScalars
-        guard result.avatar.count == 1, result.avatar.utf8.count <= 128,
-              scalars.contains(where:{ $0.properties.isEmojiPresentation }) ||
-                (scalars.contains(where:{ $0.properties.isEmoji }) &&
-                 scalars.contains(where:{ $0.value == 0xFE0F || $0.value == 0x20E3 })) else {
-            throw Failure("请选择一个表情符号作为头像")
+        guard BotAvatar.isValid(result.avatar) else {
+            throw Failure("请选择有效的头像图标或表情符号")
+        }
+        if let rawColor = result.avatarColor?.trimmingCharacters(in: .whitespacesAndNewlines), !rawColor.isEmpty {
+            guard let validColor = BotAvatar.normalizedColorHex(rawColor) else {
+                throw Failure("头像背景色格式无效")
+            }
+            result.avatarColor = validColor
+        } else {
+            result.avatarColor = nil
         }
         guard result.purpose.utf8.count <= Self.purposeLimit,
               result.purpose.rangeOfCharacter(from:.controlCharacters.subtracting(.init(charactersIn:"\r\n\t"))) == nil else {

@@ -56,7 +56,14 @@ struct LocalGitView: View {
             if let root = session.folder {
                 Section {
                     LabeledContent("项目", value: root.lastPathComponent)
-                    if let snapshot { LabeledContent("当前分支", value: snapshot.current) }
+                    if let snapshot {
+                        LabeledContent("当前分支", value: snapshot.current)
+                        if snapshot.current == "分离的 HEAD" {
+                            Text("当前工作树处于分离 HEAD，提交暂不归属任何分支。可在下方创建新分支以长期保留提交。")
+                                .font(.caption)
+                                .foregroundStyle(muted)
+                        }
+                    }
                     if snapshot?.state == "other" {
                         Text("仓库有未完成的 Git 操作，请先在原工具中处理。").foregroundStyle(.orange)
                     }

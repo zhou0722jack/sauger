@@ -229,6 +229,14 @@ final class Journal {
         return rows
     }
 
+    func latestEntryPreview(conversationID: String) throws -> (title: String, text: String)? {
+        var result: (String, String)?
+        try run("SELECT title,body FROM entries WHERE scope=? ORDER BY rowid DESC LIMIT 1", [conversationID]) { row in
+            result = (self.text(row, 0), self.text(row, 1))
+        }
+        return result
+    }
+
     func restore(scope: String, id requested: String? = nil) throws -> ConversationState {
         try transaction {
             var id = requested ?? ""

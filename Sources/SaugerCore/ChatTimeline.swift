@@ -104,7 +104,7 @@ extension Entry {
            let result = try? object(String(text[text.index(after:line)...])) {
             return result["isError"] as? Bool == true
         }
-        guard title == "exec_command" || title == "write_stdin", text.hasPrefix("exit_code=") else { return false }
+        guard ["exec_command","write_stdin","native_build"].contains(title), text.hasPrefix("exit_code=") else { return false }
         return Int(text.dropFirst(10).prefix { $0 == "-" || $0.isNumber }).map { $0 != 0 } ?? false
     }
     var commandLabel: String {

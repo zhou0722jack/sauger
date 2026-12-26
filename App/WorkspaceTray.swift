@@ -31,7 +31,7 @@ struct WorkspaceTray: View {
             HStack(alignment:.top) {
                 VStack(alignment:.leading,spacing:4) {
                     Text(verbatim:project.isEmpty ? "工作区" : project).font(.system(size:18,weight:.semibold))
-                    Text(verbatim:app.branch ?? "本地项目").font(.system(size:13)).foregroundStyle(muted)
+                    Text(verbatim:app.branch ?? (app.isActiveWorktreeDetached ? "分离 HEAD" : "本地项目")).font(.system(size:13)).foregroundStyle(muted)
                 }.lineLimit(1)
                 Spacer()
                 if compact {
@@ -89,7 +89,9 @@ struct WorkspaceTray: View {
                     } label: {
                         HStack(spacing:11) {
                             ZStack(alignment:.bottomTrailing) {
-                                if let bot = app.currentBot { Text(bot.avatar) }
+                                if let bot = app.currentBot {
+                                    BotAvatarView(avatar:bot.avatar,colorHex:bot.avatarColor,size:19,circular:true)
+                                }
                                 else { ModelEmblem().frame(width:17,height:17) }
                                 if busy {
                                     ProgressView().controlSize(.mini).tint(.orange)

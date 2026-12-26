@@ -175,7 +175,7 @@ private struct MailComposer: View {
                 Section {
                     LabeledContent("发件人",value:bot.name)
                     Picker("收件人",selection:$target) {
-                        ForEach(contacts) { contact in Text(contact.avatar + " " + contact.name).tag(contact.id) }
+                        ForEach(contacts) { contact in Text(BotAvatar.plainPrefix(contact.avatar) + contact.name).tag(contact.id) }
                     }.disabled(parent != nil)
                     if parent == nil {
                         Picker("类型",selection:$kind) {

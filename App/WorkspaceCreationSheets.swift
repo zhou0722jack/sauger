@@ -427,9 +427,6 @@ struct NewWorktreeSheet: View {
     @State private var inspection: WorktreeSourceInspection?
     @State private var loading = true
     @State private var folderName = ""
-    @State private var branchName = ""
-    @State private var lastSuggestedBranch = ""
-    @State private var branchEditedManually = false
     @State private var selectedModel: String? = nil
     @State private var showModelPicker = false
     @State private var submitting = false
@@ -460,26 +457,24 @@ struct NewWorktreeSheet: View {
         app.splitSession?.busy == true
     }
 
-    private var inputValidation: Result<(folderName: String, branchName: String), Error>? {
+    private var folderValidation: Result<String, Error>? {
         guard let inspection, inspection.readiness.canCreate else { return nil }
         return Result {
-            try WorktreeNaming.resolveAndValidate(
+            try WorktreeNaming.resolveFolderName(
                 folderInput: folderName,
-                branchInput: branchName,
                 projectID: group.id,
-                existingFolders: inspection.existingFolderNames,
-                existingBranches: inspection.existingBranches
+                existingFolders: inspection.existingFolderNames
             )
         }
     }
 
-    private var previewResolved: (folderName: String, branchName: String)? {
-        if case .success(let pair) = inputValidation { return pair }
+    private var previewFolder: String? {
+        if case .success(let resolved) = folderValidation { return resolved }
         return nil
     }
 
-    private var inputValidationError: String? {
-        if case .failure(let error) = inputValidation { return error.localizedDescription }
+    private var folderValidationError: String? {
+        if case .failure(let error) = folderValidation { return error.localizedDescription }
         return nil
     }
 
@@ -490,7 +485,7 @@ struct NewWorktreeSheet: View {
         !app.workspaceOperationBusy &&
         !splitConflict &&
         inspection?.readiness.canCreate == true &&
-        previewResolved != nil
+        previewFolder != nil
     }
 
     var body: some View {
@@ -509,8 +504,8 @@ struct NewWorktreeSheet: View {
 
                 sourceSection
 
-                if let inspection, inspection.readiness.canCreate {
-                    namingSection(inspection)
+                if inspection?.readiness.canCreate == true {
+                    namingSection
                     modelSection
                 }
 
@@ -556,25 +551,6 @@ struct NewWorktreeSheet: View {
             .task {
                 await loadSource()
             }
-            .onChange(of: folderName) { _, newValue in
-                guard !branchEditedManually, let inspection else { return }
-                let suggested = WorktreeNaming.suggestBranchName(
-                    fromFolderName: newValue,
-                    existingBranches: inspection.existingBranches
-                )
-                lastSuggestedBranch = suggested
-                branchName = suggested
-            }
-            .onChange(of: branchName) { _, newValue in
-                let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                if newValue == lastSuggestedBranch {
-                    branchEditedManually = false
-                } else if trimmed.isEmpty {
-                    branchEditedManually = false
-                } else {
-                    branchEditedManually = true
-                }
-            }
         }
         .settingsTheme()
     }
@@ -598,27 +574,24 @@ struct NewWorktreeSheet: View {
             if loading {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
-                    Text("正在检查来源分支与最新提交…")
+                    Text("正在检查来源工作树当前 HEAD 提交…")
                         .font(.subheadline)
                         .foregroundStyle(muted)
                 }
             } else if let inspection {
                 HStack(spacing: 6) {
-                    Text("来源分支")
+                    Text("来源提交")
                     Spacer()
                     switch inspection.readiness {
-                    case .ready(let branch, let sha, _):
-                        Text(verbatim: "\(branch) · \(sha.prefix(7))")
+                    case .ready(let branch, let sha, let detached, _):
+                        let label = detached ? "分离 HEAD · \(sha.prefix(7))" : "\(branch ?? "HEAD") · \(sha.prefix(7))"
+                        Text(verbatim: label)
                             .font(.subheadline.monospaced())
                             .foregroundStyle(mint)
                             .lineLimit(1)
                             .truncationMode(.middle)
                     case .emptyRepository(let branch):
                         Text(verbatim: "\(branch ?? "main") · 尚无提交")
-                            .font(.subheadline)
-                            .foregroundStyle(.orange)
-                    case .detachedHEAD:
-                        Text("分离 HEAD")
                             .font(.subheadline)
                             .foregroundStyle(.orange)
                     case .notGitRepository:
@@ -648,46 +621,46 @@ struct NewWorktreeSheet: View {
                         }
                         .foregroundStyle(mint)
                     }
-                } else if inspection.readiness.hasUncommittedChanges {
-                    SettingsNotice(
-                        tone: .info,
-                        text: "来源工作树当前有未提交修改；新工作树基于来源分支最新提交创建，未提交内容不会自动带入。"
-                    )
+                } else {
+                    if inspection.readiness.isDetached {
+                        SettingsNotice(
+                            tone: .info,
+                            text: "来源工作树当前处于分离 HEAD，将直接基于其当前提交继续创建新工作树。"
+                        )
+                    }
+                    if inspection.readiness.hasUncommittedChanges {
+                        SettingsNotice(
+                            tone: .info,
+                            text: "来源工作树当前有未提交修改；新工作树基于当前 HEAD 提交创建，未提交内容不会自动带入。"
+                        )
+                    }
                 }
             }
         } header: {
-            Text("来源分支")
+            Text("来源与模式")
         } footer: {
-            Text("从该项目当前选中的工作树（非活动项目取上次选中工作树或主工作树）的实际本地分支最新提交创建独立 linked worktree，未提交改动不会自动带入。")
+            Text("默认以分离 HEAD 模式基于所选工作树的当前提交创建 linked worktree，不新建分支、不修改原分支，也不会强行重复检出已有分支。如需长期保留后续提交，可随时在「分支、合并与储藏」中新建本地分支。")
         }
     }
 
-    private func namingSection(_ inspection: WorktreeSourceInspection) -> some View {
+    private var namingSection: some View {
         Section {
             TextField("工作树名称（可选，留空自动命名）", text: $folderName)
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .accessibilityIdentifier("new-worktree-name")
 
-            TextField("新分支名（可编辑）", text: $branchName)
-                .autocorrectionDisabled()
-                .textInputAutocapitalization(.never)
-                .accessibilityIdentifier("new-worktree-branch")
-
-            if let error = inputValidationError {
+            if let error = folderValidationError {
                 SettingsNotice(tone: .warning, text: error)
-            } else if let resolved = previewResolved {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: "将创建工作树目录：\(resolved.folderName)")
-                    Text(verbatim: "将新建本地分支：\(resolved.branchName)")
-                }
-                .font(.caption)
-                .foregroundStyle(muted)
+            } else if let resolved = previewFolder {
+                Text(verbatim: "将创建同级工作树目录：\(resolved)（分离 HEAD，不新建分支）")
+                    .font(.caption)
+                    .foregroundStyle(muted)
             }
         } header: {
-            Text("名称与分支")
+            Text("名称（可选）")
         } footer: {
-            Text("工作树名称可留空自动生成；新分支名随名称自动建议，也可直接编辑。不会覆盖已有目录或分支。")
+            Text("名称留空将自动生成唯一目录名，不会覆盖已有目录或修改任何本地分支。")
         }
     }
 
@@ -727,14 +700,6 @@ struct NewWorktreeSheet: View {
         guard !Task.isCancelled else { return }
         inspection = result
         loading = false
-        if !branchEditedManually && result.readiness.canCreate {
-            let suggested = WorktreeNaming.suggestBranchName(
-                fromFolderName: folderName,
-                existingBranches: result.existingBranches
-            )
-            lastSuggestedBranch = suggested
-            branchName = suggested
-        }
     }
 
     private func submit() {
@@ -742,7 +707,6 @@ struct NewWorktreeSheet: View {
         issue = ""
         submitting = true
         let folderText = folderName
-        let branchText = branchName
         let chosenModel = selectedModel
         let source = inspection.sourceWorktree
 
@@ -753,7 +717,7 @@ struct NewWorktreeSheet: View {
                     in: group,
                     source: source,
                     folderInput: folderText,
-                    branchInput: branchText,
+                    branchInput: nil,
                     defaultModel: chosenModel
                 )
                 onCreated?(created)

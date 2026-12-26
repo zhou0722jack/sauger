@@ -44,6 +44,7 @@ struct CommandState {
     git conflicts / git resolve --ours|--theirs|--working|--delete 文件
     新增的 Git 写操作需直接输入固定参数并确认。GitHub 网络操作请使用应用界面。
     run main.py / main.js / main.c / main.cpp
+    另有独立代理工具 native_build，支持 probe / plan / typecheck / compile / link / package（iOS arm64、未签名 IPA）。run、swift、objc 仍用 WASI。
     run main.c lib.c -- 参数（最多八个同语言源码文件）
     go run main.go / rust main.rs / swift main.swift / objc main.m / node app.js
     本地清单项目：go run . / go run ./cmd/app / cargo run / swift run

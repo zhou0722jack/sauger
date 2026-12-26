@@ -49,18 +49,30 @@ enum GitWorktrees {
     struct Created: Equatable, Sendable {
         let name: String
         let folderName: String
-        let branch: String
+        let branch: String?
+        let detached: Bool
         let baseSHA: String
         let url: URL
+
+        init(name: String, folderName: String, branch: String?, detached: Bool = false,
+             baseSHA: String, url: URL) {
+            self.name = name
+            self.folderName = folderName
+            self.branch = branch
+            self.detached = detached
+            self.baseSHA = baseSHA
+            self.url = url
+        }
 
         func modelObject(currentProject: String? = nil) -> Object {
             var item: Object = [
                 "operation": "create",
                 "name": name,
                 "folder_name": folderName,
-                "branch": branch,
+                "detached": detached,
                 "base_sha": baseSHA
             ]
+            if let branch { item["branch"] = branch }
             if let currentProject { item["current_project"] = currentProject }
             return item
         }
@@ -87,15 +99,25 @@ enum GitWorktrees {
         var list: (URL, URL) throws -> [Entry] = { repo, projectsRoot in
             try GitWorktrees.list(repository: repo, projectsRoot: projectsRoot)
         }
-        var baseOID: (URL, URL, String?) throws -> String = { repo, projectsRoot, baseBranch in
-            try GitWorktrees.baseOID(repository: repo, projectsRoot: projectsRoot, baseBranch: baseBranch)
+        var baseOID: (URL, URL, String?) throws -> String = { repo, projectsRoot, baseSpec in
+            try GitWorktrees.baseOID(repository: repo, projectsRoot: projectsRoot, baseSpec: baseSpec)
         }
-        var create: (URL, URL, String, String, String?) throws -> Created = { repo, projectsRoot, folder, branch, base in
+        var create: (URL, URL, String, String?, String?) throws -> Created = { repo, projectsRoot, folder, branch, baseSpec in
             try GitWorktrees.create(repository: repo, projectsRoot: projectsRoot,
-                                    folderName: folder, branch: branch, baseBranch: base)
+                                    folderName: folder, branch: branch, baseSpec: baseSpec)
         }
         var remove: (URL, URL, String) throws -> Removed = { repo, projectsRoot, name in
             try GitWorktrees.remove(repository: repo, projectsRoot: projectsRoot, name: name)
+        }
+        var resolveMainRepo: (URL) throws -> URL = { root in
+            try GitWorktrees.mainRepository(for: root)
+        }
+        var worktreeHeadOID: (URL) throws -> String = { root in
+            #if SAUGER_NATIVE_GIT
+            try RepositoryReport.action(root, "head-oid").trimmingCharacters(in: .whitespacesAndNewlines)
+            #else
+            throw Failure("当前构建未启用 libgit2")
+            #endif
         }
     }
 
@@ -111,13 +133,13 @@ enum GitWorktrees {
             ),
             Tools.function(
                 "worktree_create",
-                "Create a new linked Git worktree as a visible sibling project under the app's projects folder on a NEW local branch based on HEAD or an explicit local base_branch. Does not switch the current conversation. No force overwrite.",
-                ["folder_name": "string", "branch": "string", "base_branch": "string"],
-                optional: ["base_branch"]
+                "Create a new linked Git worktree as a visible sibling project under the app's projects folder. Defaults to detached HEAD at the current worktree's HEAD commit (or an optional local base_branch / base_commit) without creating a new branch. Pass optional branch only if a new local branch is explicitly needed. Does not switch the current conversation. No force overwrite.",
+                ["folder_name": "string", "branch": "string", "base_branch": "string", "base_commit": "string"],
+                optional: ["branch", "base_branch", "base_commit"]
             ),
             Tools.function(
                 "worktree_remove",
-                "Safely remove a clean, unlocked, app-created linked Git worktree sibling project. Rejects modified, untracked, ignored, symlinked, or non-app-created worktrees. No force deletion. Never deletes the branch.",
+                "Safely remove a clean, unlocked, app-created linked Git worktree sibling project. Rejects modified, untracked, ignored, symlinked, unbranched detached commits, or non-app-created worktrees. No force deletion. Never deletes any branch.",
                 ["name": "string"]
             )
         ]
@@ -125,7 +147,7 @@ enum GitWorktrees {
 
     static func list(repository: URL, projectsRoot: URL? = nil) throws -> [Entry] {
         #if SAUGER_NATIVE_GIT
-        return try GitOperations.withLock {
+        return try GitOperations.withWaitingLock {
             try Task.checkCancellation()
             let (repoURL, rootURL) = try validateLocations(repository: repository, projectsRoot: projectsRoot)
             return try listLocked(repoURL: repoURL, rootURL: rootURL)
@@ -135,15 +157,31 @@ enum GitWorktrees {
         #endif
     }
 
-    static func baseOID(repository: URL, projectsRoot: URL? = nil, baseBranch: String? = nil) throws -> String {
+    static func baseOID(repository: URL, projectsRoot: URL? = nil,
+                        baseBranch: String? = nil, baseCommit: String? = nil) throws -> String {
+        guard !(baseBranch != nil && baseCommit != nil) else {
+            throw Failure("不能同时指定基础分支和基础提交编号")
+        }
         if let baseBranch {
             try validateBranchName(baseBranch, label: "基础分支名")
         }
+        if let baseCommit {
+            guard isCommitSHA(baseCommit) else { throw Failure("基础提交编号无效") }
+        }
+        return try baseOID(repository: repository, projectsRoot: projectsRoot, baseSpec: baseCommit ?? baseBranch)
+    }
+
+    static func baseOID(repository: URL, projectsRoot: URL? = nil, baseSpec: String?) throws -> String {
+        if let baseSpec {
+            if !isCommitSHA(baseSpec) {
+                try validateBranchName(baseSpec, label: "基础分支名")
+            }
+        }
         #if SAUGER_NATIVE_GIT
-        return try GitOperations.withLock {
+        return try GitOperations.withWaitingLock {
             try Task.checkCancellation()
             let (repoURL, _) = try validateLocations(repository: repository, projectsRoot: projectsRoot)
-            let raw = try invoke(repoPath: repoURL.path, op: "base-oid", baseBranch: baseBranch ?? "")
+            let raw = try invoke(repoPath: repoURL.path, op: "base-oid", baseBranch: baseSpec ?? "")
             let sha = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard isCommitSHA(sha) else { throw Failure("无法读取基础提交编号") }
             return sha
@@ -154,11 +192,29 @@ enum GitWorktrees {
     }
 
     static func create(repository: URL, projectsRoot: URL, folderName: String,
-                       branch: String, baseBranch: String? = nil) throws -> Created {
-        try validateFolderName(folderName)
-        try validateBranchName(branch, label: "新分支名")
+                       branch: String? = nil, baseBranch: String? = nil,
+                       baseCommit: String? = nil) throws -> Created {
+        guard !(baseBranch != nil && baseCommit != nil) else {
+            throw Failure("不能同时指定基础分支和基础提交编号")
+        }
         if let baseBranch {
             try validateBranchName(baseBranch, label: "基础分支名")
+        }
+        if let baseCommit {
+            guard isCommitSHA(baseCommit) else { throw Failure("基础提交编号无效") }
+        }
+        return try create(repository: repository, projectsRoot: projectsRoot,
+                          folderName: folderName, branch: branch, baseSpec: baseCommit ?? baseBranch)
+    }
+
+    static func create(repository: URL, projectsRoot: URL, folderName: String,
+                       branch: String? = nil, baseSpec: String? = nil) throws -> Created {
+        try validateFolderName(folderName)
+        if let branch {
+            try validateBranchName(branch, label: "新分支名")
+        }
+        if let baseSpec, !isCommitSHA(baseSpec) {
+            try validateBranchName(baseSpec, label: "基础分支名")
         }
         #if SAUGER_NATIVE_GIT
         return try GitOperations.withLock {
@@ -173,18 +229,28 @@ enum GitWorktrees {
             }
             let adminName = makeAdminName(for: folderName)
             let raw = try invoke(repoPath: repoURL.path, op: "create", name: adminName,
-                                 targetPath: targetURL.path, branch: branch,
-                                 baseBranch: baseBranch ?? "")
+                                 targetPath: targetURL.path, branch: branch ?? "",
+                                 baseBranch: baseSpec ?? "")
             try Task.checkCancellation()
             let obj = try parseObject(raw)
             guard let returnedName = obj["name"] as? String, returnedName == adminName,
                   let returnedFolder = obj["folder_name"] as? String, returnedFolder == folderName,
-                  let returnedBranch = obj["branch"] as? String, returnedBranch == branch,
                   let baseSHA = obj["base_sha"] as? String, isCommitSHA(baseSHA) else {
                 throw Failure("创建工作树后返回信息无效")
             }
+            let returnedBranch = obj["branch"] as? String
+            let detached = (obj["detached"] as? Bool) ?? (returnedBranch == nil)
+            if let branch {
+                guard returnedBranch == branch, !detached else {
+                    throw Failure("创建工作树后分支信息不匹配")
+                }
+            } else {
+                guard returnedBranch == nil, detached else {
+                    throw Failure("创建工作树后未处于预期的分离 HEAD 状态")
+                }
+            }
             return Created(name: returnedName, folderName: returnedFolder, branch: returnedBranch,
-                           baseSHA: baseSHA, url: targetURL)
+                           detached: detached, baseSHA: baseSHA, url: targetURL)
         }
         #else
         throw Failure("当前构建未启用 libgit2")
@@ -277,12 +343,17 @@ enum GitWorktrees {
             }
         }
 
+        let isLinkedWorktree = (try? fm.attributesOfItem(atPath: root.appendingPathComponent(".git").path)[.type] as? FileAttributeType) == .typeRegular
+        let mainRepo = isLinkedWorktree ? try ops.resolveMainRepo(root) : root
+        let mainLocal = mainRepo.lastPathComponent
+
         switch name {
         case "worktree_list":
-            let entries = try ops.list(root, store.root)
+            let entries = try ops.list(mainRepo, store.root)
             let payload = try json([
                 "operation": "list",
                 "current_project": local,
+                "main_project": mainLocal,
                 "worktrees": entries.map { $0.modelObject() }
             ] as Object)
             try await requestApproval("将工作树列表发送给模型？", payload)
@@ -290,63 +361,89 @@ enum GitWorktrees {
 
         case "worktree_create":
             let folderName = args["folder_name"] as? String ?? ""
-            let branch = args["branch"] as? String ?? ""
+            let branch = args["branch"] as? String
             let baseBranch = args["base_branch"] as? String
+            let baseCommit = args["base_commit"] as? String
             try validateFolderName(folderName)
-            try validateBranchName(branch, label: "新分支名")
-            if let baseBranch { try validateBranchName(baseBranch, label: "基础分支名") }
-            guard folderName.caseInsensitiveCompare(local) != .orderedSame else {
-                throw Failure("工作树目录名不能与主项目重名")
+            if let branch { try validateBranchName(branch, label: "新分支名") }
+            guard !(baseBranch != nil && baseCommit != nil) else {
+                throw Failure("不能同时指定 base_branch 和 base_commit")
             }
-            let baseSHA = try ops.baseOID(root, store.root, baseBranch)
-            let baseLabel = baseBranch ?? "HEAD"
+            if let baseBranch { try validateBranchName(baseBranch, label: "基础分支名") }
+            if let baseCommit, !isCommitSHA(baseCommit) {
+                throw Failure("基础提交编号无效")
+            }
+            guard folderName.caseInsensitiveCompare(local) != .orderedSame,
+                  folderName.caseInsensitiveCompare(mainLocal) != .orderedSame else {
+                throw Failure("工作树目录名不能与主项目或当前目录重名")
+            }
+            let effectiveBaseSpec: String?
+            if let baseCommit {
+                effectiveBaseSpec = baseCommit
+            } else if let baseBranch {
+                effectiveBaseSpec = baseBranch
+            } else if isLinkedWorktree {
+                let currentOID = try ops.worktreeHeadOID(root)
+                guard isCommitSHA(currentOID) else {
+                    throw Failure("当前工作树尚无有效提交，无法创建新工作树")
+                }
+                effectiveBaseSpec = currentOID
+            } else {
+                effectiveBaseSpec = nil
+            }
+            let baseSHA = try ops.baseOID(mainRepo, store.root, effectiveBaseSpec)
+            let baseLabel = baseBranch ?? (baseCommit.map { String($0.prefix(7)) } ?? (isLinkedWorktree ? "\(local) HEAD" : "HEAD"))
+            let modeLine = branch.map { "新建分支：\($0)" }
+                ?? "模式：分离 HEAD（不创建新分支；后续提交如需长期保留，请新建本地分支）"
             let detail = [
-                "主项目：\(local)",
+                "主项目：\(mainLocal)",
                 "新建同级项目：\(folderName)",
-                "新建分支：\(branch)",
+                modeLine,
                 "起点：\(baseLabel)（\(baseSHA)）",
                 "将在应用“项目”目录下创建链接工作树，不会切换当前会话，也不会覆盖已有目录或分支。"
             ].joined(separator: "\n")
             try await requestApproval("创建链接工作树？", detail)
             try Task.checkCancellation()
             try verifyActiveProjectUnchanged()
-            guard try ops.baseOID(root, store.root, baseBranch) == baseSHA else {
+            guard try ops.baseOID(mainRepo, store.root, effectiveBaseSpec) == baseSHA else {
                 throw Failure("授权后基础分支或提交已变化，操作已取消")
             }
-            let created = try ops.create(root, store.root, folderName, branch, baseBranch)
+            let created = try ops.create(mainRepo, store.root, folderName, branch, effectiveBaseSpec)
             return try json(created.modelObject(currentProject: local))
 
         case "worktree_remove":
             let wtName = args["name"] as? String ?? ""
             try validateAdminName(wtName)
-            let entries = try ops.list(root, store.root)
+            let entries = try ops.list(mainRepo, store.root)
             guard let target = entries.first(where: { $0.name == wtName }) else {
                 throw Failure("找不到指定的工作树")
             }
             guard target.canSafelyRemove, let folderName = target.folderName, let targetURL = target.url else {
-                throw Failure("该工作树不符合安全清理条件（必须是本应用创建、位于同级项目目录、未锁定且完全干净）")
+                throw Failure("该工作树不符合安全清理条件（必须是本应用创建、位于同级项目目录、未锁定且完全干净，且无未归属分支的分离 HEAD 提交）")
             }
             try ensureNotSymlink(targetURL, label: "目标工作树目录")
             let targetID = try directoryID(targetURL)
-            guard targetID != repoID else { throw Failure("不能清理主仓库本身") }
+            guard targetID != repoID, targetID != (try directoryID(mainRepo)) else {
+                throw Failure("不能清理主仓库或当前活动工作树本身")
+            }
             let branchLabel = target.branch ?? (target.detached ? "分离头指针" : "未知")
             let detail = [
-                "主项目：\(local)",
+                "主项目：\(mainLocal)",
                 "工作树记录：\(wtName)",
                 "同级项目：\(folderName)",
                 "当前分支：\(branchLabel)",
-                "仅清理干净且无未跟踪或忽略文件的应用工作树；不会强制删除，也不会删除分支。"
+                "仅清理干净且无未跟踪、忽略文件或未归属分支提交的应用工作树；不会强制删除，也不会删除分支。"
             ].joined(separator: "\n")
             try await requestApproval("安全清理链接工作树？", detail)
             try Task.checkCancellation()
             try verifyActiveProjectUnchanged()
-            let refreshed = try ops.list(root, store.root).first(where: { $0.name == wtName })
+            let refreshed = try ops.list(mainRepo, store.root).first(where: { $0.name == wtName })
             guard let current = refreshed, current == target, let currentURL = current.url,
                   (try? ensureNotSymlink(currentURL, label: "目标工作树目录")) != nil,
                   (try? directoryID(currentURL)) == targetID else {
                 throw Failure("授权后工作树状态已变化，操作已取消")
             }
-            let removed = try ops.remove(root, store.root, wtName)
+            let removed = try ops.remove(mainRepo, store.root, wtName)
             return try json(removed.modelObject(currentProject: local))
 
         default:
@@ -419,37 +516,153 @@ enum GitWorktrees {
 
     /// Only accept a gitfile pointing to an app-created worktree of a
     /// sibling project. An arbitrary imported gitfile is never opened.
-    static func metadata(_ root:URL) throws -> URL {
-        let git = root.appendingPathComponent(".git")
-        let attrs = try fm.attributesOfItem(atPath:git.path)
-        if attrs[.type] as? FileAttributeType == .typeDirectory { return git }
-        let invalid = Failure("无法确认链接工作树与主仓库的关系，请检查项目目录")
-        func line(_ url:URL) throws -> String {
-            let info = try fm.attributesOfItem(atPath:url.path)
-            guard info[.type] as? FileAttributeType == .typeRegular,
-                  let size = info[.size] as? NSNumber,(1...4096).contains(size.intValue),
-                  (info[.referenceCount] as? NSNumber)?.intValue == 1 else { throw invalid }
-            return try String(contentsOf:url,encoding:.utf8).trimmingCharacters(in:.newlines)
+    static func metadata(_ root: URL) throws -> URL {
+        try verifyMetadata(root) { main, base in
+            try list(repository: main, projectsRoot: base)
         }
-        let raw = try line(git)
-        let base = root.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
-        guard base.lastPathComponent == "项目",raw.hasPrefix("gitdir: /") else { throw invalid }
-        let admin = URL(fileURLWithPath:String(raw.dropFirst(8)),isDirectory:true).standardizedFileURL
-        let worktrees = admin.deletingLastPathComponent()
+    }
+
+    static func mainRepository(for root: URL) throws -> URL {
+        let meta = try metadata(root)
+        let parent = meta.deletingLastPathComponent()
+        if meta.lastPathComponent == ".git" {
+            return parent
+        }
+        // Linked worktree admin dir: <main>/.git/worktrees/<adminName>
+        let worktrees = parent
         let common = worktrees.deletingLastPathComponent()
-        let main = common.deletingLastPathComponent()
-        guard worktrees.lastPathComponent == "worktrees", common.lastPathComponent == ".git",
-              main.deletingLastPathComponent().path == base.path, main.path != root.path else { throw invalid }
-        try validateAdminName(admin.lastPathComponent)
-        for url in [main,common,worktrees,admin] {
-            guard try fm.attributesOfItem(atPath:url.path)[.type] as? FileAttributeType == .typeDirectory else { throw invalid }
-            try ensureNotSymlink(url,label:"Git")
+        return common.deletingLastPathComponent()
+    }
+
+    /// Validates `.git` metadata for a main repository or app-created linked worktree.
+    /// Accepts both standard relative `commondir` (`../..`) and libgit2's canonical
+    /// absolute `commondir` (`<main>/.git[/]`), while normalizing iOS `/var` vs `/private/var`
+    /// ancestor prefixes without relaxing any symlink or sibling-ownership checks.
+    static func verifyMetadata(
+        _ root: URL,
+        listWorktrees: (URL, URL) throws -> [Entry]
+    ) throws -> URL {
+        let invalid = Failure("无法确认链接工作树与主仓库的关系，请检查项目目录")
+        try ensureNotSymlink(root, label: "工作树目录")
+        let base = root.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+        let canonicalRoot = base.appendingPathComponent(root.lastPathComponent, isDirectory: true)
+        try ensureNotSymlink(canonicalRoot, label: "工作树目录")
+        let git = canonicalRoot.appendingPathComponent(".git")
+        try ensureNotSymlink(git, label: ".git 元数据")
+        let attrs = try fm.attributesOfItem(atPath: git.path)
+        if attrs[.type] as? FileAttributeType == .typeDirectory { return git }
+
+        func line(_ url: URL) throws -> String {
+            try ensureNotSymlink(url, label: "Git 元数据")
+            let info = try fm.attributesOfItem(atPath: url.path)
+            #if os(Windows)
+            let refCountOK = (info[.referenceCount] as? NSNumber)?.intValue ?? 1 == 1
+            #else
+            let refCountOK = (info[.referenceCount] as? NSNumber)?.intValue == 1
+            #endif
+            guard info[.type] as? FileAttributeType == .typeRegular,
+                  let size = info[.size] as? NSNumber, (1...4096).contains(size.intValue),
+                  refCountOK else { throw invalid }
+            return try String(contentsOf: url, encoding: .utf8).trimmingCharacters(in: .newlines)
         }
-        guard try line(admin.appendingPathComponent("commondir")) == "../..",
-              try line(admin.appendingPathComponent("gitdir")) == git.path,
-              try list(repository:main,projectsRoot:base).contains(where:{
-                  $0.name == admin.lastPathComponent && $0.appCreated && $0.valid && $0.url?.path == root.path
-              }) else { throw invalid }
+
+        func stripTrailingSlash(_ value: String) -> String {
+            var s = value
+            while s.count > 1 && s.hasSuffix("/") { s.removeLast() }
+            return s
+        }
+
+        func hasCleanAbsolutePath(_ value: String) -> Bool {
+            guard !value.utf8.contains(0), !value.contains("\\"),
+                  value.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else {
+                return false
+            }
+            let trimmed = stripTrailingSlash(value)
+            #if os(Windows)
+            let isAbsolute: Bool
+            let tail: Substring
+            if trimmed.hasPrefix("/") {
+                isAbsolute = true
+                tail = trimmed.dropFirst()
+            } else if trimmed.count >= 3,
+                      let first = trimmed.first, first.isASCII && first.isLetter,
+                      trimmed[trimmed.index(after: trimmed.startIndex)] == ":",
+                      trimmed[trimmed.index(trimmed.startIndex, offsetBy: 2)] == "/" {
+                isAbsolute = true
+                tail = trimmed.dropFirst(3)
+            } else {
+                isAbsolute = false
+                tail = ""
+            }
+            guard isAbsolute else { return false }
+            let parts = tail.split(separator: "/", omittingEmptySubsequences: false)
+            return !parts.isEmpty && parts.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+            #else
+            guard trimmed.hasPrefix("/") else { return false }
+            let parts = trimmed.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+            return !parts.isEmpty && parts.allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
+            #endif
+        }
+
+        let raw = try line(git)
+        guard base.lastPathComponent == "项目", raw.hasPrefix("gitdir: ") else { throw invalid }
+        let rawAdminPath = stripTrailingSlash(String(raw.dropFirst(8)))
+        guard hasCleanAbsolutePath(rawAdminPath) else { throw invalid }
+
+        let parsedAdmin = URL(fileURLWithPath: rawAdminPath, isDirectory: true).standardizedFileURL
+        let parsedWorktrees = parsedAdmin.deletingLastPathComponent()
+        let parsedCommon = parsedWorktrees.deletingLastPathComponent()
+        let parsedMain = parsedCommon.deletingLastPathComponent()
+        guard parsedWorktrees.lastPathComponent == "worktrees",
+              parsedCommon.lastPathComponent == ".git",
+              parsedMain.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path == base.path else {
+            throw invalid
+        }
+        let mainName = parsedMain.lastPathComponent
+        let adminName = parsedAdmin.lastPathComponent
+        try validateFolderName(mainName)
+        try validateAdminName(adminName)
+
+        let main = base.appendingPathComponent(mainName, isDirectory: true)
+        let common = main.appendingPathComponent(".git", isDirectory: true)
+        let worktrees = common.appendingPathComponent("worktrees", isDirectory: true)
+        let admin = worktrees.appendingPathComponent(adminName, isDirectory: true)
+        guard main.path != canonicalRoot.path else { throw invalid }
+
+        for url in [main, common, worktrees, admin] {
+            try ensureNotSymlink(url, label: "Git")
+            guard try fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeDirectory else {
+                throw invalid
+            }
+        }
+
+        // Accept standard relative "../..[/]" as well as libgit2's canonical absolute "<main>/.git[/]".
+        let commondirRaw = try line(admin.appendingPathComponent("commondir"))
+        let commondirValid: Bool
+        if commondirRaw == "../.." || commondirRaw == "../../" {
+            commondirValid = true
+        } else if hasCleanAbsolutePath(commondirRaw) {
+            let commondirTarget = URL(fileURLWithPath: stripTrailingSlash(commondirRaw), isDirectory: true)
+                .standardizedFileURL.resolvingSymlinksInPath()
+            commondirValid = commondirTarget.path == common.path
+        } else {
+            commondirValid = false
+        }
+        guard commondirValid else { throw invalid }
+
+        let gitdirRaw = try line(admin.appendingPathComponent("gitdir"))
+        guard hasCleanAbsolutePath(gitdirRaw) else { throw invalid }
+        let gitdirTarget = URL(fileURLWithPath: stripTrailingSlash(gitdirRaw), isDirectory: false)
+            .standardizedFileURL.resolvingSymlinksInPath()
+        guard gitdirTarget.path == git.path else { throw invalid }
+
+        guard try listWorktrees(main, base).contains(where: {
+            $0.name == adminName &&
+            $0.appCreated &&
+            $0.valid &&
+            $0.url?.standardizedFileURL.resolvingSymlinksInPath().path == canonicalRoot.path
+        }) else { throw invalid }
+
         return admin
     }
 

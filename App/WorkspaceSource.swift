@@ -145,21 +145,33 @@ struct WorkspaceSource: View {
 
     private func composer(_ git:PanelGitStatus) -> some View {
         let stage = git.staged.isEmpty
-        return VStack(spacing:10) {
-            TextField("提交信息",text:$message,axis:.vertical).lineLimit(1...4).padding(.horizontal,6)
-                .disabled(updating)
-            HStack {
-                Spacer()
-                Button(stage ? "全部暂存" : "提交") {
-                    if stage { apply(paths:git.pending.map(\.path)) }
-                    else { apply(paths:[],commit:commitMessage) }
-                }.font(.system(size:13,weight:.medium)).foregroundStyle(.white).padding(.horizontal,16)
-                    .frame(height:37).background(Color(white:0.09),in:Capsule())
-                    .disabled(blocked || (stage ? git.pending.isEmpty : commitMessage.isEmpty))
-                    .opacity(blocked || (stage ? git.pending.isEmpty : commitMessage.isEmpty) ? 0.45 : 1)
+        let detached = git.branch == "HEAD" || (root == app.folder && app.isActiveWorktreeDetached)
+        return VStack(spacing:8) {
+            if detached {
+                HStack(alignment:.top,spacing:6) {
+                    Image(systemName:"info.circle").font(.caption).foregroundStyle(muted).padding(.top,1)
+                    Text("当前处于分离 HEAD；在此提交会保留在当前工作树，如需长期保存或推送，请在「分支和储藏」中新建本地分支。")
+                        .font(.caption2).foregroundStyle(muted)
+                        .frame(maxWidth:.infinity,alignment:.leading)
+                }
+                .padding(.horizontal,16)
             }
-        }.padding(12).background(.white,in:RoundedRectangle(cornerRadius:22))
-            .overlay(RoundedRectangle(cornerRadius:22).stroke(diffDivider)).padding(15)
+            VStack(spacing:10) {
+                TextField("提交信息",text:$message,axis:.vertical).lineLimit(1...4).padding(.horizontal,6)
+                    .disabled(updating)
+                HStack {
+                    Spacer()
+                    Button(stage ? "全部暂存" : "提交") {
+                        if stage { apply(paths:git.pending.map(\.path)) }
+                        else { apply(paths:[],commit:commitMessage) }
+                    }.font(.system(size:13,weight:.medium)).foregroundStyle(.white).padding(.horizontal,16)
+                        .frame(height:37).background(Color(white:0.09),in:Capsule())
+                        .disabled(blocked || (stage ? git.pending.isEmpty : commitMessage.isEmpty))
+                        .opacity(blocked || (stage ? git.pending.isEmpty : commitMessage.isEmpty) ? 0.45 : 1)
+                }
+            }.padding(12).background(.white,in:RoundedRectangle(cornerRadius:22))
+                .overlay(RoundedRectangle(cornerRadius:22).stroke(diffDivider)).padding(.horizontal,15).padding(.bottom,15)
+        }
     }
 
     private func reload() async {

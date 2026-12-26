@@ -64,4 +64,35 @@ final class GitHubDeviceFlowTests: XCTestCase {
             XCTAssertEqual(requests,2)
         }
     }
+
+    func testBackgroundResumeAndTransientDisconnectContinueAuthorization() async throws {
+        var activeChecks = 0
+        var attempts = 0
+        let flow = try GitHubDeviceFlow(
+            clientID: "demoClientID",
+            request: { [payload] request in
+                if request.url?.path == "/login/device/code" {
+                    return (Data(payload.utf8), 200)
+                }
+                attempts += 1
+                if attempts == 1 {
+                    // Simulate transient socket drop during external browser background switch.
+                    throw URLError(.networkConnectionLost)
+                }
+                if attempts == 2 {
+                    return (Data(#"{"error":"authorization_pending"}"#.utf8), 200)
+                }
+                return (Data(#"{"access_token":"resumed-token","token_type":"bearer"}"#.utf8), 200)
+            },
+            wait: { _ in },
+            waitUntilActive: {
+                activeChecks += 1
+            }
+        )
+        let challenge = try await flow.start(privateRepos: false, workflows: false)
+        let grant = try await flow.authorize(challenge)
+        XCTAssertEqual(grant.token, "resumed-token")
+        XCTAssertEqual(attempts, 3)
+        XCTAssertEqual(activeChecks, 3)
+    }
 }

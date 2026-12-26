@@ -10,6 +10,11 @@ struct GitHubDeviceFlow {
     private let clientID: String
     private let request: (URLRequest) async throws -> (Data,Int)
     private let wait: (Int) async throws -> Void
+    private let waitUntilActive: (() async throws -> Void)?
+
+    private enum TransportError: Error {
+        case disconnected
+    }
 
     struct Challenge {
         let userCode: String
@@ -30,7 +35,8 @@ struct GitHubDeviceFlow {
     }
 
     init(clientID: String, request: ((URLRequest) async throws -> (Data,Int))? = nil,
-         wait: @escaping (Int) async throws -> Void = { try await Task.sleep(for:.seconds($0)) }) throws {
+         wait: @escaping (Int) async throws -> Void = { try await Task.sleep(for:.seconds($0)) },
+         waitUntilActive: (() async throws -> Void)? = nil) throws {
         let value = clientID.trimmingCharacters(in:.whitespacesAndNewlines)
         guard (8...32).contains(value.utf8.count),
               value.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) else {
@@ -38,6 +44,7 @@ struct GitHubDeviceFlow {
         }
         self.clientID = value
         self.wait = wait
+        self.waitUntilActive = waitUntilActive
         self.request = request ?? { req in
             let (data,response) = try await Self.session.data(for:req)
             return (data,(response as? HTTPURLResponse)?.statusCode ?? 0)
@@ -60,15 +67,30 @@ struct GitHubDeviceFlow {
 
     func authorize(_ challenge: Challenge) async throws -> Grant {
         var interval = challenge.interval
+        var consecutiveTransportDrops = 0
         while ContinuousClock.now < challenge.deadline {
             try Task.checkCancellation()
             try await wait(interval)
             try Task.checkCancellation()
+            if let waitUntilActive {
+                try await waitUntilActive()
+                try Task.checkCancellation()
+            }
             guard ContinuousClock.now < challenge.deadline else { break }
-            let reply = try await post("oauth/access_token",[
-                "device_code":challenge.deviceCode,
-                "grant_type":"urn:ietf:params:oauth:grant-type:device_code"
-            ])
+            let reply: Reply
+            do {
+                reply = try await post("oauth/access_token",[
+                    "device_code":challenge.deviceCode,
+                    "grant_type":"urn:ietf:params:oauth:grant-type:device_code"
+                ], allowTransportRetry: true)
+                consecutiveTransportDrops = 0
+            } catch TransportError.disconnected {
+                consecutiveTransportDrops += 1
+                if consecutiveTransportDrops >= 5 {
+                    throw Failure("无法连接 GitHub，请检查网络后重试。")
+                }
+                continue
+            }
             switch reply.error {
             case "authorization_pending": continue
             case "slow_down":
@@ -88,7 +110,7 @@ struct GitHubDeviceFlow {
         (1...4096).contains(value.utf8.count) && value.utf8.allSatisfy { (33...126).contains($0) }
     }
 
-    private func post(_ path:String,_ fields:[String:String]) async throws -> Reply {
+    private func post(_ path:String,_ fields:[String:String], allowTransportRetry: Bool = false) async throws -> Reply {
         try Task.checkCancellation()
         var request = URLRequest(url:URL(string:"https://github.com/login/" + path)!,timeoutInterval:30)
         request.httpMethod = "POST"
@@ -107,6 +129,7 @@ struct GitHubDeviceFlow {
         do { (data,status) = try await self.request(request) }
         catch {
             try Task.checkCancellation()
+            if allowTransportRetry { throw TransportError.disconnected }
             throw Failure("无法连接 GitHub，请检查网络后重试。")
         }
         try Task.checkCancellation()

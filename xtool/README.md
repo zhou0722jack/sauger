@@ -1,5 +1,9 @@
 # 在 WSL2 本地打包 Sauger
 
+如需在应用内编译 iOS arm64 项目，请先阅读 [原生构建、SDK 要求和组件许可](../docs/native-build.md)。加 `-Nyxian` 生成含 MDK 的包到 `xtool/dist/mdk/`，复核时也加该参数。下文为默认构建。
+
+要用指定版本并保留默认输出，见 [iPhoneOS 26.5 隔离构建](../docs/native-build.md#iphoneos-265-隔离构建)。`-SDKPath` 和 `-SDKVersion` 必须成对指定，`-CheckSDK` 只验证选择结果。指定版本的 `-Verify` 只接受版本号，无需再次提供 SDK。
+
 从仓库根目录运行 PowerShell。默认使用当前工作区，包含未提交的改动和 Git 未忽略的新增源码。
 
 ```powershell
@@ -39,5 +43,5 @@ python3 -B xtool/verify.py         # 单独复核已生成的包
 
 1. 从 App、Sources、Engine、指定的 ci 资源脚本、Info.plist 和 Sauger.xcconfig 选取输入。排除已有的 Engine/assets、构建输出及其他无关文件。仅在暂存区统一文本换行、生成 Package.swift 和 xtool.yml。把 App 与 SaugerCore 合为 Swift 目标，按需补上 `import DeviceShell`。将 NativeNode.c 放入 DeviceShell，启用原生 Git 和 WASI。
 2. `prepare.sh` 运行项目自带的语言与前端资源准备脚本。先用 wasip1/wasm 构建 go.wasm，再以 `GOOS=ios GOARCH=arm64 CGO_ENABLED=1`、`-tags sauger -buildmode=c-archive` 生成 iPhoneOS 静态引擎。Clang 目标为 `arm64-apple-ios17.0`，Go 链接器显式使用 `-extar=llvm-ar` 生成 Apple 归档索引。
-3. 运行 `xtool dev build -c release --triple arm64-apple-ios17.0`，在未签名主程序副本中去掉 Linux 工具链的绝对 RPATH。只打包动态 NodeMobile 的二进制和 plist。libgit2 静态链接，并补齐双方及语言组件的 Notices。使用项目配置补全版本、中文、后台任务标识、公开客户端 ID、场景、方向及文件共享等 plist 字段。
+3. 运行 `xtool dev build -c release --triple arm64-apple-ios17.0`，链接时使用 -S 排除调试记录，映射 Swift 源码路径，并在未签名主程序副本中去掉 Linux 工具链的绝对 RPATH。只打包动态 NodeMobile 的二进制和 plist。libgit2 静态链接，并补齐双方及语言组件的 Notices。使用项目配置补全版本、中文、后台任务标识、公开客户端 ID、场景、方向及文件共享等 plist 字段。
 4. Python zipfile 写入 Payload 并保留可执行权限。验证 ZIP CRC、包结构、两份 Mach-O 的架构、平台、最低系统版本、动态依赖、签名缺失、原生 Git 和运行时符号、plist、Notices 及 SHA-256。对主程序内嵌的 7 份基础资源和 5 份前端模块逐份定位并校验内容哈希。按项目 iOS 策略，Swift、Objective-C 和 Rust 的大型按需组件只准备和抽查，不内嵌。此流程不运行 macOS 测试、模拟器或真机测试。

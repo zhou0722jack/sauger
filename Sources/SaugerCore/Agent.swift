@@ -209,7 +209,7 @@ struct Agent {
                     if let text = result as? String {
                         // Read the status before the model's output budget can truncate it.
                         failed = Entry.unsuccessfulResult(name,text)
-                        if name == "exec_command" || name == "write_stdin" { display = text }
+                        if ["exec_command","write_stdin","native_build"].contains(name) { display = text }
                         let maxChars = min(10000, max(1, args["max_output_tokens"] as? Int ?? 8000)) * 3
                         result = text.count > maxChars ? String(text.prefix(maxChars)) + "\n[输出已截断]" : text
                     }

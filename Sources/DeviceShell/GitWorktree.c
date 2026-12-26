@@ -314,29 +314,77 @@ static int write_all(int fd, const char *buf, size_t len) {
     return 0;
 }
 
+static int is_commit_sha(const char *s) {
+    if (!s) return 0;
+    size_t len = strlen(s);
+    if (len != 40) return 0;
+    for (size_t i = 0; i < 40; ++i) {
+        unsigned char c = (unsigned char)s[i];
+        int hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!hex) return 0;
+    }
+    return 1;
+}
+
+// Returns: 1 = oid is reachable from at least one local branch, 0 = not reachable, -1 = error.
+static int is_oid_on_any_local_branch(git_repository *repo, const git_oid *oid) {
+    git_branch_iterator *it = NULL;
+    git_reference *ref = NULL;
+    git_branch_t kind;
+    int rc = git_branch_iterator_new(&it, repo, GIT_BRANCH_LOCAL);
+    if (rc < 0) return -1;
+    int reachable = 0;
+    while ((rc = git_branch_next(&ref, &kind, it)) == 0) {
+        const git_oid *tip = git_reference_target(ref);
+        if (tip) {
+            if (git_oid_equal(tip, oid)) {
+                reachable = 1;
+            } else {
+                int desc = git_graph_descendant_of(repo, tip, oid);
+                if (desc == 1) reachable = 1;
+                else if (desc < 0) {
+                    git_reference_free(ref);
+                    git_branch_iterator_free(it);
+                    return -1;
+                }
+            }
+        }
+        git_reference_free(ref);
+        ref = NULL;
+        if (reachable) break;
+    }
+    git_reference_free(ref);
+    git_branch_iterator_free(it);
+    if (rc != 0 && rc != GIT_ITEROVER) return -1;
+    return reachable;
+}
+
+static int write_new_file_nofollow(int dir_fd, const char *filename, const char *content, size_t len) {
+    int fd = openat(dir_fd, filename, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
+    if (fd < 0) return -1;
+    int rc = write_all(fd, content, len);
+    if (!rc) fsync(fd);
+    if (close(fd) != 0) rc = -1;
+    if (rc < 0) unlinkat(dir_fd, filename, 0);
+    return rc;
+}
+
 static int write_marker(git_repository *repo, const char *admin_name, const char *folder,
                         const char *branch, const struct stat *main_st,
                         const struct stat *target_st) {
+    const char *recorded_branch = (branch && *branch) ? branch : "HEAD";
     char content[2048];
     int n = snprintf(content, sizeof(content),
                      "%s\nname=%s\nfolder=%s\nbranch=%s\nmain_dev=%lld\nmain_ino=%llu\n"
                      "target_dev=%lld\ntarget_ino=%llu\n",
-                     SG_WT_MARKER_MAGIC, admin_name, folder, branch,
+                     SG_WT_MARKER_MAGIC, admin_name, folder, recorded_branch,
                      (long long)main_st->st_dev, (unsigned long long)main_st->st_ino,
                      (long long)target_st->st_dev, (unsigned long long)target_st->st_ino);
     if (n <= 0 || (size_t)n >= sizeof(content)) return -1;
 
     int admin_fd = open_wt_admin_dir(repo, admin_name);
     if (admin_fd < 0) return -1;
-    int fd = openat(admin_fd, SG_WT_MARKER_FILE, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
-    if (fd < 0) {
-        close(admin_fd);
-        return -1;
-    }
-    int rc = write_all(fd, content, (size_t)n);
-    if (!rc) fsync(fd);
-    if (close(fd) != 0) rc = -1;
-    if (rc < 0) unlinkat(admin_fd, SG_WT_MARKER_FILE, 0);
+    int rc = write_new_file_nofollow(admin_fd, SG_WT_MARKER_FILE, content, (size_t)n);
     close(admin_fd);
     return rc;
 }
@@ -567,12 +615,13 @@ static int unlink_tree_contents(int dir_fd, int depth, size_t *total, size_t lim
 }
 
 // Returns: 1 = clean and safe, 0 = dirty/unsafe, -1 = error/unknown.
-static int check_wt_clean(git_worktree *wt, const struct stat *target_st, int admin_fd,
-                          const char *target_path, size_t entry_limit,
+static int check_wt_clean(git_repository *main_repo, git_worktree *wt, const struct stat *target_st,
+                          int admin_fd, const char *target_path, size_t entry_limit,
                           char *reason, size_t rcap) {
     git_repository *wt_repo = NULL;
     git_index *index = NULL;
     git_status_list *slist = NULL;
+    git_reference *wt_head = NULL;
     int target_fd = -1;
     int verdict = -1;
     struct stat st, admin_st;
@@ -614,6 +663,23 @@ static int check_wt_clean(git_worktree *wt, const struct stat *target_st, int ad
                                                     : "无法检查工作树 HEAD 状态");
         verdict = unborn > 0 ? 0 : -1;
         goto done;
+    }
+    if (git_repository_head_detached(wt_repo) == 1) {
+        if (git_repository_head(&wt_head, wt_repo) < 0 || !git_reference_target(wt_head)) {
+            if (reason && rcap) snprintf(reason, rcap, "无法检查分离 HEAD 提交状态，已拒绝清理");
+            verdict = -1;
+            goto done;
+        }
+        int reachable = is_oid_on_any_local_branch(main_repo, git_reference_target(wt_head));
+        if (reachable != 1) {
+            if (reason && rcap)
+                snprintf(reason, rcap, "%s",
+                         reachable == 0
+                             ? "工作树处于分离 HEAD 且包含未归属任何本地分支的提交，请先新建分支保留提交，已拒绝清理"
+                             : "无法确认分离 HEAD 提交是否已被本地分支保留，已拒绝清理");
+            verdict = reachable == 0 ? 0 : -1;
+            goto done;
+        }
     }
     if (git_repository_index(&index, wt_repo) < 0) goto done;
     if (git_index_has_conflicts(index)) {
@@ -667,6 +733,7 @@ static int check_wt_clean(git_worktree *wt, const struct stat *target_st, int ad
 
 done:
     if (target_fd >= 0) close(target_fd);
+    git_reference_free(wt_head);
     git_status_list_free(slist);
     git_index_free(index);
     git_repository_free(wt_repo);
@@ -715,21 +782,39 @@ static int open_main_repo(const char *repo_path, git_repository **out_repo,
     return 0;
 }
 
-static int resolve_base_commit(git_repository *repo, const char *base_branch,
+static int resolve_base_commit(git_repository *repo, const char *base_spec,
                                git_commit **out_commit, char sha[41],
                                char *out, size_t cap) {
     git_reference *ref = NULL;
     int rc;
-    if (!base_branch || !*base_branch) {
+    if (!base_spec || !*base_spec) {
         int unborn = git_repository_head_unborn(repo);
         if (unborn < 0) return fail_git_code(out, cap, unborn, "无法读取 HEAD 状态");
         if (unborn) return fail_msg(out, cap, "请先完成首次提交，再创建工作树");
         rc = git_repository_head(&ref, repo);
         if (rc < 0) return fail_git_code(out, cap, rc, "无法读取 HEAD");
+    } else if (is_commit_sha(base_spec)) {
+        // Prefer an explicit local branch only if one literally shares this 40-hex name;
+        // otherwise look up the exact commit OID (supports detached HEAD & any worktree commit).
+        rc = git_branch_lookup(&ref, repo, base_spec, GIT_BRANCH_LOCAL);
+        if (rc == GIT_ENOTFOUND) {
+            git_oid oid;
+            if (git_oid_fromstr(&oid, base_spec) < 0)
+                return fail_msg(out, cap, "基础提交编号无效");
+            rc = git_commit_lookup(out_commit, repo, &oid);
+            if (rc < 0) return fail_git_code(out, cap, rc, "找不到指定的基础提交");
+            git_oid_tostr(sha, 41, &oid);
+            return 0;
+        }
+        if (rc < 0) return fail_git_code(out, cap, rc, "无法查询基础分支或提交");
+        if (git_reference_type(ref) != GIT_REFERENCE_DIRECT) {
+            git_reference_free(ref);
+            return fail_msg(out, cap, "不支持从符号引用创建工作树");
+        }
     } else {
-        if (!is_valid_local_branch(base_branch))
-            return fail_msg(out, cap, "基础分支名无效，仅支持本地分支短名称");
-        rc = git_branch_lookup(&ref, repo, base_branch, GIT_BRANCH_LOCAL);
+        if (!is_valid_local_branch(base_spec))
+            return fail_msg(out, cap, "基础分支或提交无效，请提供本地分支短名称或 40 位提交编号");
+        rc = git_branch_lookup(&ref, repo, base_spec, GIT_BRANCH_LOCAL);
         if (rc == GIT_ENOTFOUND) return fail_msg(out, cap, "找不到指定的本地基础分支");
         if (rc < 0) return fail_git_code(out, cap, rc, "无法查询本地基础分支");
         if (git_reference_type(ref) != GIT_REFERENCE_DIRECT) {
@@ -898,7 +983,7 @@ static int op_list(git_repository *repo, const struct stat *main_st,
                             }
                             git_repository_free(wt_repo);
                         }
-                        clean = check_wt_clean(wt, &wt_st, admin_fd, wt_clean_path,
+                        clean = check_wt_clean(repo, wt, &wt_st, admin_fd, wt_clean_path,
                                                SG_WT_LIST_ENTRY_LIMIT, NULL, 0);
                     } else {
                         clean = 0;
@@ -929,12 +1014,208 @@ static int op_list(git_repository *repo, const struct stat *main_st,
     return 0;
 }
 
+static void rollback_created_detached(const char *target_parent, const char *target_leaf,
+                                      int created_target, git_repository *repo,
+                                      const char *admin_name, int created_admin) {
+    if (created_target) {
+        int parent_fd = open_dir_nofollow(target_parent);
+        if (parent_fd >= 0) {
+            int target_fd = openat(parent_fd, target_leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            if (target_fd >= 0) {
+                size_t total = 0;
+                (void)unlink_tree_contents(target_fd, 0, &total, SG_WT_REMOVE_ENTRY_LIMIT);
+                close(target_fd);
+            }
+            unlinkat(parent_fd, target_leaf, AT_REMOVEDIR);
+            close(parent_fd);
+        }
+    }
+    if (created_admin) {
+        int common_fd = open_dir_nofollow(git_repository_commondir(repo));
+        if (common_fd >= 0) {
+            int wts_fd = openat(common_fd, "worktrees", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+            if (wts_fd >= 0) {
+                int admin_fd = openat(wts_fd, admin_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+                if (admin_fd >= 0) {
+                    static const char *const files[] = {
+                        "HEAD", "gitdir", "commondir", "index", SG_WT_MARKER_FILE, NULL
+                    };
+                    for (int i = 0; files[i]; ++i) unlinkat(admin_fd, files[i], 0);
+                    close(admin_fd);
+                }
+                unlinkat(wts_fd, admin_name, AT_REMOVEDIR);
+                close(wts_fd);
+            }
+            close(common_fd);
+        }
+    }
+}
+
+static int op_create_detached(git_repository *repo, const struct stat *main_st,
+                              const struct stat *main_parent_st, const char *name,
+                              const char *target_parent, const char *target_leaf,
+                              const char *target_path, const char *base_sha,
+                              char *out, size_t cap) {
+    char common_clean[PATH_MAX], admin_path[PATH_MAX], target_clean[PATH_MAX];
+    char gitfile_body[PATH_MAX + 32], gitdir_body[PATH_MAX + 16], head_body[48];
+    if (copy_no_trailing_slash(git_repository_commondir(repo), common_clean, sizeof(common_clean)) < 0 ||
+        copy_no_trailing_slash(target_path, target_clean, sizeof(target_clean)) < 0)
+        return fail_msg(out, cap, "工作树路径过长");
+
+    int an = snprintf(admin_path, sizeof(admin_path), "%s/worktrees/%s", common_clean, name);
+    int gn = snprintf(gitfile_body, sizeof(gitfile_body), "gitdir: %s\n", admin_path);
+    int dn = snprintf(gitdir_body, sizeof(gitdir_body), "%s/.git\n", target_clean);
+    int hn = snprintf(head_body, sizeof(head_body), "%s\n", base_sha);
+    if (an <= 0 || (size_t)an >= sizeof(admin_path) ||
+        gn <= 0 || (size_t)gn >= sizeof(gitfile_body) ||
+        dn <= 0 || (size_t)dn >= sizeof(gitdir_body) ||
+        hn <= 0 || (size_t)hn >= sizeof(head_body))
+        return fail_msg(out, cap, "工作树元数据路径过长");
+
+    int common_fd = -1, wts_fd = -1, admin_fd = -1, parent_fd = -1, target_fd = -1;
+    int created_admin = 0, created_target = 0;
+    git_worktree *wt = NULL;
+    git_repository *wt_repo = NULL;
+    int rc = -1;
+    struct stat opened_parent_st, target_st, opened_target_st, gitfile_st;
+
+    common_fd = open_dir_nofollow(common_clean);
+    if (common_fd < 0) {
+        fail_msg(out, cap, "无法安全打开主仓库 .git 目录");
+        goto rollback;
+    }
+    if (mkdirat(common_fd, "worktrees", 0755) != 0 && errno != EEXIST) {
+        fail_msg(out, cap, "无法创建 worktrees 元数据目录");
+        goto rollback;
+    }
+    wts_fd = openat(common_fd, "worktrees", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    close(common_fd);
+    common_fd = -1;
+    if (wts_fd < 0) {
+        fail_msg(out, cap, "无法安全打开 worktrees 目录");
+        goto rollback;
+    }
+    if (mkdirat(wts_fd, name, 0755) != 0) {
+        fail_msg(out, cap, errno == EEXIST ? "工作树记录名称已存在" : "无法创建工作树元数据目录");
+        goto rollback;
+    }
+    created_admin = 1;
+    admin_fd = openat(wts_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    close(wts_fd);
+    wts_fd = -1;
+    if (admin_fd < 0) {
+        fail_msg(out, cap, "无法安全打开新建的工作树元数据目录");
+        goto rollback;
+    }
+
+    parent_fd = open_dir_nofollow(target_parent);
+    if (parent_fd < 0 || fstat(parent_fd, &opened_parent_st) != 0 ||
+        !same_inode(&opened_parent_st, main_parent_st)) {
+        fail_msg(out, cap, "项目根目录不可用或已发生变化");
+        goto rollback;
+    }
+    if (mkdirat(parent_fd, target_leaf, 0755) != 0) {
+        fail_msg(out, cap, errno == EEXIST ? "目标工作树目录已存在" : "无法创建目标工作树目录");
+        goto rollback;
+    }
+    created_target = 1;
+    target_fd = openat(parent_fd, target_leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+    close(parent_fd);
+    parent_fd = -1;
+    if (target_fd < 0) {
+        fail_msg(out, cap, "无法安全打开新建的工作树目录");
+        goto rollback;
+    }
+
+    if (write_new_file_nofollow(admin_fd, "commondir", "../..\n", 6) < 0 ||
+        write_new_file_nofollow(admin_fd, "gitdir", gitdir_body, (size_t)dn) < 0 ||
+        write_new_file_nofollow(admin_fd, "HEAD", head_body, (size_t)hn) < 0 ||
+        write_new_file_nofollow(target_fd, ".git", gitfile_body, (size_t)gn) < 0) {
+        fail_msg(out, cap, "写入工作树元数据失败，已回滚");
+        goto rollback;
+    }
+
+    close(admin_fd); admin_fd = -1;
+    close(target_fd); target_fd = -1;
+
+    rc = git_worktree_lookup(&wt, repo, name);
+    if (rc < 0) {
+        fail_git_code(out, cap, rc, "校验新建工作树失败，已回滚");
+        goto rollback;
+    }
+    rc = git_worktree_validate(wt);
+    if (rc < 0) {
+        fail_git_code(out, cap, rc, "工作树元数据校验失败，已回滚");
+        goto rollback;
+    }
+    rc = git_repository_open_from_worktree(&wt_repo, wt);
+    if (rc < 0) {
+        fail_git_code(out, cap, rc, "无法打开新建的分离 HEAD 工作树，已回滚");
+        goto rollback;
+    }
+    if (git_repository_is_worktree(wt_repo) != 1 || git_repository_head_detached(wt_repo) != 1) {
+        fail_msg(out, cap, "新建工作树未进入预期的分离 HEAD 状态，已回滚");
+        goto rollback;
+    }
+
+    git_checkout_options copts = GIT_CHECKOUT_OPTIONS_INIT;
+    copts.checkout_strategy = GIT_CHECKOUT_SAFE | GIT_CHECKOUT_DONT_OVERWRITE_IGNORED;
+    rc = git_checkout_head(wt_repo, &copts);
+    if (rc < 0) {
+        fail_git_code(out, cap, rc, "检出工作树文件失败，已回滚");
+        goto rollback;
+    }
+    git_repository_free(wt_repo); wt_repo = NULL;
+    git_worktree_free(wt); wt = NULL;
+
+    target_fd = open_dir_nofollow(target_clean);
+    int valid_target = target_fd >= 0 &&
+                       lstat_no_slash(target_clean, &target_st) == 0 && S_ISDIR(target_st.st_mode) &&
+                       fstat(target_fd, &opened_target_st) == 0 && same_inode(&opened_target_st, &target_st) &&
+                       fstatat(target_fd, ".git", &gitfile_st, AT_SYMLINK_NOFOLLOW) == 0 &&
+                       S_ISREG(gitfile_st.st_mode) && gitfile_st.st_nlink == 1;
+    if (target_fd >= 0) { close(target_fd); target_fd = -1; }
+    if (!valid_target) {
+        fail_msg(out, cap, "校验工作树目录或 .git 文件失败，已回滚");
+        goto rollback;
+    }
+
+    if (write_marker(repo, name, target_leaf, NULL, main_st, &target_st) < 0) {
+        fail_msg(out, cap, "写入应用归属标记失败，已回滚");
+        goto rollback;
+    }
+
+    JsonBuf jb = {out, cap, 0, 0};
+    j_raw(&jb, "{\"name\":"); j_str(&jb, name);
+    j_raw(&jb, ",\"folder_name\":"); j_str(&jb, target_leaf);
+    j_raw(&jb, ",\"branch\":null,\"detached\":true,\"base_sha\":"); j_str(&jb, base_sha);
+    j_raw(&jb, "}");
+    if (jb.overflow) {
+        fail_msg(out, cap, "工作树已创建，但返回结果过长");
+        return -1;
+    }
+    return 0;
+
+rollback:
+    git_repository_free(wt_repo);
+    git_worktree_free(wt);
+    if (target_fd >= 0) close(target_fd);
+    if (parent_fd >= 0) close(parent_fd);
+    if (admin_fd >= 0) close(admin_fd);
+    if (wts_fd >= 0) close(wts_fd);
+    if (common_fd >= 0) close(common_fd);
+    rollback_created_detached(target_parent, target_leaf, created_target, repo, name, created_admin);
+    return -1;
+}
+
 static int op_create(git_repository *repo, const struct stat *main_st,
                      const struct stat *main_parent_st, const char *name,
                      const char *target_path, const char *branch, const char *base_branch,
                      char *out, size_t cap) {
     if (!is_valid_admin_name(name)) return fail_msg(out, cap, "工作树记录名称无效");
-    if (!is_valid_local_branch(branch)) return fail_msg(out, cap, "新分支名无效");
+    int detached_mode = (!branch || !*branch);
+    if (!detached_mode && !is_valid_local_branch(branch))
+        return fail_msg(out, cap, "新分支名无效");
 
     char target_parent[PATH_MAX], target_leaf[256];
     if (split_abs_path(target_path, target_parent, sizeof(target_parent),
@@ -990,22 +1271,39 @@ static int op_create(git_repository *repo, const struct stat *main_st,
     git_strarray_dispose(&wts);
     if (wt_collided) return fail_msg(out, cap, "已有工作树记录指向同名目录");
 
-    git_reference *existing_branch = NULL;
-    rc = git_branch_lookup(&existing_branch, repo, branch, GIT_BRANCH_LOCAL);
-    if (rc == 0) {
-        git_reference_free(existing_branch);
-        return fail_msg(out, cap, "分支已存在，请使用新的分支名");
-    }
-    if (rc != GIT_ENOTFOUND) return fail_git_code(out, cap, rc, "无法检查目标分支");
-
-    int branch_ci = branch_collides_case_insensitive(repo, branch);
-    if (branch_ci < 0) return fail_msg(out, cap, "无法检查本地分支冲突");
-    if (branch_ci > 0) return fail_msg(out, cap, "已存在仅大小写不同的本地分支");
-
     git_commit *base_commit = NULL;
     char base_sha[41];
     if (resolve_base_commit(repo, base_branch, &base_commit, base_sha, out, cap) < 0)
         return -1;
+
+    if (detached_mode) {
+        git_commit_free(base_commit);
+        return op_create_detached(repo, main_st, main_parent_st, name,
+                                  target_parent, target_leaf, target_path,
+                                  base_sha, out, cap);
+    }
+
+    git_reference *existing_branch = NULL;
+    rc = git_branch_lookup(&existing_branch, repo, branch, GIT_BRANCH_LOCAL);
+    if (rc == 0) {
+        git_reference_free(existing_branch);
+        git_commit_free(base_commit);
+        return fail_msg(out, cap, "分支已存在，请使用新的分支名");
+    }
+    if (rc != GIT_ENOTFOUND) {
+        git_commit_free(base_commit);
+        return fail_git_code(out, cap, rc, "无法检查目标分支");
+    }
+
+    int branch_ci = branch_collides_case_insensitive(repo, branch);
+    if (branch_ci < 0) {
+        git_commit_free(base_commit);
+        return fail_msg(out, cap, "无法检查本地分支冲突");
+    }
+    if (branch_ci > 0) {
+        git_commit_free(base_commit);
+        return fail_msg(out, cap, "已存在仅大小写不同的本地分支");
+    }
 
     git_reference *new_branch = NULL;
     rc = git_branch_create(&new_branch, repo, branch, base_commit, 0);
@@ -1048,7 +1346,7 @@ static int op_create(git_repository *repo, const struct stat *main_st,
     j_raw(&jb, "{\"name\":"); j_str(&jb, name);
     j_raw(&jb, ",\"folder_name\":"); j_str(&jb, target_leaf);
     j_raw(&jb, ",\"branch\":"); j_str(&jb, branch);
-    j_raw(&jb, ",\"base_sha\":"); j_str(&jb, base_sha);
+    j_raw(&jb, ",\"detached\":false,\"base_sha\":"); j_str(&jb, base_sha);
     j_raw(&jb, "}");
     if (jb.overflow) return fail_msg(out, cap, "工作树已创建，但返回结果过长");
     return 0;
@@ -1117,7 +1415,7 @@ static int op_remove(git_repository *repo, const struct stat *main_st,
     }
 
     char reason[256] = {0};
-    int clean = check_wt_clean(wt, &target_st, admin_fd, target_path,
+    int clean = check_wt_clean(repo, wt, &target_st, admin_fd, target_path,
                                SG_WT_REMOVE_ENTRY_LIMIT, reason, sizeof(reason));
     if (clean != 1) {
         ret = fail_msg(out, cap, reason[0] ? reason : "工作树不干净或无法校验，已拒绝清理");

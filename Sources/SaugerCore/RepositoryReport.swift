@@ -9,14 +9,23 @@ enum RepositoryReport {
         try action(root,includeDiff ? "report" : "status")
     }
 
+    private static let readOnlyOps: Set<String> = [
+        "status", "panel-status", "report", "branch", "current", "head-oid",
+        "state", "branches", "log", "diff", "diff-stat", "cached", "cached-stat",
+        "conflicts", "stash-list"
+    ]
+
     static func action(_ root: URL, _ op: String, _ arg: String = "", author: GitAuthor = GitAuthor()) throws -> String {
         try Task.checkCancellation()
         _ = try GitWorktrees.metadata(root)
         let capacity = 256 * 1024
         var chars = [CChar](repeating: 0, count: capacity)
-        let result = try GitOperations.withLock {
+        let runAction: () throws -> Int32 = {
             sg_git_action(root.path,op,arg,author.name,author.email,&chars,capacity)
         }
+        let result = readOnlyOps.contains(op)
+            ? try GitOperations.withWaitingLock(runAction)
+            : try GitOperations.withLock(runAction)
         try Task.checkCancellation()
         let text = String(cString: chars)
         guard result == 0 else { throw Failure("Git 操作失败 · \(text)") }

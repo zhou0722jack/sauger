@@ -44,6 +44,35 @@ enum BotChats {
         return (main.map { [$0] } ?? []) + tasks
     }
 
+    struct Summary: Equatable, Sendable {
+        let homeID: String?
+        let latestModified: Date?
+        let preview: String?
+        let chatCount: Int
+    }
+
+    /// Read-only summary across a bot's home and task chats for sidebar display.
+    static func summary(_ db: Journal, base: String, botID: String) throws -> Summary {
+        let all = try list(db, base: base, botID: botID)
+        let homeID = try home(db, base: base, botID: botID)?.id
+        guard let latest = all.max(by: { $0.modified < $1.modified }) else {
+            return Summary(homeID: homeID, latestModified: nil, preview: nil, chatCount: 0)
+        }
+        var snippet: String?
+        if let entry = try db.latestEntryPreview(conversationID: latest.id) {
+            let cleaned = entry.text
+                .replacingOccurrences(of: "\r\n", with: " ")
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleaned.isEmpty {
+                snippet = String(cleaned.prefix(80))
+            } else if !entry.title.isEmpty {
+                snippet = entry.title
+            }
+        }
+        return Summary(homeID: homeID, latestModified: latest.modified, preview: snippet, chatCount: all.count)
+    }
+
     static func open(_ db: Journal, base: String, botID: String, chatID: String? = nil) throws -> ConversationState {
         try validate(base: base, botID: botID)
         if let chatID, try home(db, base: base, botID: botID)?.id != chatID {

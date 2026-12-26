@@ -21,6 +21,8 @@ final class Session: ObservableObject {
     @Published var showBots = false
     @Published var focusedBotID: String?
     @Published var bots = [BotIdentity]()
+    @Published var botGroups = [BotGroup]()
+    @Published var botSummaries = [String:BotChats.Summary]()
     @Published private(set) var currentBot: BotIdentity?
     @Published private(set) var botPolicy = BotPolicy()
     @Published var botNotices = [String:Int]()
@@ -141,6 +143,15 @@ final class Session: ObservableObject {
     @Published private(set) var branches = [String:String]()
     private var sidebarScanTask: Task<Void,Never>?
     var branch: String? { folder.flatMap { branches[$0.lastPathComponent] } }
+    var isActiveWorktreeDetached: Bool {
+        guard let folderID = folder?.lastPathComponent else { return false }
+        for group in projectGroups {
+            if let node = group.worktree(folderID: folderID) {
+                return node.detached
+            }
+        }
+        return false
+    }
     var storeRoot: URL? { store?.root }
 
     func parentProjectID(for folderID: String) -> String {
@@ -193,12 +204,15 @@ final class Session: ObservableObject {
             groups[project.id] = (try? journal?.list(scope:key)) ?? []
         }
         otherConversations = groups
+        refreshBotSummaries()
+        refreshBotGroups()
         let snapshot = projects
         guard let root = store?.root else {
             projectGroups = ProjectWorktreeGrouper.provisionalGroups(
                 projects: snapshot,
                 previous: projectGroups,
-                branches: branches
+                branches: branches,
+                cachedParents: WorkspaceModelDefaults.allCachedParentProjects()
             )
             return
         }
@@ -534,7 +548,8 @@ final class Session: ObservableObject {
             projectGroups = ProjectWorktreeGrouper.provisionalGroups(
                 projects: projects,
                 previous: projectGroups,
-                branches: branches
+                branches: branches,
+                cachedParents: WorkspaceModelDefaults.allCachedParentProjects()
             )
             let saved = UserDefaults.standard.string(forKey:"selectedProject")
             let selected = projects.first { $0.id == saved }?.url
@@ -608,7 +623,8 @@ final class Session: ObservableObject {
         projectGroups = ProjectWorktreeGrouper.provisionalGroups(
             projects: projects,
             previous: projectGroups,
-            branches: branches
+            branches: branches,
+            cachedParents: WorkspaceModelDefaults.allCachedParentProjects()
         )
         sidebarRevealWorktree = folderID
         do {
@@ -644,7 +660,7 @@ final class Session: ObservableObject {
         in group: SidebarProjectGroup,
         source: SidebarWorktreeNode,
         folderInput: String,
-        branchInput: String,
+        branchInput: String? = nil,
         defaultModel: String?
     ) async throws -> GitWorktrees.Created {
         guard !isSecondary else { throw Failure("请在主会话中创建工作树") }
@@ -676,7 +692,11 @@ final class Session: ObservableObject {
         lastSelectedWorktreeByProject[group.id] = created.folderName
 
         projects = try store.projects()
-        branches[created.folderName] = created.branch
+        if let createdBranch = created.branch, !createdBranch.isEmpty {
+            branches[created.folderName] = createdBranch
+        } else {
+            branches.removeValue(forKey: created.folderName)
+        }
         let newNode = SidebarWorktreeNode(
             folderID: created.folderName,
             url: created.url,
@@ -684,7 +704,7 @@ final class Session: ObservableObject {
             isMain: false,
             isRepository: true,
             actualBranch: created.branch,
-            detached: false,
+            detached: created.detached,
             adminName: created.name
         )
         if let idx = projectGroups.firstIndex(where: { $0.id == group.id }) {
@@ -702,7 +722,8 @@ final class Session: ObservableObject {
             projectGroups = ProjectWorktreeGrouper.provisionalGroups(
                 projects: projects,
                 previous: projectGroups,
-                branches: branches
+                branches: branches,
+                cachedParents: WorkspaceModelDefaults.allCachedParentProjects()
             )
         }
         sidebarRevealWorktree = created.folderName
@@ -717,7 +738,7 @@ final class Session: ObservableObject {
         return created
     }
 
-    func select(_ name: String, openChat: Bool = true) throws {
+    func select(_ name: String, openChat: Bool = true, preservingBot: BotIdentity? = nil) throws {
         guard !isSecondary else { throw Failure("请在主会话中切换项目") }
         guard let store else { throw Failure("项目目录不可用") }
         let url = try store.open(name)
@@ -731,6 +752,15 @@ final class Session: ObservableObject {
         let parentID = parentProjectID(for: name)
         WorkspaceModelDefaults.setLastSelectedWorktree(name, projectID: parentID)
         lastSelectedWorktreeByProject[parentID] = name
+        if let bot = preservingBot {
+            folder = url
+            changes = ""
+            diagnostics = ""
+            creationReport = ""
+            try openBot(bot)
+            refreshBotGroups()
+            return
+        }
         if folder != url || currentBot != nil {
             folder = url
             changes = ""
@@ -738,6 +768,8 @@ final class Session: ObservableObject {
             creationReport = ""
             reset()
         }
+        refreshBotGroups()
+        refreshBotSummaries()
         if openChat { tab = 0; shelf = false }
     }
 
@@ -764,6 +796,8 @@ final class Session: ObservableObject {
     }
 
     func flushDraft() {
+        draftJob?.cancel()
+        draftJob = nil
         guard !inFlight, !loading, let id = currentID else { return }
         do { try journal?.saveDraft(draft,id:id) }
         catch { self.error = error.localizedDescription }
@@ -1315,6 +1349,7 @@ final class Session: ObservableObject {
                 activeStatusRunID = nil
                 if let list = try? threadList(journal) { conversations = list }
                 if isSecondary { parentSession?.refreshConversationList(for:scope,project:projectID) }
+                if currentBot != nil { refreshBotSummaries() }
             }
             // A large project can take time to snapshot. Preserve text typed
             // while preparing the current request.
@@ -1488,6 +1523,15 @@ extension Session {
             if GitWorktrees.toolNames.contains(name) {
                 let result = try await GitWorktrees.run(name,args,workspace:Workspace(folder),review:review)
                 self.projects = try store.projects()
+                let root = store.root
+                let snapshot = self.projects
+                let scanned = await Task.detached(priority: .utility) {
+                    ProjectWorktreeGrouper.group(projects: snapshot, projectsRoot: root)
+                }.value
+                if self.projects.map(\.id) == snapshot.map(\.id) {
+                    self.projectGroups = scanned
+                    WorkspaceModelDefaults.updateParentCache(from: scanned)
+                }
                 return result
             }
             #endif
@@ -1678,7 +1722,45 @@ extension Session {
                 counts[bot.id] = try BotMailbox.unreadCount(botID:bot.id) + questions + decisions
             }
             botNotices = counts
+            refreshBotSummaries()
+            refreshBotGroups()
         } catch { botIssue = error.localizedDescription }
+    }
+
+    func refreshBotSummaries() {
+        guard !isSecondary, let db = journal, folder != nil else {
+            botSummaries = [:]
+            return
+        }
+        var result = [String:BotChats.Summary]()
+        for bot in bots {
+            if let summary = try? BotChats.summary(db,base:baseScope,botID:bot.id) {
+                result[bot.id] = summary
+            }
+        }
+        botSummaries = result
+    }
+
+    func refreshBotGroups() {
+        guard !isSecondary else { return }
+        guard let folder, !endpoint.isEmpty else {
+            botGroups = []
+            return
+        }
+        botGroups = (try? BotGroups(project:folder.lastPathComponent,endpoint:endpoint).list()) ?? []
+    }
+
+    func isCurrentBotHomeChat() -> Bool {
+        guard let bot = currentBot else { return false }
+        guard let id = currentID else { return true }
+        if let homeID = botSummaries[bot.id]?.homeID {
+            return id == homeID
+        }
+        if let db = journal, folder != nil,
+           let homeID = try? BotChats.home(db,base:baseScope,botID:bot.id)?.id {
+            return id == homeID
+        }
+        return currentTitle == "主会话" || currentTitle == "主聊天"
     }
 
     private func threadList(_ db:Journal) throws -> [Conversation] {
@@ -1687,25 +1769,59 @@ extension Session {
     }
 
     func refreshBotChats() {
-        guard !isSecondary, currentBot != nil, let db = journal else { return }
-        do { conversations = try threadList(db) }
+        guard !isSecondary, currentBot != nil, let db = journal, folder != nil else { return }
+        do {
+            conversations = try threadList(db)
+            refreshBotSummaries()
+        }
         catch { botIssue = error.localizedDescription }
     }
 
     func openBot(_ bot:BotIdentity,chatID:String? = nil) throws {
         guard !isSecondary else { throw Failure("分屏会话不支持切换 Bot") }
-        guard !busy, let db = journal, folder != nil else { throw Failure("请先选择项目并等待当前任务结束") }
-        guard try BotStore.shared.bots().contains(bot) else { throw Failure("Bot 已更改或移除，请刷新") }
-        let policy = try BotGates.policy(botID:bot.id)
-        flushDraft()
-        let state = try BotChats.open(db,base:baseScope,botID:bot.id,chatID:chatID)
-        if state.id != currentID {
-            currentBot = bot
-            botPolicy = policy
-            loadConversation(state)
-            workerCount = policy.canDelegate && policy.canWrite ? 4 : 0
+        guard let latest = try BotStore.shared.bots().first(where:{ $0.id == bot.id }) else {
+            throw Failure("Bot 已更改或移除，请刷新")
         }
+        if busy {
+            let isSameTarget = currentBot?.id == latest.id && (chatID == nil || chatID == currentID)
+            if isSameTarget {
+                showBots = false
+                shelf = false
+                tab = 0
+                return
+            }
+            throw Failure("当前会话正在运行，请等待完成后再切换 Bot")
+        }
+        if let split = splitSession {
+            guard !split.busy else { throw Failure("分屏会话正在运行，请先停止或关闭分屏后再切换 Bot") }
+            closeSplitChat()
+        }
+        let policy = try BotGates.policy(botID:latest.id)
+        flushDraft()
+        guard folder != nil else {
+            currentBot = latest
+            botPolicy = policy
+            loadConversation(nil)
+            conversations = []
+            workerCount = policy.canDelegate && policy.canWrite ? 4 : 0
+            showBots = false
+            shelf = false
+            tab = 0
+            return
+        }
+        guard let db = journal else { throw Failure("本地会话存储不可用") }
+        let state = try BotChats.open(db,base:baseScope,botID:latest.id,chatID:chatID)
+        let needsLoad = state.id != currentID || currentBot?.id != latest.id
+        currentBot = latest
+        botPolicy = policy
+        if needsLoad {
+            loadConversation(state)
+        } else {
+            restoreModels()
+        }
+        workerCount = policy.canDelegate && policy.canWrite ? 4 : 0
         conversations = try threadList(db)
+        refreshBotSummaries()
         showBots = false
         shelf = false
         tab = 0

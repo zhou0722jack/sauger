@@ -30,10 +30,14 @@ let package = Package(
             dependencies: ["DeviceShell", "libgit2", "NodeMobile"],
             path: "XtoolSources/Sauger",
             swiftSettings: [
+                .unsafeFlags(["-file-prefix-map", "@STAGE@=/Sauger"]),
+                @NYXIAN_SWIFT@
                 .define("SAUGER_NATIVE_GIT"),
                 .define("SAUGER_WASI")
             ],
             linkerSettings: [
+                .unsafeFlags(["-Xlinker", "-S"]),
+                @NYXIAN_LINK@
                 .unsafeFlags(["-Xlinker", "@ENGINE@"]),
                 .linkedLibrary("sqlite3"),
                 .linkedLibrary("z"),

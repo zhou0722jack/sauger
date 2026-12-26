@@ -24,6 +24,7 @@ struct BotGroup: Identifiable, Codable, Equatable, Sendable {
     let endpoint: String
     var name: String
     var members: [String]
+    var avatar: String? = nil
     var turns: [Turn] = []
     var revision = Foundation.UUID().uuidString
     var pending: Bool { turns.last?.replies.contains { $0.status == .pending } == true }
@@ -90,13 +91,20 @@ struct BotGroups: Sendable {
     }
 
     @discardableResult
-    func save(_ previous: BotGroup?, name: String, members: [String]) throws -> BotGroup {
+    func save(_ previous: BotGroup?, name: String, members: [String], avatar: String? = nil) throws -> BotGroup {
         try store.transaction {
             var rooms = try all()
             let label = name.trimmingCharacters(in:.whitespacesAndNewlines)
             guard !label.isEmpty, label.count <= 48, label.utf8.count <= 192,
                   label.rangeOfCharacter(from:.controlCharacters.union(.newlines)) == nil else {
                 throw Failure("群名需为 1 至 48 个字符，不可含换行")
+            }
+            let normalizedAvatar: String?
+            if let raw = avatar?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                guard BotAvatar.isValid(raw) else { throw Failure("群头像格式无效") }
+                normalizedAvatar = raw
+            } else {
+                normalizedAvatar = nil
             }
             guard (2...8).contains(members.count), Set(members).count == members.count,
                   Set(members).isSubset(of:Set(try store.bots().map(\.id))) else {
@@ -114,12 +122,13 @@ struct BotGroups: Sendable {
                 }
                 rooms[i].name = label
                 rooms[i].members = members
+                if avatar != nil { rooms[i].avatar = normalizedAvatar }
                 rooms[i].revision = Foundation.UUID().uuidString
                 index = i
             } else {
                 index = rooms.count
                 rooms.append(BotGroup(id:Foundation.UUID().uuidString,project:project,
-                                      endpoint:endpoint,name:label,members:members))
+                                      endpoint:endpoint,name:label,members:members,avatar:normalizedAvatar))
             }
             try store.save(rooms,for:Self.key)
             return rooms[index]

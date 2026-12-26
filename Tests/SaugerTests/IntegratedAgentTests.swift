@@ -26,6 +26,7 @@ private actor DelegatingRelay: Transport {
         }
         if model == "lead" {
             XCTAssertTrue(names.contains("spawn_agent"))
+            XCTAssertTrue(names.contains("native_build"))
             XCTAssertTrue(names.contains("read_skill"))
             XCTAssertTrue(names.contains("propose_memory"))
             XCTAssertTrue(names.contains("read_webpage"))
@@ -43,7 +44,9 @@ private actor DelegatingRelay: Transport {
                 return reply("verified")
             }
         }
-        XCTAssertFalse(names.contains("spawn_agent") || names.contains("web_search") || names.contains("github_push"))
+        // The first-level worker still has delegation depth, but cannot build or use network tools.
+        XCTAssertTrue(names.contains("spawn_agent"))
+        XCTAssertFalse(names.contains("native_build") || names.contains("web_search") || names.contains("github_push"))
         XCTAssertTrue(names.contains("apply_patch"))
         XCTAssertTrue(names.contains("exec_command"))
         XCTAssertFalse((body["instructions"] as? String)?.contains("LOCAL_NOTE") == true)

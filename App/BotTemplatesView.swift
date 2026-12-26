@@ -74,8 +74,11 @@ struct BotTemplatesView: View {
             }.padding(.vertical,8)
         } label: {
             HStack(spacing:12) {
-                Text(template.avatar).font(.title2).accessibilityHidden(true)
-                Text(template.name).font(.body.weight(.medium))
+                BotAvatarView(avatar:template.avatar,colorHex:BotAvatar.defaultColorHex,size:34,circular:false)
+                VStack(alignment:.leading,spacing:2) {
+                    Text(template.name).font(.body.weight(.medium))
+                    Text(template.tagline).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                }
             }
             .accessibilityIdentifier("bot-template-" + template.id)
         }

@@ -76,24 +76,28 @@ enum ProjectWorktreeGrouper {
     }
 
     /// Fast, non-blocking provisional grouping used before an async filesystem/Git scan finishes.
-    /// Reuses previously known valid parent-child associations while keeping unknown folders accessible.
+    /// Reuses previously known valid parent-child associations (including persisted parent cache
+    /// for real linked `.git` files) while never merging independent `.git` directories or plain folders.
     static func provisionalGroups(
         projects: [ProjectStore.Project],
         previous: [SidebarProjectGroup],
-        branches: [String: String]
+        branches: [String: String],
+        cachedParents: [String: String] = [:]
     ) -> [SidebarProjectGroup] {
         let projectByID = Dictionary(uniqueKeysWithValues: projects.map { ($0.id, $0) })
         var claimed = Set<String>()
         var childrenByMain = [String: [SidebarWorktreeNode]]()
+        var previousNodes = [String: SidebarWorktreeNode]()
 
         for oldGroup in previous {
             guard let main = projectByID[oldGroup.id], isMainGitDirectory(main) else { continue }
             var linked = [SidebarWorktreeNode]()
             for node in oldGroup.worktrees where !node.isMain {
+                previousNodes[node.folderID] = node
                 guard let sibling = projectByID[node.folderID],
                       sibling.id != main.id,
                       !claimed.contains(sibling.id),
-                      sibling.isRepository else { continue }
+                      isLinkedGitFile(sibling) else { continue }
                 claimed.insert(sibling.id)
                 linked.append(SidebarWorktreeNode(
                     folderID: sibling.id,
@@ -107,9 +111,34 @@ enum ProjectWorktreeGrouper {
                 ))
             }
             if !linked.isEmpty {
-                childrenByMain[main.id] = linked.sorted {
-                    $0.folderID.localizedStandardCompare($1.folderID) == .orderedAscending
-                }
+                childrenByMain[main.id] = linked
+            }
+        }
+
+        // Apply persisted verified parent cache on cold launch / refresh ONLY for real linked `.git` files.
+        for project in projects where !claimed.contains(project.id) && isLinkedGitFile(project) {
+            guard let parentID = cachedParents[project.id],
+                  parentID != project.id,
+                  let main = projectByID[parentID],
+                  isMainGitDirectory(main) else { continue }
+            claimed.insert(project.id)
+            let old = previousNodes[project.id]
+            let node = SidebarWorktreeNode(
+                folderID: project.id,
+                url: project.url,
+                projectID: main.id,
+                isMain: false,
+                isRepository: true,
+                actualBranch: branches[project.id] ?? old?.actualBranch,
+                detached: old?.detached ?? (branches[project.id] == nil),
+                adminName: old?.adminName
+            )
+            childrenByMain[main.id, default: []].append(node)
+        }
+
+        for mainID in Array(childrenByMain.keys) {
+            childrenByMain[mainID]?.sort {
+                $0.folderID.localizedStandardCompare($1.folderID) == .orderedAscending
             }
         }
 
@@ -163,7 +192,8 @@ enum ProjectWorktreeGrouper {
                       let folderName = entry.folderName,
                       folderName != main.id,
                       !claimedSiblings.contains(folderName),
-                      let sibling = projectByID[folderName] else {
+                      let sibling = projectByID[folderName],
+                      isLinkedGitFile(sibling) else {
                     continue
                 }
                 let siblingCanonical = sibling.url.standardizedFileURL.resolvingSymlinksInPath()
@@ -251,6 +281,16 @@ enum ProjectWorktreeGrouper {
         return fm.fileExists(atPath: gitURL.appendingPathComponent("HEAD").path)
     }
 
+    static func isLinkedGitFile(_ project: ProjectStore.Project) -> Bool {
+        guard project.isRepository else { return false }
+        let fm = FileManager.default
+        let gitURL = project.url.appendingPathComponent(".git")
+        if (try? fm.destinationOfSymbolicLink(atPath: gitURL.path)) != nil {
+            return false
+        }
+        return (try? fm.attributesOfItem(atPath: gitURL.path)[.type] as? FileAttributeType) == .typeRegular
+    }
+
     private static func isCommitSHA(_ value: String) -> Bool {
         value.utf8.count == 40 && value.utf8.allSatisfy {
             (48...57).contains($0) || (97...102).contains($0)
@@ -306,11 +346,10 @@ enum ProjectWorktreeSelection {
 
 struct WorktreeSourceInspection: Equatable, Sendable {
     enum Readiness: Equatable, Sendable {
-        case ready(branch: String, headSHA: String, hasUncommittedChanges: Bool)
+        case ready(branch: String?, headSHA: String, detached: Bool, hasUncommittedChanges: Bool)
         case notGitRepository
         case repositoryBusy(state: String)
         case emptyRepository(unbornBranch: String?)
-        case detachedHEAD(headSHA: String?)
         case invalid(reason: String)
 
         var canCreate: Bool {
@@ -320,22 +359,24 @@ struct WorktreeSourceInspection: Equatable, Sendable {
 
         var branchName: String? {
             switch self {
-            case .ready(let branch, _, _): return branch
+            case .ready(let branch, _, _, _): return branch
             case .emptyRepository(let branch): return branch
             default: return nil
             }
         }
 
         var headSHA: String? {
-            switch self {
-            case .ready(_, let sha, _): return sha
-            case .detachedHEAD(let sha): return sha
-            default: return nil
-            }
+            if case .ready(_, let sha, _, _) = self { return sha }
+            return nil
+        }
+
+        var isDetached: Bool {
+            if case .ready(_, _, let detached, _) = self { return detached }
+            return false
         }
 
         var hasUncommittedChanges: Bool {
-            if case .ready(_, _, let dirty) = self { return dirty }
+            if case .ready(_, _, _, let dirty) = self { return dirty }
             return false
         }
 
@@ -350,8 +391,6 @@ struct WorktreeSourceInspection: Equatable, Sendable {
             case .emptyRepository(let branch):
                 let name = branch ?? "main"
                 return "来源分支 \(name) 尚无提交（空仓库）。请先在设置中填写 Git 身份并在源代码控制中完成首次提交，再创建工作树。"
-            case .detachedHEAD:
-                return "来源工作树当前处于分离 HEAD 状态，请先在该工作树中切换到本地分支后再创建工作树。"
             case .invalid(let reason):
                 return reason
             }
@@ -409,6 +448,34 @@ enum WorktreeNaming {
         let base = sanitizeFolderBase(projectID)
         let prefix = (base.isEmpty ? "worktree" : base) + "-wt-"
         return nextUniqueName(prefix: prefix, startingAt: 1, existingLower: lowerExisting)
+    }
+
+    static func resolveFolderName(
+        folderInput: String,
+        projectID: String,
+        existingFolders: Set<String>
+    ) throws -> String {
+        var allFolders = existingFolders
+        allFolders.insert(projectID)
+        let lowerFolders = Set(allFolders.map { $0.lowercased() })
+        let trimmedFolder = folderInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedFolder.isEmpty {
+            try GitWorktrees.validateFolderName(trimmedFolder)
+            guard trimmedFolder.caseInsensitiveCompare(projectID) != .orderedSame else {
+                throw Failure("工作树目录名不能与主项目重名")
+            }
+            guard !lowerFolders.contains(trimmedFolder.lowercased()) else {
+                throw Failure("工作树名称「\(trimmedFolder)」已存在，请换一个名称")
+            }
+            return trimmedFolder
+        }
+        let suggested = suggestFolderName(
+            projectID: projectID,
+            branchInput: "",
+            existingFolders: allFolders
+        )
+        try GitWorktrees.validateFolderName(suggested)
+        return suggested
     }
 
     static func resolveAndValidate(
@@ -558,7 +625,7 @@ enum WorktreeWorkflow {
         var localBranches: @Sendable (URL) throws -> [String]
         var hasUncommittedChanges: @Sendable (URL) -> Bool
         var baseOID: @Sendable (URL, URL, String?) throws -> String
-        var createWorktree: @Sendable (URL, URL, String, String, String?) throws -> GitWorktrees.Created
+        var createWorktree: @Sendable (URL, URL, String, String?, String?) throws -> GitWorktrees.Created
         var existingFolderNames: @Sendable (URL) -> Set<String>
     }
 
@@ -589,16 +656,16 @@ enum WorktreeWorkflow {
                 return false
                 #endif
             },
-            baseOID: { repo, root, baseBranch in
-                try GitWorktrees.baseOID(repository: repo, projectsRoot: root, baseBranch: baseBranch)
+            baseOID: { repo, root, baseSpec in
+                try GitWorktrees.baseOID(repository: repo, projectsRoot: root, baseSpec: baseSpec)
             },
-            createWorktree: { repo, root, folderName, branch, baseBranch in
+            createWorktree: { repo, root, folderName, branch, baseSpec in
                 try GitWorktrees.create(
                     repository: repo,
                     projectsRoot: root,
                     folderName: folderName,
                     branch: branch,
-                    baseBranch: baseBranch
+                    baseSpec: baseSpec
                 )
             },
             existingFolderNames: { root in
@@ -679,36 +746,36 @@ enum WorktreeWorkflow {
             )
         }
 
-        let sourceBranch = try? ops.currentBranch(source.url)
+        let sourceBranch = (try? ops.currentBranch(source.url))
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .flatMap { $0.isEmpty ? nil : $0 }
+
         if sourceOID.isEmpty {
             return WorktreeSourceInspection(
                 projectID: group.id,
                 sourceWorktree: source,
-                readiness: .emptyRepository(unbornBranch: sourceBranch?.isEmpty == false ? sourceBranch : nil),
+                readiness: .emptyRepository(unbornBranch: sourceBranch),
                 existingBranches: branches,
                 existingFolderNames: folders
             )
         }
 
-        guard let actualBranch = sourceBranch, !actualBranch.isEmpty else {
-            return WorktreeSourceInspection(
-                projectID: group.id,
-                sourceWorktree: source,
-                readiness: .detachedHEAD(headSHA: sourceOID),
-                existingBranches: branches,
-                existingFolderNames: folders
-            )
-        }
-
+        let detached = sourceBranch == nil
         do {
-            let tipSHA = try ops.baseOID(group.mainProject.url, projectsRoot, actualBranch)
+            // Verify the exact commit OID exists in the shared object database of the main repository.
+            let verifiedSHA = try ops.baseOID(group.mainProject.url, projectsRoot, sourceOID)
             let dirty = ops.hasUncommittedChanges(source.url)
             var mergedBranches = branches
-            mergedBranches.insert(actualBranch)
+            if let sourceBranch { mergedBranches.insert(sourceBranch) }
             return WorktreeSourceInspection(
                 projectID: group.id,
                 sourceWorktree: source,
-                readiness: .ready(branch: actualBranch, headSHA: tipSHA, hasUncommittedChanges: dirty),
+                readiness: .ready(
+                    branch: sourceBranch,
+                    headSHA: verifiedSHA,
+                    detached: detached,
+                    hasUncommittedChanges: dirty
+                ),
                 existingBranches: mergedBranches,
                 existingFolderNames: folders
             )
@@ -723,33 +790,49 @@ enum WorktreeWorkflow {
         }
     }
 
-    /// Creates a real linked worktree from the selected worktree's ACTUAL local branch
-    /// (`baseBranch: actualBranch`), never falling back to main repository HEAD.
+    /// Creates a real linked worktree from the selected worktree's exact current HEAD commit.
+    /// Defaults to detached HEAD (`branch: nil`) so no new branch is created, no existing branch
+    /// is modified, and creating from a detached worktree works seamlessly.
     static func create(
         group: SidebarProjectGroup,
         source: SidebarWorktreeNode,
         projectsRoot: URL,
         folderInput: String,
-        branchInput: String,
+        branchInput: String? = nil,
         ops: Operations = liveOperations()
     ) throws -> GitWorktrees.Created {
         let inspection = inspect(group: group, source: source, projectsRoot: projectsRoot, ops: ops)
-        guard case .ready(let actualBranch, _, _) = inspection.readiness else {
+        guard case .ready(_, let headSHA, _, _) = inspection.readiness else {
             throw Failure(inspection.readiness.issueMessage ?? "无法创建工作树")
         }
-        let resolved = try WorktreeNaming.resolveAndValidate(
+        let explicitBranch = branchInput?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let explicitBranch, !explicitBranch.isEmpty {
+            let resolved = try WorktreeNaming.resolveAndValidate(
+                folderInput: folderInput,
+                branchInput: explicitBranch,
+                projectID: group.id,
+                existingFolders: inspection.existingFolderNames,
+                existingBranches: inspection.existingBranches
+            )
+            return try ops.createWorktree(
+                group.mainProject.url,
+                projectsRoot,
+                resolved.folderName,
+                resolved.branchName,
+                headSHA
+            )
+        }
+        let resolvedFolder = try WorktreeNaming.resolveFolderName(
             folderInput: folderInput,
-            branchInput: branchInput,
             projectID: group.id,
-            existingFolders: inspection.existingFolderNames,
-            existingBranches: inspection.existingBranches
+            existingFolders: inspection.existingFolderNames
         )
         return try ops.createWorktree(
             group.mainProject.url,
             projectsRoot,
-            resolved.folderName,
-            resolved.branchName,
-            actualBranch
+            resolvedFolder,
+            nil,
+            headSHA
         )
     }
 }
@@ -941,6 +1024,10 @@ enum WorkspaceModelDefaults {
     ) -> String? {
         let map = defaults.dictionary(forKey: parentCacheKey) as? [String: String] ?? [:]
         return map[folderID]
+    }
+
+    static func allCachedParentProjects(defaults: UserDefaults = .standard) -> [String: String] {
+        defaults.dictionary(forKey: parentCacheKey) as? [String: String] ?? [:]
     }
 
     static func updateParentCache(

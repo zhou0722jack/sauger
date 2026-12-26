@@ -221,7 +221,7 @@ private struct BotItemDetail: View {
         Menu {
             Button("我") { assign(nil) }
             ForEach(bots.filter(\.enabled)) { bot in
-                Button(bot.avatar + " " + bot.name) {
+                Button(BotAvatar.plainPrefix(bot.avatar) + bot.name) {
                     if bot.id == item.botID { assign(bot) }
                     else { transfer = bot }
                 }
