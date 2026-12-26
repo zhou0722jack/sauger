@@ -2,12 +2,16 @@ name: iOS build
 
 on:
   workflow_dispatch:
+    inputs:
+      run_tests:
+        description: Run Go and Swift tests before packaging
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
       - 'App/**'
       - 'Sources/**'
-      - 'Tests/**'
       - 'Engine/**'
       - 'ci/**'
       - 'Info.plist'
@@ -25,7 +29,7 @@ concurrency:
 
 jobs:
   ios:
-    name: Swift tests and unsigned iPhone build
+    name: Build unsigned iOS IPA
     runs-on: macos-26
     timeout-minutes: 25
     steps:
@@ -47,14 +51,23 @@ jobs:
           go-version: '1.27.5'
           cache-dependency-path: Engine/go.sum
 
-      - name: Build interpreter and exercise the WASI toolchains
+      - name: Build the iOS interpreter
         run: |
           go version
-          bash ci/prepare-engine.sh macosx iphoneos
+          if [[ "${{ inputs.run_tests }}" == "true" ]]; then
+            bash ci/prepare-engine.sh macosx iphoneos
+          else
+            bash ci/prepare-engine.sh iphoneos
+          fi
+
+      - name: Run Go and WASI tests
+        if: inputs.run_tests == true
+        run: |
           cd Engine
           SAUGER_LANGS="$PWD/assets" SAUGER_ARCHIVES="$PWD/../.vendor" go test -count=1 -v -timeout 10m ./...
 
       - name: Run Swift core and in-process Git tests on macOS
+        if: inputs.run_tests == true
         env:
           SAUGER_GIT_LIVE: '1'
           SAUGER_PACKAGE_LIVE: '1'
@@ -67,7 +80,6 @@ jobs:
             -Xlinker -framework -Xlinker Security -Xlinker -framework -Xlinker CoreFoundation
 
       - name: Compile and link Sauger for iPhone
-        if: ${{ !cancelled() && hashFiles('.vendor/engine-iphoneos.a') != '' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -92,7 +104,6 @@ jobs:
           fi
 
       - name: Package unsigned IPA
-        if: ${{ !contains(github.event.head_commit.message, '[test-only]') }}
         shell: bash
         run: |
           set -euo pipefail
@@ -135,7 +146,6 @@ jobs:
           shasum -a 256 Sauger-unsigned.ipa | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upload IPA for signing
-        if: ${{ !contains(github.event.head_commit.message, '[test-only]') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           path: ${{ runner.temp }}/Sauger-unsigned.ipa

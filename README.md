@@ -228,7 +228,7 @@ git log --oneline
 
 登录有权访问仓库的 GitHub 账号，打开 [iOS build](https://github.com/zhou0722jack/sauger/actions/workflows/ios.yml)，选择成功的构建，在 Artifacts 区域下载 `Sauger-unsigned.ipa`。产物保留 14 天。可在工作流页面选择 **Run workflow** 手动重建。推送至 main 的源码、测试、工程配置或工作流变更也会触发构建。
 
-[构建流程](.github/workflows/ios.yml) 在 macOS 上运行 Swift 和本地 Git 测试，使用 Release 配置编译通用应用，验证 ARM64、设备系列及 iPad 方向声明，核对主程序和进程内的 NodeMobile 动态库，打包并记录 SHA-256。云构建保留 iPhone、iPad 通用支持，不启动模拟器。工作流不读取个人中转站密钥，不使用开发者证书。安装前需要对应用进行适当签名，并配置描述文件。应用签名本身不授予子进程权限。
+[构建流程](.github/workflows/ios.yml) 默认直接在 macOS 上使用 Release 配置编译通用应用，验证 ARM64、设备系列及 iPad 方向声明，核对主程序和进程内的 NodeMobile 动态库，打包并记录 SHA-256。默认不运行测试，也不启动模拟器。手动运行时可选 run_tests 以执行 Go、WASI、Swift 及 Git 测试。工作流不读取个人中转站密钥，不使用开发者证书。安装前需要对应用进行适当签名，并配置描述文件。应用签名本身不授予子进程权限。
 
 ## 当前实现
 
