@@ -1,0 +1,48 @@
+// swift-tools-version: 5.10
+import PackageDescription
+
+let package = Package(
+    name: "Sauger",
+    platforms: [.iOS(.v17)],
+    products: [
+        .library(name: "Sauger", targets: ["Sauger"])
+    ],
+    targets: [
+        .binaryTarget(
+            name: "libgit2",
+            path: ".vendor/libgit2.xcframework"
+        ),
+        .binaryTarget(
+            name: "NodeMobile",
+            path: ".vendor/NodeMobile.xcframework"
+        ),
+        .target(
+            name: "DeviceShell",
+            dependencies: ["libgit2", "NodeMobile"],
+            path: "XtoolSources/DeviceShell",
+            cSettings: [
+                .define("SAUGER_NATIVE_GIT", to: "1"),
+                .headerSearchPath("../../.vendor/libgit2.xcframework/ios-arm64_arm64e/libgit2.framework/Headers")
+            ]
+        ),
+        .target(
+            name: "Sauger",
+            dependencies: ["DeviceShell", "libgit2", "NodeMobile"],
+            path: "XtoolSources/Sauger",
+            swiftSettings: [
+                .define("SAUGER_NATIVE_GIT"),
+                .define("SAUGER_WASI")
+            ],
+            linkerSettings: [
+                .unsafeFlags(["-Xlinker", "@ENGINE@"]),
+                .linkedLibrary("sqlite3"),
+                .linkedLibrary("z"),
+                .linkedLibrary("iconv"),
+                .linkedLibrary("resolv"),
+                .linkedFramework("CoreFoundation"),
+                .linkedFramework("Security"),
+                .linkedFramework("SystemConfiguration")
+            ]
+        )
+    ]
+)

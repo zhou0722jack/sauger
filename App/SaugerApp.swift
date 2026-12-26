@@ -65,17 +65,15 @@ struct Project: View {
     @State private var editor = false
     @State private var server = false
     @State private var database = false
-    @State private var name = ""
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     Button {
-                        name = ""
                         naming = true
                     } label: {
                         Label("新建 Git 项目",systemImage:"plus.circle.fill").font(.headline)
-                    }.disabled(app.busy).accessibilityIdentifier("new-project")
+                    }.disabled(app.busy || app.workspaceOperationBusy).accessibilityIdentifier("new-project")
                     NavigationLink {
                         GitHubSyncView(session:app,cloning:true)
                     } label: {
@@ -93,6 +91,9 @@ struct Project: View {
                             .font(.subheadline).foregroundStyle(.secondary)
                     }
                     ForEach(app.projects) { project in
+                        let parentID = app.parentProjectID(for: project.id)
+                        let isLinkedWorktree = parentID != project.id
+                        let branchName = app.branches[project.id]
                         Button {
                             do { try app.select(project.id) }
                             catch { app.error = error.localizedDescription }
@@ -102,7 +103,9 @@ struct Project: View {
                                     .frame(width:32,height:36)
                                 VStack(alignment:.leading,spacing:4) {
                                     Text(project.id).font(.headline).foregroundStyle(.primary)
-                                    Text(project.isRepository ? "Git 仓库" : "本地目录")
+                                    Text(isLinkedWorktree
+                                         ? "工作树 · 所属 \(parentID)" + (branchName.map { " · \($0)" } ?? "")
+                                         : (project.isRepository ? ("Git 仓库" + (branchName.map { " · \($0)" } ?? "")) : "本地目录"))
                                         .font(.caption).foregroundStyle(.secondary)
                                 }
                                 Spacer()
@@ -169,13 +172,9 @@ struct Project: View {
                 .toolbar {
                     Button("刷新",systemImage:"arrow.clockwise") { app.refreshProjects() }.disabled(app.busy)
                 }
-                .alert("新建 Git 项目",isPresented:$naming) {
-                    TextField("项目名称",text:$name).autocorrectionDisabled().textInputAutocapitalization(.never)
-                    Button("取消",role:.cancel) {}
-                    Button("创建") { app.createProject(name) }
-                        .disabled(name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
-                } message: {
-                    Text("项目保存在 Sauger 文稿中。默认分支为 main，不会推送到远端。")
+                .sheet(isPresented:$naming) {
+                    NewProjectSheet(openChatOnCreate: false)
+                        .environmentObject(app)
                 }
         }
     }

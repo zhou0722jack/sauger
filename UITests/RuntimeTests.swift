@@ -14,11 +14,10 @@ final class ZRuntimeTests: XCTestCase {
         }
         element("sidebar-1").tap()
         element("new-project").tap()
-        let field = app.alerts.textFields.firstMatch
-        XCTAssertTrue(field.waitForExistence(timeout:10))
+        let field = element("new-project-name")
         field.tap()
         field.typeText("LocalTools")
-        app.alerts.buttons["创建"].firstMatch.tap()
+        element("new-project-submit").tap()
         // Allow the new project to replace any previous selection.
         XCTAssertTrue(app.buttons.matching(NSPredicate(format:"label CONTAINS 'LocalTools'")).firstMatch.waitForExistence(timeout:10))
         element("project-terminal").tap()

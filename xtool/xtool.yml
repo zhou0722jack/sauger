@@ -1,0 +1,6 @@
+version: 1
+bundleID: local.sauger.mobile
+product: Sauger
+infoPath: Info.plist
+iconPath: App/Assets.xcassets/AppIcon.appiconset/AppIcon.png
+skipLSP: true

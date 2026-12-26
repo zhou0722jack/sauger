@@ -7,7 +7,16 @@ final class Session: ObservableObject {
     @Published private(set) var availableModels = [ModelInfo]()
     @Published private(set) var selectedModel: String?
     var activeModel: String {
-        selectedModel ?? (currentBot.flatMap { $0.model.isEmpty ? nil : $0.model } ?? model)
+        if let bot = currentBot {
+            return selectedModel ?? (bot.model.isEmpty ? model : bot.model)
+        }
+        if let selectedModel, !selectedModel.isEmpty {
+            return selectedModel
+        }
+        if let folder {
+            return workspaceDefaultModel(folderID: folder.lastPathComponent)
+        }
+        return model
     }
     @Published var showBots = false
     @Published var focusedBotID: String?
@@ -23,9 +32,19 @@ final class Session: ObservableObject {
     private func restoreModels() {
         selectedModel = nil
         availableModels = []
+        let explicitChatModel = currentID.flatMap { WorkspaceModelDefaults.chatModelOverride(chatID: $0) }
+        if let explicitChatModel {
+            selectedModel = explicitChatModel
+        } else if currentBot == nil, let folder {
+            let folderID = folder.lastPathComponent
+            selectedModel = WorkspaceModelDefaults.explicitDefaultModel(
+                folderID: folderID,
+                projectID: parentProjectID(for: folderID),
+                endpoint: endpoint
+            )
+        }
         guard let address = try? Connection.resolve(endpoint) else { options = ModelOptions(); return }
         availableModels = ModelCatalog.read(address)
-        if let currentID { selectedModel = UserDefaults.standard.string(forKey:"chatModel." + currentID) }
         restoreModelOptions(address)
     }
 
@@ -71,9 +90,9 @@ final class Session: ObservableObject {
             lastUsage = nil
             contextNote = ""
         }
-        selectedModel = (currentBot == nil && model == item.id) ? nil : item.id
+        selectedModel = item.id
         loadCoordinatorSettings()
-        UserDefaults.standard.set(selectedModel,forKey:"chatModel." + currentID)
+        WorkspaceModelDefaults.setChatModelOverride(selectedModel, chatID: currentID)
         restoreModelOptions(address)
         updateContext()
     }
@@ -90,6 +109,10 @@ final class Session: ObservableObject {
     @Published private(set) var compacting = false
     @Published var folder: URL?
     @Published var projects: [ProjectStore.Project] = []
+    @Published private(set) var projectGroups: [SidebarProjectGroup] = []
+    @Published private(set) var lastSelectedWorktreeByProject: [String: String] = WorkspaceModelDefaults.allLastSelectedWorktrees()
+    @Published private(set) var workspaceOperationBusy = false
+    @Published var sidebarRevealWorktree: String?
     @Published var creationReport = ""
     @Published var entries: [Entry] = []
     @Published var attachments: [ChatAttachment] = []
@@ -116,8 +139,51 @@ final class Session: ObservableObject {
     private var patchSummary = [PatchSummary]()
     @Published private(set) var otherConversations = [String:[Conversation]]()
     @Published private(set) var branches = [String:String]()
-    private var branchTask: Task<Void,Never>?
+    private var sidebarScanTask: Task<Void,Never>?
     var branch: String? { folder.flatMap { branches[$0.lastPathComponent] } }
+    var storeRoot: URL? { store?.root }
+
+    func parentProjectID(for folderID: String) -> String {
+        if let group = projectGroups.first(where: { $0.worktree(folderID: folderID) != nil }) {
+            return group.id
+        }
+        return WorkspaceModelDefaults.cachedParentProject(for: folderID) ?? folderID
+    }
+
+    func workspaceDefaultModel(folderID: String, projectID: String? = nil) -> String {
+        WorkspaceModelDefaults.defaultModel(
+            folderID: folderID,
+            projectID: projectID ?? parentProjectID(for: folderID),
+            endpoint: endpoint,
+            globalModel: model
+        )
+    }
+
+    func effectiveModel(forChatID chatID: String?, folderID: String, projectID: String) -> String {
+        WorkspaceModelDefaults.effectiveModel(
+            chatID: chatID,
+            folderID: folderID,
+            projectID: projectID,
+            endpoint: endpoint,
+            globalModel: model,
+            isBot: false,
+            botModel: nil
+        )
+    }
+
+    func catalogModelChoices() -> [ModelInfo] {
+        let profiles = (try? RelayProfiles.list()) ?? []
+        let saved = profiles.filter { $0.endpoint == endpoint }.map(\.model)
+        return ModelCatalog.choices(availableModels, current: model, saved: saved + [model])
+    }
+
+    func sourceWorktree(for group: SidebarProjectGroup) -> SidebarWorktreeNode {
+        ProjectWorktreeSelection.sourceWorktree(
+            for: group,
+            activeFolderID: folder?.lastPathComponent,
+            lastSelectedWorktreeByProject: lastSelectedWorktreeByProject
+        )
+    }
 
     func updateSidebar() {
         guard !isSecondary, !busy else { return }
@@ -127,17 +193,43 @@ final class Session: ObservableObject {
             groups[project.id] = (try? journal?.list(scope:key)) ?? []
         }
         otherConversations = groups
-        let repos = projects.filter(\.isRepository).map(\.url)
-        branchTask?.cancel()
-        branchTask = Task {
-            let result = await Task.detached(priority:.utility) {
-                var names = [String:String]()
-                for root in repos {
-                    names[root.lastPathComponent] = try? GitOperations.run(root,"current")
-                }
-                return names
+        let snapshot = projects
+        guard let root = store?.root else {
+            projectGroups = ProjectWorktreeGrouper.provisionalGroups(
+                projects: snapshot,
+                previous: projectGroups,
+                branches: branches
+            )
+            return
+        }
+        sidebarScanTask?.cancel()
+        sidebarScanTask = Task { [weak self] in
+            let scanned = await Task.detached(priority:.utility) {
+                ProjectWorktreeGrouper.group(projects: snapshot, projectsRoot: root)
             }.value
-            if !Task.isCancelled { branches = result }
+            guard !Task.isCancelled, let self,
+                  self.projects.map(\.id) == snapshot.map(\.id) else { return }
+            self.projectGroups = scanned
+            var updatedBranches = [String: String]()
+            for group in scanned {
+                for node in group.worktrees {
+                    if let branch = node.actualBranch, !branch.isEmpty {
+                        updatedBranches[node.folderID] = branch
+                    }
+                }
+            }
+            self.branches = updatedBranches
+            WorkspaceModelDefaults.updateParentCache(from: scanned)
+            if let activeFolder = self.folder?.lastPathComponent,
+               let activeGroup = scanned.first(where: { $0.worktree(folderID: activeFolder) != nil }) {
+                if self.lastSelectedWorktreeByProject[activeGroup.id] != activeFolder {
+                    self.lastSelectedWorktreeByProject[activeGroup.id] = activeFolder
+                    WorkspaceModelDefaults.setLastSelectedWorktree(activeFolder, projectID: activeGroup.id)
+                }
+                if !self.busy && self.currentBot == nil {
+                    self.restoreModels()
+                }
+            }
         }
     }
 
@@ -267,6 +359,7 @@ final class Session: ObservableObject {
         customPatch = parent.customPatch
         folder = parent.folder
         projects = parent.projects
+        projectGroups = parent.projectGroups
         store = parent.store
         journal = parent.journal
         branches = parent.branches
@@ -275,12 +368,13 @@ final class Session: ObservableObject {
         let inheritedCatalog = catalog.isEmpty ? parent.availableModels : catalog
         loadConversation(state)
         if availableModels.isEmpty { availableModels = inheritedCatalog }
-        if inheritedModel != model && !inheritedModel.isEmpty {
+        let parentDefault = parent.folder.map { parent.workspaceDefaultModel(folderID: $0.lastPathComponent) } ?? parent.model
+        if !inheritedModel.isEmpty && (inheritedModel != model || inheritedModel != parentDefault) {
             selectedModel = inheritedModel
-            UserDefaults.standard.set(inheritedModel,forKey:"chatModel." + state.id)
+            WorkspaceModelDefaults.setChatModelOverride(inheritedModel, chatID: state.id)
         } else {
             selectedModel = nil
-            UserDefaults.standard.removeObject(forKey:"chatModel." + state.id)
+            WorkspaceModelDefaults.setChatModelOverride(nil, chatID: state.id)
         }
         options = inheritedOptions
         ConversationEffort.save(inheritedOptions.effort,chat:state.id,model:inheritedModel)
@@ -369,8 +463,8 @@ final class Session: ObservableObject {
         closing = true
         draftJob?.cancel()
         draftJob = nil
-        branchTask?.cancel()
-        branchTask = nil
+        sidebarScanTask?.cancel()
+        sidebarScanTask = nil
         if !inFlight && !loading {
             flushDraft()
         }
@@ -437,6 +531,11 @@ final class Session: ObservableObject {
             let catalog = try ProjectStore(documents:documents)
             store = catalog
             projects = try catalog.projects()
+            projectGroups = ProjectWorktreeGrouper.provisionalGroups(
+                projects: projects,
+                previous: projectGroups,
+                branches: branches
+            )
             let saved = UserDefaults.standard.string(forKey:"selectedProject")
             let selected = projects.first { $0.id == saved }?.url
             if selected != folder {
@@ -448,26 +547,174 @@ final class Session: ObservableObject {
                 reset()
             } else {
                 splitSession?.projects = projects
+                splitSession?.projectGroups = projectGroups
             }
             if selected == nil { UserDefaults.standard.removeObject(forKey:"selectedProject") }
+            updateSidebar()
         } catch {
             self.error = error.localizedDescription
         }
     }
 
     func createProject(_ name: String) {
-        guard !isSecondary, !busy, let store else { return }
+        guard !isSecondary, !busy, !workspaceOperationBusy else { return }
         creationReport = ""
-        task = Task {
-            defer { task = nil; refreshProjects() }
+        Task {
             do {
-                let created = try await store.create(name)
-                try select(created.url.lastPathComponent,openChat:false)
-                creationReport = created.report
+                _ = try await createProject(
+                    name: name,
+                    defaultModel: nil,
+                    initialCommitAuthor: nil,
+                    saveAuthorToSettings: false,
+                    openChat: false
+                )
             } catch {
                 if !Task.isCancelled { self.error = error.localizedDescription }
             }
         }
+    }
+
+    @discardableResult
+    func createProject(
+        name: String,
+        defaultModel: String?,
+        initialCommitAuthor: GitAuthor?,
+        saveAuthorToSettings: Bool,
+        openChat: Bool
+    ) async throws -> ProjectStore.CreationResult {
+        guard !isSecondary else { throw Failure("请在主会话中创建项目") }
+        guard !busy else { throw Failure("当前会话正在运行，请等待完成后再新建项目。") }
+        guard !workspaceOperationBusy else { throw Failure("另一个项目或工作树操作正在进行，请稍候") }
+        if let split = splitSession, split.busy {
+            throw Failure("分屏会话正在运行，请先停止或关闭分屏后再新建项目。")
+        }
+        guard let store else { throw Failure("项目目录不可用") }
+        if saveAuthorToSettings, let author = initialCommitAuthor {
+            try saveAuthor(author.trimmedName, author.trimmedEmail)
+        }
+        workspaceOperationBusy = true
+        defer { workspaceOperationBusy = false }
+        let result = try await Task.detached(priority: .userInitiated) {
+            try await store.createProject(name, initialCommitAuthor: initialCommitAuthor)
+        }.value
+        let folderID = result.url.lastPathComponent
+        WorkspaceModelDefaults.setProjectModel(defaultModel, projectID: folderID, endpoint: endpoint)
+        WorkspaceModelDefaults.setCachedParentProject(folderID, for: folderID)
+        WorkspaceModelDefaults.setLastSelectedWorktree(folderID, projectID: folderID)
+        lastSelectedWorktreeByProject[folderID] = folderID
+
+        projects = try store.projects()
+        branches[folderID] = "main"
+        projectGroups = ProjectWorktreeGrouper.provisionalGroups(
+            projects: projects,
+            previous: projectGroups,
+            branches: branches
+        )
+        sidebarRevealWorktree = folderID
+        do {
+            try select(folderID, openChat: openChat)
+        } catch {
+            creationReport = result.report
+            updateSidebar()
+            throw Failure("项目「\(folderID)」已创建，但切换失败：\(error.localizedDescription)")
+        }
+        creationReport = result.report
+        updateSidebar()
+        return result
+    }
+
+    func inspectWorktreeSource(for group: SidebarProjectGroup) async -> WorktreeSourceInspection {
+        let source = sourceWorktree(for: group)
+        guard let root = store?.root else {
+            return WorktreeSourceInspection(
+                projectID: group.id,
+                sourceWorktree: source,
+                readiness: .invalid(reason: "项目目录不可用"),
+                existingBranches: [],
+                existingFolderNames: []
+            )
+        }
+        return await Task.detached(priority: .userInitiated) {
+            WorktreeWorkflow.inspect(group: group, source: source, projectsRoot: root)
+        }.value
+    }
+
+    @discardableResult
+    func createWorktree(
+        in group: SidebarProjectGroup,
+        source: SidebarWorktreeNode,
+        folderInput: String,
+        branchInput: String,
+        defaultModel: String?
+    ) async throws -> GitWorktrees.Created {
+        guard !isSecondary else { throw Failure("请在主会话中创建工作树") }
+        guard !busy else { throw Failure("当前会话正在运行，请等待完成后再创建工作树。") }
+        guard !workspaceOperationBusy else { throw Failure("另一个项目或工作树操作正在进行，请稍候") }
+        if let split = splitSession, split.busy {
+            throw Failure("分屏会话正在运行，请先停止或关闭分屏后再创建工作树。")
+        }
+        guard let store else { throw Failure("项目目录不可用") }
+
+        workspaceOperationBusy = true
+        defer { workspaceOperationBusy = false }
+
+        let root = store.root
+        let created = try await Task.detached(priority: .userInitiated) {
+            try WorktreeWorkflow.create(
+                group: group,
+                source: source,
+                projectsRoot: root,
+                folderInput: folderInput,
+                branchInput: branchInput
+            )
+        }.value
+
+        // Persist parent mapping and worktree model preference BEFORE opening the first chat.
+        WorkspaceModelDefaults.setCachedParentProject(group.id, for: created.folderName)
+        WorkspaceModelDefaults.setWorktreeModel(defaultModel, folderID: created.folderName, endpoint: endpoint)
+        WorkspaceModelDefaults.setLastSelectedWorktree(created.folderName, projectID: group.id)
+        lastSelectedWorktreeByProject[group.id] = created.folderName
+
+        projects = try store.projects()
+        branches[created.folderName] = created.branch
+        let newNode = SidebarWorktreeNode(
+            folderID: created.folderName,
+            url: created.url,
+            projectID: group.id,
+            isMain: false,
+            isRepository: true,
+            actualBranch: created.branch,
+            detached: false,
+            adminName: created.name
+        )
+        if let idx = projectGroups.firstIndex(where: { $0.id == group.id }) {
+            let existingGroup = projectGroups[idx]
+            let mainNode = existingGroup.mainWorktree
+            var linked = existingGroup.worktrees.dropFirst().filter { $0.folderID != newNode.folderID }
+            linked.append(newNode)
+            linked.sort { $0.folderID.localizedStandardCompare($1.folderID) == .orderedAscending }
+            projectGroups[idx] = SidebarProjectGroup(
+                id: existingGroup.id,
+                mainProject: existingGroup.mainProject,
+                worktrees: [mainNode] + linked
+            )
+        } else {
+            projectGroups = ProjectWorktreeGrouper.provisionalGroups(
+                projects: projects,
+                previous: projectGroups,
+                branches: branches
+            )
+        }
+        sidebarRevealWorktree = created.folderName
+
+        do {
+            try select(created.folderName, openChat: true)
+        } catch {
+            updateSidebar()
+            throw Failure("工作树「\(created.folderName)」已创建，但切换失败：\(error.localizedDescription)")
+        }
+        updateSidebar()
+        return created
     }
 
     func select(_ name: String, openChat: Bool = true) throws {
@@ -481,6 +728,9 @@ final class Session: ObservableObject {
             closeSplitChat()
         }
         UserDefaults.standard.set(name,forKey:"selectedProject")
+        let parentID = parentProjectID(for: name)
+        WorkspaceModelDefaults.setLastSelectedWorktree(name, projectID: parentID)
+        lastSelectedWorktreeByProject[parentID] = name
         if folder != url || currentBot != nil {
             folder = url
             changes = ""
@@ -587,13 +837,22 @@ final class Session: ObservableObject {
             } else {
                 state = try journal.restore(scope:targetScope)
             }
+            if existing.isEmpty && state.entries.isEmpty &&
+                WorkspaceModelDefaults.chatModelOverride(chatID: state.id) == nil,
+               let explicitDefault = WorkspaceModelDefaults.explicitDefaultModel(
+                folderID: project,
+                projectID: parentProjectID(for: project),
+                endpoint: endpoint
+               ) {
+                WorkspaceModelDefaults.setChatModelOverride(explicitDefault, chatID: state.id)
+            }
             loadConversation(state)
             conversations = try journal.list(scope:targetScope)
         } catch { self.error = error.localizedDescription }
     }
 
     func newChat() {
-        guard !isSecondary, !busy, folder != nil, let journal else { return }
+        guard !isSecondary, !busy, let folder, let journal else { return }
         do {
             if let bot = currentBot {
                 let id = try BotChats.create(journal,base:baseScope,botID:bot.id,title:"任务 " + String(conversations.count))
@@ -601,6 +860,14 @@ final class Session: ObservableObject {
                 return
             }
             let id = try journal.create(scope:scope)
+            let folderID = folder.lastPathComponent
+            if let explicitDefault = WorkspaceModelDefaults.explicitDefaultModel(
+                folderID: folderID,
+                projectID: parentProjectID(for: folderID),
+                endpoint: endpoint
+            ) {
+                WorkspaceModelDefaults.setChatModelOverride(explicitDefault, chatID: id)
+            }
             switchChat(id)
         } catch { self.error = error.localizedDescription }
     }
@@ -1308,7 +1575,7 @@ extension Session {
             } else {
                 chat = try db.createDetached(scope:group,title:title)
             }
-            if selected != model { UserDefaults.standard.set(selected,forKey:"chatModel." + chat) }
+            if !selected.isEmpty { WorkspaceModelDefaults.setChatModelOverride(selected, chatID: chat) }
             history = []
             savedDraft = ""
         }
@@ -1447,7 +1714,9 @@ extension Session {
     private func botConnection(_ bot:BotIdentity) throws -> Connection {
         guard bot.enabled, try BotStore.shared.bots().contains(bot) else { throw Failure("Bot 未启用或配置过期") }
         let address = try Connection.resolve(endpoint)
-        let selected = bot.model.isEmpty ? activeModel : bot.model
+        let selected = bot.model.isEmpty
+            ? (currentBot?.id == bot.id ? (selectedModel ?? model) : model)
+            : bot.model
         var settings = ModelOptions.load(address,selected)
         if bot.effort != .automatic && settings.choices.contains(bot.effort) { settings.effort = bot.effort }
         return try Connection(endpoint,model:selected,key:Vault.read(address),customPatch:customPatch,options:settings)

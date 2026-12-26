@@ -1,11 +1,19 @@
 import Foundation
 
 struct ProjectStore {
-    struct Project: Identifiable {
+    struct Project: Identifiable, Equatable, Sendable {
         let url: URL
         let isRepository: Bool
         var id: String { url.lastPathComponent }
     }
+
+    struct CreationResult: Equatable, Sendable {
+        let url: URL
+        let report: String
+        let initialCommitCreated: Bool
+    }
+
+    typealias InitialCommitHandler = (URL, GitAuthor) throws -> Void
 
     let root: URL
     private let fm = FileManager.default
@@ -44,11 +52,16 @@ struct ProjectStore {
         return url
     }
 
-    private func destination(_ raw: String) throws -> URL {
+    static func validateNameFormat(_ raw: String) throws -> String {
         let name = raw.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !name.isEmpty, name.utf8.count <= 160, !name.hasPrefix("."), !name.hasSuffix("."),
               name.rangeOfCharacter(from:CharacterSet(charactersIn:"/\\:").union(.controlCharacters)) == nil
         else { throw Failure("请输入有效的项目名，不能以点开头或包含路径分隔符") }
+        return name
+    }
+
+    private func destination(_ raw: String) throws -> URL {
+        let name = try Self.validateNameFormat(raw)
         let dest = root.appendingPathComponent(name,isDirectory:true)
         guard !fm.fileExists(atPath:dest.path),
               try !projects().contains(where: { $0.id.caseInsensitiveCompare(name) == .orderedSame })
@@ -83,20 +96,73 @@ struct ProjectStore {
     }
 
     func create(_ raw: String) async throws -> (url: URL, report: String) {
+        let result = try await createProject(raw, initialCommitAuthor: nil)
+        return (result.url, result.report)
+    }
+
+    /// Creates a new local Git project on branch `main` with a generated `README.md`.
+    /// When `initialCommitAuthor` is provided, validates the real user identity and commits
+    /// ONLY the freshly generated `README.md` inside an isolated temporary directory before
+    /// moving the project into place, so existing user files can never be committed and no
+    /// identity is ever fabricated.
+    func createProject(
+        _ raw: String,
+        initialCommitAuthor: GitAuthor? = nil,
+        commitReadme: InitialCommitHandler? = nil
+    ) async throws -> CreationResult {
         try checkRoot()
         let dest = try destination(raw)
+        let validatedAuthor: GitAuthor?
+        if let author = initialCommitAuthor {
+            guard author.isValid else {
+                throw Failure("请填写有效的 Git 姓名和邮箱，不能虚构或包含非法字符")
+            }
+            validatedAuthor = author.normalized
+        } else {
+            validatedAuthor = nil
+        }
+
         // Stage in the app's private temporary storage, outside Files' shared view.
         let scratch = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
         try fm.createDirectory(at:scratch,withIntermediateDirectories:false)
         defer { try? fm.removeItem(at:scratch) }
         let project = scratch.appendingPathComponent("native",isDirectory:true)
-        let report = "已创建本地 Git 仓库 · main · 尚无提交"
         try fm.createDirectory(at:project,withIntermediateDirectories:false)
         try initializeEmpty(at:project)
         try Task.checkCancellation()
-        try ("# " + dest.lastPathComponent + "\n").write(to:project.appendingPathComponent("README.md"),atomically:true,encoding:.utf8)
+        try ("# " + dest.lastPathComponent + "\n").write(
+            to:project.appendingPathComponent("README.md"),
+            atomically:true,
+            encoding:.utf8
+        )
+
+        var committed = false
+        let report: String
+        if let author = validatedAuthor {
+            // Strictly verify only .git and the newly generated README.md exist before committing.
+            let contents = try fm.contentsOfDirectory(atPath: project.path).sorted()
+            guard contents == [".git", "README.md"] else {
+                throw Failure("初始化目录状态异常，已中止首次提交")
+            }
+            if let commitReadme {
+                try commitReadme(project, author)
+            } else {
+                #if SAUGER_NATIVE_GIT
+                _ = try RepositoryReport.action(project, "add", "README.md")
+                _ = try RepositoryReport.action(project, "commit", "Initial commit", author: author)
+                #else
+                throw Failure("当前构建未启用本地 Git 提交")
+                #endif
+            }
+            committed = true
+            report = "已创建本地 Git 仓库 · main · 已完成首次提交（README.md），可直接创建工作树"
+        } else {
+            report = "已创建本地 Git 仓库 · main · 尚无提交。请在设置中填写 Git 身份并提交 README.md 后，再创建工作树。"
+        }
+
+        try Task.checkCancellation()
         try checkRoot()
         try fm.moveItem(at:project,to:dest)
-        return (try open(dest.lastPathComponent),report)
+        return CreationResult(url: try open(dest.lastPathComponent), report: report, initialCommitCreated: committed)
     }
 }

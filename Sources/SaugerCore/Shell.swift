@@ -13,9 +13,24 @@ struct ShellResult {
     }
 }
 
-struct GitAuthor: Sendable {
+struct GitAuthor: Equatable, Sendable {
     var name = ""
     var email = ""
+
+    var trimmedName: String { name.trimmingCharacters(in: .whitespacesAndNewlines) }
+    var trimmedEmail: String { email.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    var isValid: Bool {
+        let combined = trimmedName + trimmedEmail
+        return !trimmedName.isEmpty &&
+            trimmedEmail.contains("@") &&
+            !combined.utf8.contains(0) &&
+            combined.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
+    }
+
+    var normalized: GitAuthor {
+        GitAuthor(name: trimmedName, email: trimmedEmail)
+    }
 }
 
 // One interpreter per command. Each has its own input queue and output cursor.

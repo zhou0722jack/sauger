@@ -1,0 +1,275 @@
+"""Local, unsigned iOS Release build. Run in Ubuntu with xtool installed."""
+import argparse
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import io
+import json
+import mmap
+import os
+from pathlib import Path
+import plistlib
+import re
+import shutil
+import struct
+import subprocess
+import tarfile
+import tempfile
+import zipfile
+
+from verify import verify, asset_probes, commands, string_arg
+from node_mobile import strip_debug
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+CACHE = Path.home() / ".cache/sauger-local-xtool"
+DOWNLOADS = CACHE / "downloads"
+DIST = HERE / "dist"
+IPA = "Sauger-unsigned.ipa"
+GO = "go1.27.5.linux-amd64.tar.gz"
+# go.dev/dl/?mode=json, Linux x86_64
+PINS = {
+    GO: ("https://dl.google.com/go/" + GO,
+         "174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91"),
+    "libgit2.zip": ("https://github.com/Lakr233/libgit2.xcframework/releases/download/"
+                    "upstream.22ebbe6b0404.1/libgit2.xcframework.zip",
+                    "5e94c4c91990146f2acd672af23bfc7059d6614fdff9b302130f92bef69d569a"),
+    "node-ios.zip": ("https://github.com/nodejs-mobile/nodejs-mobile/releases/download/"
+                     "v18.20.4/nodejs-mobile-v18.20.4-ios.zip",
+                     "8c5ca3a0d1e38de7f182a5642593e82593b820efd375a14b3ecafc4bcfee620e"),
+    "node-mobile-license.txt": ("https://raw.githubusercontent.com/nodejs-mobile/nodejs-mobile/v18.20.4/LICENSE",
+                                "66233b87054d6bca9b0c2f23b027bb2caf1ebd961a6f981616d098dade33af34"),
+}
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def fetch(name):
+    url, digest = PINS[name]
+    target = DOWNLOADS / name
+    if target.exists() and sha(target.read_bytes()) == digest:
+        return target
+    tmp = target.with_suffix(".part")
+    subprocess.run(["curl", "-fsSL", "--retry", "3", "--max-time", "300", url, "-o", tmp], check=True)
+    if sha(tmp.read_bytes()) != digest:
+        raise ValueError(f"SHA256 mismatch: {name}")
+    tmp.replace(target)
+    return target
+
+
+def setup():
+    for tool in ("xtool", "swift", "clang", "ld64.lld", "llvm-ar", "curl", "unzip"):
+        if not shutil.which(tool):
+            raise SystemExit(f"Missing {tool}")
+    sdks = Path.home() / ".swiftpm/swift-sdks"
+    sdk = None
+    for spec in sorted(sdks.glob("*.artifactbundle/swift-sdk.json")):
+        triple = json.loads(spec.read_text()).get("targetTriples", {}).get("arm64-apple-ios")
+        if triple and (spec.parent / triple["sdkRootPath"] / "usr/include").is_dir():
+            sdk = spec.parent / triple["sdkRootPath"]
+            break
+    if sdk is None:
+        raise SystemExit(f"No Swift SDK with arm64-apple-ios in {sdks}")
+    tools = CACHE / "tools"
+    tools.mkdir(exist_ok=True)
+    archive = fetch(GO)
+    if not (tools / "go/bin/go").exists():
+        subprocess.run(["tar", "-xzf", archive, "-C", tools], check=True)
+    os.environ.pop("GOROOT", None)
+    os.environ.update(PATH=f"{tools}/go/bin:{os.environ['PATH']}", GOENV="off", GOTOOLCHAIN="local",
+                      GOPATH=str(CACHE / "gopath"), GOCACHE=str(CACHE / "gocache"),
+                      GOMODCACHE=str(CACHE / "gopath/pkg/mod"), GOWORK="off",
+                      XDG_CACHE_HOME=str(CACHE / "xdg"), CLANG_MODULE_CACHE_PATH=str(CACHE / "clang"))
+    versions = {t: subprocess.check_output([t, flag], text=True).splitlines()[0]
+                for t, flag in (("go", "version"), ("swift", "--version"), ("xtool", "--version"))}
+    if versions["go"] != "go version go1.27.5 linux/amd64":
+        raise SystemExit(f"Unexpected local Go: {versions['go']}")
+    print(versions, sdk.name, flush=True)
+    return sdk, versions
+
+
+def snapshot(stage, head_only):
+    gitfile = ROOT / ".git"
+    windows_tree = gitfile.is_file() and re.match(r"gitdir: [A-Za-z]:", gitfile.read_text())
+    git = "git.exe" if windows_tree else "git"
+
+    def read(*args):
+        return subprocess.check_output([git, "--no-optional-locks", *args], cwd=ROOT)
+
+    commit = read("rev-parse", "HEAD").decode().strip()
+    paths = ["App", "Sources/DeviceShell", "Sources/SaugerCore", "Engine", "Info.plist",
+             "Sauger.xcconfig", "ci/prepare-languages.py", "ci/extra-languages.py",
+             "ci/frontend.py", "ci/frontend-sfc.js"]
+    allowed = re.compile(r"(?:App/.+\.swift|App/NativeNode\.c|App/Assets\.xcassets/AppIcon\.appiconset/AppIcon\.png"
+                         r"|Sources/DeviceShell/.+\.(?:c|h)|Sources/SaugerCore/.+\.swift"
+                         r"|Engine/(?!assets/)(?:.+\.(?:go|js|mod|sum)|notices/.+\.txt)"
+                         r"|Info\.plist|Sauger\.xcconfig|ci/[^/]+\.(?:py|js))")
+    with tarfile.open(fileobj=io.BytesIO(read("archive", commit, *paths))) as tar:
+        stable = {m.name: tar.extractfile(m).read() for m in tar if m.isfile() and allowed.fullmatch(m.name)}
+    if head_only:
+        files = stable
+    else:
+        names = read("ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *paths)
+        files = {}
+        for name in names.decode().split("\0"):
+            if allowed.fullmatch(name) and (ROOT / name).is_file():
+                path = ROOT / name
+                if not path.resolve().is_relative_to(ROOT):
+                    raise ValueError(name)
+                files[name] = path.read_bytes()
+    for name, data in files.items():
+        target = stage / name
+        target.parent.mkdir(exist_ok=True, parents=True)
+        if target.suffix != ".png":
+            data = data.replace(b"\r\n", b"\n")
+        target.write_bytes(data)
+    def normalized(data):
+        return data.replace(b"\r\n", b"\n") if data is not None else None
+    changed = sorted(k for k in files.keys() | stable.keys()
+                     if normalized(files.get(k)) != normalized(stable.get(k)))
+    hashes = {k: sha(v) for k, v in files.items()}
+    fingerprint = sha(json.dumps(hashes, sort_keys=True).encode())
+    print(commit, fingerprint, "Changes:", changed, flush=True)
+    return dict(commit=commit, source="HEAD" if head_only else "workspace", changed=changed,
+                files=hashes, snapshot=fingerprint, utc=datetime.now(timezone.utc).isoformat())
+
+
+def prepare(stage, sdk):
+    vendor = stage / ".vendor"
+    vendor.mkdir()
+    for name in ("libgit2.zip", "node-ios.zip"):
+        entries = ["NodeMobile.xcframework/*"] if name == "node-ios.zip" else []
+        subprocess.run(["unzip", "-oq", fetch(name), *entries, "-d", vendor], check=True)
+    shutil.copy(fetch("node-mobile-license.txt"), vendor)
+    # CI Python scripts validate these archives before use, including cached ones.
+    for name in ("runno-0.10.3.tgz", "wasm-rustc-0.1.0.tgz", "swift-wasm-0.1.0.tgz",
+                 "clang-wasm-0.3.0.tgz", "frontend/vue-3.5.13.tgz", "frontend/compiler-sfc-3.5.13.tgz",
+                 "frontend/react-18.3.1.tgz", "frontend/react-dom-18.3.1.tgz"):
+        for cache in (DOWNLOADS, ROOT / ".vendor"):
+            if (cache / name).is_file():
+                (vendor / name).parent.mkdir(exist_ok=True)
+                shutil.copyfile(cache / name, vendor / name)
+                break
+    script = (HERE / "prepare.sh").read_text()
+    subprocess.run(["bash", "-c", script], cwd=stage, env=dict(os.environ, SDKROOT=str(sdk)), check=True)
+    for pattern in ("*.tgz", "frontend/*.tgz"):
+        for src in vendor.glob(pattern):
+            target = DOWNLOADS / src.relative_to(vendor)
+            target.parent.mkdir(exist_ok=True)
+            if not target.exists():
+                shutil.copyfile(src, target)
+
+
+def generate(stage):
+    cfg = dict(re.findall(r"^(\w+)\s*=\s*(\S+)", (stage / "Sauger.xcconfig").read_text(), re.M))
+    yml = re.sub(r"^bundleID: .+$", "bundleID: " + cfg["PRODUCT_BUNDLE_IDENTIFIER"],
+                 (HERE / "xtool.yml").read_text(), flags=re.M)
+    (stage / "xtool.yml").write_text(yml)
+    manifest = (HERE / "Package.swift.in").read_text()
+    (stage / "Package.swift").write_text(manifest.replace("@ENGINE@", str(stage / ".vendor/engine-iphoneos.a")))
+    dest = stage / "XtoolSources"
+    shutil.copytree(stage / "Sources/DeviceShell", dest / "DeviceShell")
+    shutil.copyfile(stage / "App/NativeNode.c", dest / "DeviceShell/NativeNode.c")
+    for folder in ("App", "Sources/SaugerCore"):
+        for src in (stage / folder).rglob("*.swift"):
+            code = src.read_text()
+            if re.search(r"^(?!\s*//).*\bsg_\w+\(", code, re.M) and "import DeviceShell" not in code:
+                code = "import DeviceShell\n" + code
+            file = dest / "Sauger" / src.relative_to(stage)
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(code)
+    for file in dest.rglob("*"):
+        if file.suffix in (".swift", ".c", ".h") and re.search(
+                r"posix_spawn|execve\(|fork\(|Process\(", file.read_text()):
+            raise ValueError(f"External process API: {file}")
+    return cfg
+
+
+def remove_host_rpath(exe):
+    # The Linux Swift driver injects its own absolute stdlib search directory.
+    # Compact only the unsigned load command table, leaving all file offsets intact.
+    with exe.open("r+b") as f, mmap.mmap(f.fileno(), 0) as data:
+        entries = list(commands(data))
+        if any(cmd == 0x1d for cmd, _ in entries):
+            raise ValueError("Expected unsigned executable")
+        keep = [raw for cmd, raw in entries if not (
+            cmd == 0x8000001c and string_arg(raw).startswith("/") and
+            not string_arg(raw).startswith("/usr/lib/"))]
+        table = b"".join(keep)
+        old_size, = struct.unpack_from("<I", data, 20)
+        data[32:32 + old_size] = table.ljust(old_size, b"\0")
+        struct.pack_into("<II", data, 16, len(keep), len(table))
+
+
+def package(stage, cfg, report):
+    built = stage / "xtool/Sauger.app"
+    app = stage / "Payload/Sauger.app"
+    app.mkdir(parents=True)
+    for name in ("Sauger", "AppIcon.png"):
+        shutil.copyfile(built / name, app / name)
+    remove_host_rpath(app / "Sauger")
+    info = plistlib.loads((built / "Info.plist").read_bytes())
+    info.update(plistlib.loads((stage / "Info.plist").read_bytes()))
+    info.update(CFBundleIdentifier=cfg["PRODUCT_BUNDLE_IDENTIFIER"],
+                CFBundleShortVersionString=cfg["MARKETING_VERSION"],
+                CFBundleVersion=cfg["CURRENT_PROJECT_VERSION"],
+                CFBundleDevelopmentRegion="zh-Hans", CFBundleLocalizations=["zh-Hans"],
+                SaugerGitHubClientID=cfg["SAUGER_GITHUB_CLIENT_ID"],
+                BGTaskSchedulerPermittedIdentifiers=[cfg["PRODUCT_BUNDLE_IDENTIFIER"] + ".run.*"],
+                UIApplicationSceneManifest={"UIApplicationSupportsMultipleScenes": True,
+                                            "UISceneConfigurations": {}},
+                UILaunchScreen={}, UIDeviceFamily=[1, 2],
+                UISupportedInterfaceOrientations=["UIInterfaceOrientationPortrait"])
+    (app / "Info.plist").write_bytes(plistlib.dumps(info))
+    node = Path("Frameworks/NodeMobile.framework")
+    (app / node).mkdir(parents=True)
+    shutil.copyfile(built / node / "Info.plist", app / node / "Info.plist")
+    binary = (built / node / "NodeMobile").read_bytes()
+    (app / node / "NodeMobile").write_bytes(strip_debug(binary))
+    for exe in (app / "Sauger", app / node / "NodeMobile"):
+        exe.chmod(0o755)
+    shutil.copytree(stage / ".vendor/libgit2.xcframework/Licenses", app / "Notices/libgit2")
+    shutil.copytree(stage / ".vendor/engine-licenses", app / "Notices/languages")
+    ipa = stage / IPA
+    with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        for path in sorted(app.rglob("*")):
+            if path.is_file():
+                z.write(path, path.relative_to(stage))
+    report.update(version=info["CFBundleShortVersionString"], build=info["CFBundleVersion"],
+                  bundle=info["CFBundleIdentifier"], client=info["SaugerGitHubClientID"],
+                  assets=asset_probes(stage / "Engine/assets"), size=ipa.stat().st_size,
+                  sha256=sha(ipa.read_bytes()))
+    verify(ipa, report)
+    (stage / "build.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    (stage / (IPA + ".sha256")).write_text(report["sha256"] + "  " + IPA + "\n")
+    DIST.mkdir(exist_ok=True)
+    for name in (IPA, IPA + ".sha256", "build.json"):
+        tmp = DIST / (name + ".partial")
+        shutil.copyfile(stage / name, tmp)
+        tmp.replace(DIST / name)
+    print(DIST / IPA, flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--head", action="store_true", help="Use committed source instead of workspace")
+    args = parser.parse_args()
+    DOWNLOADS.mkdir(parents=True, exist_ok=True)
+    with (CACHE / "build.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        sdk, versions = setup()
+        with tempfile.TemporaryDirectory(dir=CACHE, prefix="release-") as tmp:
+            stage = Path(tmp)
+            report = snapshot(stage, args.head)
+            report.update(sdk=sdk.name, tools=versions, target="arm64-apple-ios17.0", configuration="Release")
+            cfg = generate(stage)
+            prepare(stage, sdk)
+            subprocess.run(["xtool", "dev", "build", "-c", "release", "--triple", report["target"]],
+                           cwd=stage, check=True)
+            package(stage, cfg, report)
+
+
+if __name__ == "__main__":
+    main()

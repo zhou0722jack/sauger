@@ -7,9 +7,39 @@ struct WorkspaceLayout: View {
     @State private var tray = false
     @State private var tool: WorkspaceTool?
     @State private var hiddenTabs = [String:Set<String>]()
+    @State private var search = ""
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var folded = Set<String>()
+    @State private var expandedWorktrees = Set<String>()
+    @State private var relativeClock = Date()
+    @State private var sidebarSheet: SidebarSheet?
+
+    private enum SidebarSheet: Identifiable {
+        case newProject
+        case newWorktree(SidebarProjectGroup)
+
+        var id: String {
+            switch self {
+            case .newProject: return "new-project"
+            case .newWorktree(let group): return "new-worktree:" + group.id
+            }
+        }
+    }
+
     private var tabs: [Conversation] {
         let hidden = hiddenTabs[app.scope] ?? []
         return app.conversations.filter { !hidden.contains($0.id) || $0.id == app.currentID }
+    }
+
+    private var displayedGroups: [SidebarProjectGroup] {
+        if !app.projectGroups.isEmpty || app.projects.isEmpty {
+            return app.projectGroups
+        }
+        return ProjectWorktreeGrouper.provisionalGroups(
+            projects: app.projects,
+            previous: [],
+            branches: app.branches
+        )
     }
 
     private func closeTab(_ id:String) {
@@ -30,10 +60,6 @@ struct WorkspaceLayout: View {
             withAnimation(.easeInOut(duration:0.18)) { tray = false; tool = nil }
         }
     }
-
-    @State private var search = ""
-    @Environment(\.scenePhase) private var scenePhase
-    @State private var folded = Set<String>()
 
     var body: some View {
         GeometryReader { proxy in
@@ -140,12 +166,26 @@ struct WorkspaceLayout: View {
         .task(id:scenePhase) {
             guard scenePhase == .active else { return }
             while !Task.isCancelled {
+                relativeClock = Date()
                 await app.tickBots()
                 do { try await Task.sleep(for:.seconds(30)) } catch { break }
             }
         }
-        .onAppear { app.updateSidebar(); chatStatus.prune() }
-        .onChange(of:scenePhase) { _,value in if value == .active { app.updateSidebar(); chatStatus.prune() } }
+        .onAppear {
+            relativeClock = Date()
+            app.updateSidebar()
+            chatStatus.prune()
+            if let activeFolder = app.folder?.lastPathComponent {
+                revealWorktree(activeFolder)
+            }
+        }
+        .onChange(of:scenePhase) { _,value in
+            if value == .active {
+                relativeClock = Date()
+                app.updateSidebar()
+                chatStatus.prune()
+            }
+        }
         .onChange(of:app.browserPresented) { _,show in
             if show { tray = false; tool = nil; app.shelf = false }
         }
@@ -154,15 +194,35 @@ struct WorkspaceLayout: View {
         }
         .onChange(of:app.scope) { _,_ in app.updateSidebar() }
         .onChange(of:app.projects.map(\.id)) { _,_ in app.updateSidebar() }
-        .onChange(of:app.busy) { _,busy in if !busy { app.updateSidebar() } }
+        .onChange(of:app.busy) { _,busy in if !busy { relativeClock = Date(); app.updateSidebar() } }
         .onChange(of:app.tab) { _,tab in
             if tab != 0 { app.showControls = false; tray = false; tool = nil }
             app.updateSidebar()
         }
+        .onChange(of:app.folder) { _,folder in
+            if let folder {
+                revealWorktree(folder.lastPathComponent)
+            }
+        }
         .onChange(of:app.currentID) { _,id in
             if let id { hiddenTabs[app.scope]?.remove(id) }
-            if let project = app.folder { folded.remove("folder:" + project.lastPathComponent) }
+            if let folder = app.folder {
+                revealWorktree(folder.lastPathComponent)
+            }
         }
+        .onChange(of:app.sidebarRevealWorktree) { _,folderID in
+            if let folderID {
+                revealWorktree(folderID)
+                app.sidebarRevealWorktree = nil
+            }
+        }
+    }
+
+    private func revealWorktree(_ folderID: String) {
+        folded.remove("projects")
+        let parentID = app.parentProjectID(for: folderID)
+        folded.remove("project:" + parentID)
+        expandedWorktrees.insert(folderID)
     }
 
     private func toggleShelf() {
@@ -180,13 +240,23 @@ struct WorkspaceLayout: View {
     }
 
     private var shelf: some View {
-        VStack(alignment:.leading,spacing:0) {
+        let groups = displayedGroups
+        let matchedBots = app.bots.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
+        let matchedGroups = groups.filter { matches($0) }
+        let activeExclusions: [String: Set<String>] = {
+            guard app.currentBot == nil, let activeFolder = app.folder?.lastPathComponent,
+                  let activeID = app.currentID else { return [:] }
+            return [activeFolder: [activeID]]
+        }()
+        let projectsFolded = folded.contains("projects") && search.isEmpty
+        let projectsCollapsedSummary = projectsFolded
+            ? chatStatus.groupSummary(projects: groups.flatMap(\.allFolderIDs), excludingChatIDsByProject: activeExclusions)
+            : nil
+
+        return VStack(alignment:.leading,spacing:0) {
             HStack(spacing:0) {
-                Button { go(app.tab == 0 ? 1 : 0) } label: {
-                    Image(systemName:"chevron.left").font(.system(size:16,weight:.semibold)).frame(width:36,height:44)
-                }.accessibilityLabel(app.tab == 0 ? "项目" : "会话")
                 Button { if app.shelf { app.shelf = false } else { toggleShelf() } } label: {
-                    Image(systemName:"sidebar.leading").font(.system(size:17,weight:.medium)).frame(width:37,height:44)
+                    Image(systemName:"sidebar.leading").font(.system(size:17,weight:.medium)).frame(width:36,height:44)
                 }.accessibilityLabel("收起侧栏")
                 Button { go(3) } label: {
                     VStack(alignment:.leading,spacing:2) {
@@ -197,28 +267,48 @@ struct WorkspaceLayout: View {
                             Text("本机 · " + (UIDevice.current.userInterfaceIdiom == .pad ? "iPadOS" : "iOS"))
                                 .font(.system(size:12)).foregroundStyle(muted)
                         }
-                    }.frame(maxWidth:.infinity,alignment:.leading).lineLimit(1).padding(.leading,5)
+                    }.frame(maxWidth:.infinity,alignment:.leading).lineLimit(1).padding(.leading,4)
                 }
+                Button { go(1) } label: {
+                    Image(systemName: app.tab == 1 ? "folder.fill" : "folder")
+                        .font(.system(size:15.5,weight:.medium))
+                        .foregroundStyle(app.tab == 1 ? Color.primary : muted)
+                        .frame(width:35,height:44)
+                }
+                .accessibilityLabel("项目管理")
+                .accessibilityIdentifier("sidebar-1")
+                .keyboardShortcut("2",modifiers:.command)
                 Menu {
                     Button("会话",systemImage:"bubble.left") { go(0) }
                         .accessibilityIdentifier("sidebar-0").keyboardShortcut("1",modifiers:.command)
-                    Button("项目",systemImage:"folder") { go(1) }
+                    Button("项目管理",systemImage:"folder") { go(1) }
                     Button("变更",systemImage:"arrow.triangle.branch") { go(2) }
                         .accessibilityIdentifier("sidebar-2").keyboardShortcut("3",modifiers:.command)
                     Button("设置",systemImage:"gearshape") { go(3) }
+                    Divider()
+                    Button("新建项目",systemImage:"plus.square") {
+                        sidebarSheet = .newProject
+                    }.disabled(app.busy || app.workspaceOperationBusy)
                     Button("刷新项目",systemImage:"arrow.clockwise") { app.refreshProjects(); app.updateSidebar() }
-                        .disabled(app.busy)
+                        .disabled(app.busy || app.workspaceOperationBusy)
                 } label: {
-                    Image(systemName:"ellipsis").font(.system(size:16,weight:.bold)).frame(width:42,height:44)
+                    Image(systemName:"ellipsis").font(.system(size:16,weight:.bold)).frame(width:38,height:44)
                 }.accessibilityLabel("工作区菜单").accessibilityIdentifier("workspace-menu")
             }.padding(.horizontal,2).frame(height:48)
             Divider().opacity(0.5)
             ScrollView {
                 LazyVStack(alignment:.leading,spacing:0) {
-                    if search.isEmpty || app.bots.contains(where:{ $0.name.localizedCaseInsensitiveContains(search) }) {
-                        groupHeader("Bots",key:"bots",add:true)
+                    if search.isEmpty || !matchedBots.isEmpty {
+                        sectionHeader(
+                            "Bots",
+                            key:"bots",
+                            addLabel:"管理 Bots",
+                            addIdentifier:"bots-manage",
+                            addDisabled:app.busy,
+                            onAdd:{ app.shelf = false; app.focusedBotID = nil; app.showBots = true }
+                        )
                         if !folded.contains("bots") || !search.isEmpty {
-                            ForEach(app.bots.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { bot in
+                            ForEach(matchedBots) { bot in
                                 Button { app.focusedBotID = bot.id; app.shelf = false; app.showBots = true } label: {
                                     HStack(spacing:12) {
                                         Text(bot.avatar).font(.title2).frame(width:30)
@@ -239,14 +329,64 @@ struct WorkspaceLayout: View {
                             if !app.botIssue.isEmpty { Text(app.botIssue).foregroundStyle(.orange).font(.caption).padding(.horizontal) }
                         }
                     }
-                    if search.isEmpty {
-                        groupHeader("Home",key:"home")
-                        if !folded.contains("home") { home }
+
+                    if search.isEmpty || !matchedGroups.isEmpty {
+                        sectionHeader(
+                            "项目",
+                            key:"projects",
+                            addLabel:"新建项目",
+                            addIdentifier:"sidebar-new-project",
+                            addDisabled:app.busy || app.workspaceOperationBusy,
+                            summary:projectsCollapsedSummary,
+                            onAdd:{ sidebarSheet = .newProject }
+                        )
+                        if projectsFolded {
+                            if let projectsCollapsedSummary {
+                                Button { fold("projects") } label: {
+                                    GroupStatusActivityRow(summary:projectsCollapsedSummary)
+                                }
+                                .accessibilityIdentifier("group-status-projects")
+                                .accessibilityLabel("项目后台会话")
+                                .accessibilityValue(projectsCollapsedSummary.accessibilityDescription)
+                                .accessibilityHint("展开项目列表查看会话")
+                            }
+                        } else {
+                            if matchedGroups.isEmpty && search.isEmpty {
+                                VStack(alignment:.leading,spacing:8) {
+                                    Text("还没有项目")
+                                        .font(.subheadline)
+                                        .foregroundStyle(muted)
+                                    HStack(spacing:8) {
+                                        Button {
+                                            sidebarSheet = .newProject
+                                        } label: {
+                                            Label("新建项目",systemImage:"plus")
+                                                .font(.caption.weight(.medium))
+                                                .padding(.horizontal,10).padding(.vertical,6)
+                                                .background(surface,in:Capsule())
+                                        }
+                                        .disabled(app.busy || app.workspaceOperationBusy)
+                                        Button {
+                                            go(1)
+                                        } label: {
+                                            Text("克隆 / 导入")
+                                                .font(.caption.weight(.medium))
+                                                .foregroundStyle(muted)
+                                                .padding(.horizontal,10).padding(.vertical,6)
+                                                .background(surface,in:Capsule())
+                                        }
+                                    }
+                                }
+                                .padding(.horizontal,16)
+                                .padding(.vertical,10)
+                            }
+                            ForEach(matchedGroups) { group in
+                                projectGroupView(group, activeExclusions: activeExclusions)
+                            }
+                        }
                     }
-                    ForEach(app.projects) { project in
-                        projectGroup(project)
-                    }
-                    if !search.isEmpty && !app.projects.contains(where:matches) && !app.bots.contains(where:{ $0.name.localizedCaseInsensitiveContains(search) }) {
+
+                    if !search.isEmpty && matchedGroups.isEmpty && matchedBots.isEmpty {
                         Text("没有匹配的项目或会话").foregroundStyle(muted).font(.subheadline).padding()
                     }
                 }.padding(.bottom,24)
@@ -275,21 +415,46 @@ struct WorkspaceLayout: View {
                 }.disabled(app.busy).accessibilityLabel("新建会话").accessibilityIdentifier("new-chat")
                     .keyboardShortcut("n",modifiers:.command)
             }.padding(.horizontal,11).padding(.top,8).padding(.bottom,7)
-        }.buttonStyle(.plain).background(Color.white)
-            .padding(.top,app.shelf ? 10 : 0)
+        }
+        .buttonStyle(.plain)
+        .background(Color.white)
+        .padding(.top,app.shelf ? 10 : 0)
+        .sheet(item:$sidebarSheet) { sheet in
+            switch sheet {
+            case .newProject:
+                NewProjectSheet(openChatOnCreate: true) { result in
+                    revealWorktree(result.url.lastPathComponent)
+                }
+                .environmentObject(app)
+            case .newWorktree(let group):
+                NewWorktreeSheet(group: group) { created in
+                    revealWorktree(created.folderName)
+                }
+                .environmentObject(app)
+            }
+        }
     }
 
-    private func groupHeader(_ title:String,key:String,add:Bool = false,summary:ProjectChatStatus.GroupSummary? = nil) -> some View {
+    private func sectionHeader(
+        _ title: String,
+        key: String,
+        addLabel: String,
+        addIdentifier: String,
+        addDisabled: Bool,
+        summary: ProjectChatStatus.GroupSummary? = nil,
+        onAdd: @escaping () -> Void
+    ) -> some View {
         HStack(spacing:0) {
             Button { fold(key) } label: {
                 Text(title).font(.system(size:15.5,weight:.semibold)).lineLimit(1)
                     .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
             }
-            if add {
-                Button { app.shelf = false; app.focusedBotID = nil; app.showBots = true } label: {
-                    Image(systemName:"plus").font(.system(size:14,weight:.medium)).frame(width:29,height:36)
-                }.accessibilityLabel("管理 Bots").accessibilityIdentifier("bots-manage").disabled(app.busy)
+            Button(action: onAdd) {
+                Image(systemName:"plus").font(.system(size:14,weight:.medium)).frame(width:29,height:36)
             }
+            .accessibilityLabel(addLabel)
+            .accessibilityIdentifier(addIdentifier)
+            .disabled(addDisabled)
             Button { fold(key) } label: {
                 HStack(spacing:4) {
                     if let summary {
@@ -301,9 +466,12 @@ struct WorkspaceLayout: View {
                 .padding(.leading,summary == nil ? 0 : 6)
                 .frame(height:36)
                 .contentShape(Rectangle())
-            }.accessibilityLabel((folded.contains(key) ? "展开" : "收起") + title)
-                .accessibilityValue(summary?.accessibilityDescription ?? "")
-        }.padding(.leading,14).padding(.trailing,8).frame(height:36).padding(.top,8)
+            }
+            .accessibilityLabel((folded.contains(key) ? "展开" : "收起") + title)
+            .accessibilityValue(summary?.accessibilityDescription ?? "")
+            .accessibilityIdentifier("section-toggle-" + key)
+        }
+        .padding(.leading,14).padding(.trailing,8).frame(height:36).padding(.top,8)
     }
 
     private func fold(_ key:String) {
@@ -312,76 +480,345 @@ struct WorkspaceLayout: View {
         }
     }
 
-    private var home: some View {
-        Button { go(1) } label: {
-            SidebarLabel(title:"My Workspace",subtitle:app.folder?.lastPathComponent ?? "打开项目",
-                         date:nil,active:false,pinned:false)
-        }.accessibilityIdentifier("sidebar-1").keyboardShortcut("2",modifiers:.command)
-    }
-
-    private func chats(_ project:ProjectStore.Project) -> [Conversation] {
-        project.url == app.folder && app.currentBot == nil ? app.conversations : app.otherConversations[project.id] ?? []
-    }
-
-    private func matches(_ project:ProjectStore.Project) -> Bool {
-        search.isEmpty || project.id.localizedCaseInsensitiveContains(search)
-            || app.branches[project.id]?.localizedCaseInsensitiveContains(search) == true
-            || chats(project).contains { $0.title.localizedCaseInsensitiveContains(search) }
-    }
-
-    @ViewBuilder private func projectGroup(_ project:ProjectStore.Project) -> some View {
-        if matches(project) {
-            let key = "folder:" + project.id
-            let branch = app.branches[project.id]
-            let all = chats(project)
-            let rows = search.isEmpty || project.id.localizedCaseInsensitiveContains(search)
-                || branch?.localizedCaseInsensitiveContains(search) == true
-                ? all : all.filter { $0.title.localizedCaseInsensitiveContains(search) }
-            let isFolded = folded.contains(key) && search.isEmpty
-            let activeOrdinaryID: String? = (project.url == app.folder && app.currentBot == nil) ? app.currentID : nil
-            let excludedActive: Set<String> = activeOrdinaryID.map { [$0] } ?? []
-            let collapsedSummary = isFolded
-                ? chatStatus.groupSummary(project:project.id,excludingChatIDs:excludedActive)
-                : nil
-            groupHeader(project.id,key:key,summary:collapsedSummary)
-            if isFolded {
-                if let collapsedSummary {
-                    Button { fold(key) } label: {
-                        GroupStatusActivityRow(summary:collapsedSummary)
-                    }
-                    .accessibilityIdentifier("group-status-" + project.id)
-                    .accessibilityLabel("\(project.id) 后台会话")
-                    .accessibilityValue(collapsedSummary.accessibilityDescription)
-                    .accessibilityHint("展开分组查看会话")
-                }
+    private func toggleWorktree(_ folderID: String) {
+        withAnimation(.easeInOut(duration:0.17)) {
+            if expandedWorktrees.contains(folderID) {
+                expandedWorktrees.remove(folderID)
             } else {
+                expandedWorktrees.insert(folderID)
+            }
+        }
+    }
+
+    private func chats(for folderID: String, url: URL) -> [Conversation] {
+        url == app.folder && app.currentBot == nil
+            ? app.conversations
+            : app.otherConversations[folderID] ?? []
+    }
+
+    private func worktreeMatches(_ node: SidebarWorktreeNode, projectMatches: Bool) -> Bool {
+        if search.isEmpty || projectMatches { return true }
+        if node.folderID.localizedCaseInsensitiveContains(search) { return true }
+        if node.displayName.localizedCaseInsensitiveContains(search) { return true }
+        if let branch = node.actualBranch ?? app.branches[node.folderID],
+           branch.localizedCaseInsensitiveContains(search) { return true }
+        return chats(for: node.folderID, url: node.url).contains {
+            $0.title.localizedCaseInsensitiveContains(search)
+        }
+    }
+
+    private func matches(_ group: SidebarProjectGroup) -> Bool {
+        if search.isEmpty { return true }
+        if group.id.localizedCaseInsensitiveContains(search) { return true }
+        return group.worktrees.contains { worktreeMatches($0, projectMatches: false) }
+    }
+
+    @ViewBuilder
+    private func projectGroupView(
+        _ group: SidebarProjectGroup,
+        activeExclusions: [String: Set<String>]
+    ) -> some View {
+        let projectKey = "project:" + group.id
+        let isProjectFolded = folded.contains(projectKey) && search.isEmpty
+        let collapsedSummary = isProjectFolded
+            ? chatStatus.groupSummary(projects: group.allFolderIDs, excludingChatIDsByProject: activeExclusions)
+            : nil
+        let projectDirectlyMatches = !search.isEmpty && group.id.localizedCaseInsensitiveContains(search)
+        let visibleWorktrees = group.worktrees.filter { worktreeMatches($0, projectMatches: projectDirectlyMatches) }
+
+        HStack(spacing:0) {
+            Button { fold(projectKey) } label: {
+                HStack(spacing:8) {
+                    ProjectMonogramBadge(name: group.id)
+                    Text(verbatim: group.id)
+                        .font(.system(size:15.5,weight:.semibold))
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+                .frame(maxWidth:.infinity,alignment:.leading)
+                .frame(height:34)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel("项目 \(group.id)")
+            .accessibilityIdentifier("project-row-" + group.id)
+
+            Button {
+                sidebarSheet = .newWorktree(group)
+            } label: {
+                Image(systemName:"plus")
+                    .font(.system(size:14,weight:.medium))
+                    .frame(width:29,height:34)
+            }
+            .accessibilityLabel("为 \(group.id) 新建工作树")
+            .accessibilityIdentifier("project-add-worktree-" + group.id)
+            .disabled(app.busy || app.workspaceOperationBusy)
+
+            Button { fold(projectKey) } label: {
+                HStack(spacing:4) {
+                    if let collapsedSummary {
+                        GroupStatusBadges(summary:collapsedSummary)
+                    }
+                    Image(systemName: isProjectFolded ? "chevron.right" : "chevron.down")
+                        .font(.system(size:10,weight:.semibold))
+                        .frame(width:25,height:34)
+                }
+                .padding(.leading, collapsedSummary == nil ? 0 : 6)
+                .frame(height:34)
+                .contentShape(Rectangle())
+            }
+            .accessibilityLabel((isProjectFolded ? "展开" : "收起") + group.id)
+            .accessibilityValue(collapsedSummary?.accessibilityDescription ?? "")
+            .accessibilityIdentifier("project-toggle-" + group.id)
+        }
+        .padding(.leading,14).padding(.trailing,8).padding(.top,6).padding(.bottom,2)
+
+        if isProjectFolded {
+            if let collapsedSummary {
+                Button { fold(projectKey) } label: {
+                    GroupStatusActivityRow(summary:collapsedSummary)
+                }
+                .accessibilityIdentifier("group-status-" + group.id)
+                .accessibilityLabel("\(group.id) 后台会话")
+                .accessibilityValue(collapsedSummary.accessibilityDescription)
+                .accessibilityHint("展开项目查看工作树与会话")
+            }
+        } else {
+            ForEach(visibleWorktrees) { worktree in
+                worktreeSection(
+                    group: group,
+                    worktree: worktree,
+                    projectDirectlyMatches: projectDirectlyMatches
+                )
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func worktreeSection(
+        group: SidebarProjectGroup,
+        worktree: SidebarWorktreeNode,
+        projectDirectlyMatches: Bool
+    ) -> some View {
+        let allChats = chats(for: worktree.folderID, url: worktree.url)
+        let branchName = worktree.actualBranch ?? app.branches[worktree.folderID]
+        let worktreeTitleMatches = search.isEmpty
+            || projectDirectlyMatches
+            || worktree.folderID.localizedCaseInsensitiveContains(search)
+            || worktree.displayName.localizedCaseInsensitiveContains(search)
+            || branchName?.localizedCaseInsensitiveContains(search) == true
+        let rows = worktreeTitleMatches
+            ? allChats
+            : allChats.filter { $0.title.localizedCaseInsensitiveContains(search) }
+
+        let isActiveWorktree = worktree.url == app.folder && app.currentBot == nil
+        let activeChatID: String? = isActiveWorktree ? app.currentID : nil
+        let excludedActive: Set<String> = activeChatID.map { [$0] } ?? []
+        let foregroundRunning = isActiveWorktree && app.busy
+        let backgroundRunning = chatStatus.hasRunning(project: worktree.folderID, excludingChatIDs: excludedActive)
+        let worktreeRunning = foregroundRunning || backgroundRunning
+        let isExpanded = expandedWorktrees.contains(worktree.folderID) || (!search.isEmpty && !rows.isEmpty)
+        let latestDate = latestActivityDate(for: worktree.folderID, chats: allChats)
+        let highlightWorktreeCard = isActiveWorktree && (!isExpanded || rows.isEmpty)
+
+        VStack(alignment:.leading,spacing:2) {
+            VStack(alignment:.leading,spacing:5) {
+                Button {
+                    if isActiveWorktree {
+                        app.tab = 0
+                        app.shelf = false
+                    } else if !app.busy {
+                        app.openThread(project: worktree.folderID, id: nil)
+                    }
+                } label: {
+                    HStack(spacing:5) {
+                        Text(verbatim: worktree.displayName)
+                            .font(.system(size:14.5,weight:.semibold))
+                            .foregroundStyle(Color.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        if worktree.isMain {
+                            Image(systemName: worktree.isRepository ? "house" : "folder")
+                                .font(.system(size:12,weight:.medium))
+                                .foregroundStyle(muted)
+                                .accessibilityHidden(true)
+                        }
+                        Spacer(minLength:6)
+                        if worktreeRunning {
+                            WorktreeRunningRing()
+                        } else if let latestDate {
+                            Text(verbatim: SidebarRelativeTime.format(latestDate, relativeTo: relativeClock))
+                                .font(.system(size:11.5))
+                                .foregroundStyle(muted)
+                                .fixedSize()
+                        }
+                    }
+                    .frame(minHeight:22)
+                    .contentShape(Rectangle())
+                }
+                .disabled(!isActiveWorktree && app.busy)
+                .accessibilityIdentifier("worktree-row-" + worktree.folderID)
+                .accessibilityLabel(worktree.isMain ? "\(group.id) 主工作树 \(worktree.displayName)" : "\(group.id) 工作树 \(worktree.displayName)")
+                .accessibilityValue(branchName ?? (worktree.detached ? "分离 HEAD" : "本地目录"))
+                .accessibilityAddTraits(isActiveWorktree ? .isSelected : [])
+
+                Button {
+                    toggleWorktree(worktree.folderID)
+                } label: {
+                    HStack(spacing:5) {
+                        worktreeModelStrip(group: group, worktree: worktree, chats: allChats, isActiveWorktree: isActiveWorktree)
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size:10.5,weight:.semibold))
+                            .foregroundStyle(muted)
+                            .frame(width:20,height:20,alignment:.leading)
+                        Spacer(minLength:0)
+                    }
+                    .frame(minHeight:22)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityLabel((isExpanded ? "收起" : "展开") + " \(worktree.displayName) 对话列表")
+                .accessibilityIdentifier("worktree-toggle-" + worktree.folderID)
+            }
+            .padding(.horizontal,10)
+            .padding(.vertical,7)
+            .background(
+                highlightWorktreeCard ? Color(white:0.935) : Color.clear,
+                in: RoundedRectangle(cornerRadius:11,style:.continuous)
+            )
+            .padding(.horizontal,10)
+
+            if isExpanded {
                 if search.isEmpty {
                     let excludedListed = excludedActive.union(rows.map(\.id))
-                    if let unlistedSummary = chatStatus.groupSummary(project:project.id,excludingChatIDs:excludedListed) {
+                    if let unlistedSummary = chatStatus.groupSummary(project:worktree.folderID,excludingChatIDs:excludedListed) {
                         GroupStatusActivityRow(summary:unlistedSummary)
                             .accessibilityElement(children:.ignore)
-                            .accessibilityIdentifier("group-unlisted-" + project.id)
-                            .accessibilityLabel("\(project.id) 后台会话")
+                            .accessibilityIdentifier("group-unlisted-" + worktree.folderID)
+                            .accessibilityLabel("\(worktree.displayName) 后台会话")
                             .accessibilityValue(unlistedSummary.accessibilityDescription)
                     }
                 }
                 if rows.isEmpty {
-                    let hasRunning = chatStatus.hasRunning(project:project.id,excludingChatIDs:excludedActive)
+                    let hasRunning = backgroundRunning
                     Button {
-                        if !app.busy && !hasRunning { app.openThread(project:project.id,id:nil) }
+                        if !app.busy && !hasRunning { app.openThread(project:worktree.folderID,id:nil) }
                     } label: {
-                        SidebarLabel(title:branch ?? "本地项目",subtitle:hasRunning ? "后台会话运行中" : "打开会话",
-                                     date:nil,active:hasRunning,pinned:false)
-                    }.disabled(app.busy || hasRunning)
-                        .accessibilityHint(hasRunning ? "会话正在运行，完成后可打开" : "打开会话")
-                }
-                ForEach(rows) { item in
-                    let selected = item.id == app.currentID && app.currentBot == nil
-                    let backgroundStatus = selected ? nil : chatStatus.record(chatID:item.id,project:project.id)
-                    ConversationRow(project:project.id,branch:branch,item:item,backgroundStatus:backgroundStatus)
+                        HStack(spacing:7) {
+                            if hasRunning {
+                                ProgressView().controlSize(.mini).tint(.orange).scaleEffect(0.75)
+                                    .frame(width:14,height:14)
+                            } else {
+                                Circle().fill(Color(white:0.78)).frame(width:6,height:6)
+                                    .frame(width:14,height:14)
+                            }
+                            ModelFamilyIcon(modelID: app.workspaceDefaultModel(folderID: worktree.folderID, projectID: group.id))
+                                .frame(width:14,height:14)
+                            Text(hasRunning ? "后台会话运行中" : "打开会话")
+                                .font(.system(size:13.5))
+                                .foregroundStyle(muted)
+                                .lineLimit(1)
+                            Spacer(minLength:0)
+                        }
+                        .padding(.horizontal,8)
+                        .frame(minHeight:32)
+                        .contentShape(Rectangle())
+                    }
+                    .padding(.leading,16).padding(.trailing,10)
+                    .disabled(app.busy || hasRunning)
+                    .accessibilityHint(hasRunning ? "会话正在运行，完成后可打开" : "打开会话")
+                } else {
+                    ForEach(rows) { item in
+                        let selected = item.id == app.currentID && isActiveWorktree
+                        let backgroundStatus = selected ? nil : chatStatus.record(chatID:item.id,project:worktree.folderID)
+                        let effectiveModel = app.effectiveModel(
+                            forChatID: item.id,
+                            folderID: worktree.folderID,
+                            projectID: group.id
+                        )
+                        ConversationRow(
+                            project: worktree.folderID,
+                            item: item,
+                            modelID: effectiveModel,
+                            selected: selected,
+                            backgroundStatus: backgroundStatus,
+                            relativeClock: relativeClock
+                        )
+                    }
                 }
             }
         }
+        .padding(.bottom,4)
+    }
+
+    @ViewBuilder
+    private func worktreeModelStrip(
+        group: SidebarProjectGroup,
+        worktree: SidebarWorktreeNode,
+        chats: [Conversation],
+        isActiveWorktree: Bool
+    ) -> some View {
+        let previewChats = Array(chats.prefix(4))
+        if previewChats.isEmpty {
+            let defaultModel = app.workspaceDefaultModel(folderID: worktree.folderID, projectID: group.id)
+            let isRunning = isActiveWorktree && app.busy
+            ZStack(alignment:.bottomTrailing) {
+                ModelFamilyIcon(modelID: defaultModel, accented: false)
+                    .frame(width:14,height:14)
+                if isRunning {
+                    RoundedRectangle(cornerRadius:1.5,style:.continuous)
+                        .fill(Color(red:0.95,green:0.68,blue:0.10))
+                        .frame(width:6,height:4.5)
+                        .offset(x:2.5,y:1.5)
+                }
+            }
+            .frame(width:16,height:16)
+        } else {
+            HStack(spacing:4) {
+                ForEach(previewChats) { chat in
+                    let isSelectedChat = isActiveWorktree && chat.id == app.currentID
+                    let bgStatus = isSelectedChat ? nil : chatStatus.record(chatID: chat.id, project: worktree.folderID)
+                    let running = (isSelectedChat && app.busy) || bgStatus?.isRunning == true
+                    let failed = bgStatus?.status == .failed
+                    let modelID = app.effectiveModel(
+                        forChatID: chat.id,
+                        folderID: worktree.folderID,
+                        projectID: group.id
+                    )
+                    ZStack(alignment:.bottomTrailing) {
+                        ModelFamilyIcon(modelID: modelID, accented: false)
+                            .frame(width:14,height:14)
+                        if running {
+                            RoundedRectangle(cornerRadius:1.5,style:.continuous)
+                                .fill(Color(red:0.95,green:0.68,blue:0.10))
+                                .frame(width:6,height:4.5)
+                                .offset(x:2,y:1.5)
+                        } else if failed {
+                            Circle()
+                                .fill(chatStatusFailedColor)
+                                .frame(width:5,height:5)
+                                .offset(x:2,y:1.5)
+                        }
+                    }
+                    .frame(width:16,height:16)
+                }
+                if chats.count > previewChats.count {
+                    Text("+\(chats.count - previewChats.count)")
+                        .font(.system(size:10,weight:.medium))
+                        .foregroundStyle(muted)
+                        .monospacedDigit()
+                }
+            }
+        }
+    }
+
+    private func latestActivityDate(for folderID: String, chats: [Conversation]) -> Date? {
+        var latest = chats.map(\.modified).max()
+        for record in chatStatus.records.values where record.project == folderID {
+            if latest == nil || record.updatedAt > latest! {
+                latest = record.updatedAt
+            }
+        }
+        return latest
     }
 }
 
@@ -466,91 +903,55 @@ private struct GroupStatusActivityRow: View {
     }
 }
 
-private struct SidebarLabel: View {
-    let title: String
-    let subtitle: String
-    let date: Date?
-    let active: Bool
-    let pinned: Bool
-    var backgroundStatus: ProjectChatStatus.Record? = nil
-    var body: some View {
-        let isRunning = active || backgroundStatus?.isRunning == true
-        HStack(alignment:.top,spacing:13) {
-            Group {
-                if isRunning { ProgressView().controlSize(.mini).tint(.orange) }
-                else if backgroundStatus?.status == .failed {
-                    Image(systemName:"exclamationmark.circle.fill").font(.system(size:12))
-                        .foregroundStyle(chatStatusFailedColor)
-                }
-                else if backgroundStatus?.status == .completed {
-                    Image(systemName:"checkmark.circle.fill").font(.system(size:12))
-                        .foregroundStyle(chatStatusCompletedColor)
-                }
-                else if pinned { Image(systemName:"pin.fill").font(.caption2) }
-                else { Circle().fill(Color(white:0.79)).frame(width:7,height:7) }
-            }.frame(width:16,height:18).accessibilityHidden(true)
-            VStack(alignment:.leading,spacing:backgroundStatus == nil ? 4 : 3) {
-                HStack(spacing:6) {
-                    Text(title).font(.system(size:14.5))
-                    Spacer(minLength:0)
-                    if let backgroundStatus {
-                        if pinned {
-                            Image(systemName:"pin.fill").font(.system(size:9)).foregroundStyle(muted)
-                                .accessibilityHidden(true)
-                        }
-                        Text(backgroundStatus.status.label)
-                            .font(.system(size:10.5,weight:.medium))
-                            .foregroundStyle(chatStatusColor(backgroundStatus.status))
-                            .fixedSize()
-                            .accessibilityHidden(true)
-                    } else {
-                        ModelEmblem().frame(width:13,height:13).foregroundStyle(muted)
-                    }
-                }
-                HStack(spacing:6) {
-                    Text(subtitle).font(.system(size:12.5)).frame(maxWidth:.infinity,alignment:.leading)
-                    if let date { Text(date,style:.relative).font(.system(size:11.5)).fixedSize() }
-                }.foregroundStyle(muted)
-                if let backgroundStatus, !backgroundStatus.summaryText.isEmpty {
-                    Text(verbatim:backgroundStatus.summaryText)
-                        .font(.system(size:11.5))
-                        .foregroundStyle(backgroundStatus.status == .failed ? chatStatusFailedColor : muted)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .accessibilityHidden(true)
-                }
-            }.lineLimit(1)
-        }
-        .padding(.horizontal,16)
-        .padding(.vertical,backgroundStatus == nil ? 0 : 6)
-        .frame(minHeight:backgroundStatus == nil ? 56 : 66)
-        .contentShape(Rectangle())
-    }
-}
-
 private struct ConversationRow: View {
     @EnvironmentObject var app: Session
     let project: String
-    let branch: String?
     let item: Conversation
+    let modelID: String
+    let selected: Bool
     let backgroundStatus: ProjectChatStatus.Record?
+    let relativeClock: Date
     @State private var title = ""
     @State private var renaming = false
     @State private var deleting = false
 
     var body: some View {
-        let selected = item.id == app.currentID && app.currentBot == nil
+        let isRunning = (selected && app.busy) || backgroundStatus?.isRunning == true
         let targetBusy = backgroundStatus?.isRunning == true
+        let displayDate = backgroundStatus?.updatedAt ?? item.modified
+
         Button {
             if selected { app.shelf = false; app.tab = 0 }
             else if !app.busy && !targetBusy { app.openThread(project:project,id:item.id) }
         } label: {
-            SidebarLabel(title:branch ?? project,subtitle:item.title,
-                         date:backgroundStatus?.updatedAt ?? item.modified,
-                         active:selected && app.busy,pinned:item.pinned,
-                         backgroundStatus:backgroundStatus)
-                .background(selected ? Color(white:0.978) : Color.clear)
+            HStack(spacing:6) {
+                statusGlyph(isRunning: isRunning)
+                    .frame(width:14,height:14)
+                    .accessibilityHidden(true)
+                ModelFamilyIcon(modelID: modelID, accented: selected || item.count > 0)
+                    .frame(width:14,height:14)
+                Text(verbatim: item.title)
+                    .font(.system(size:13.5,weight: selected ? .medium : .regular))
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+                Text(verbatim: SidebarRelativeTime.format(displayDate, relativeTo: relativeClock))
+                    .font(.system(size:11.5))
+                    .foregroundStyle(muted)
+                    .fixedSize()
+            }
+            .padding(.horizontal,8)
+            .padding(.vertical,6)
+            .frame(minHeight:32)
+            .contentShape(Rectangle())
+            .background(
+                selected ? Color(white:0.935) : Color.clear,
+                in: RoundedRectangle(cornerRadius:9,style:.continuous)
+            )
         }
+        .padding(.leading,16)
+        .padding(.trailing,10)
         .accessibilityIdentifier("thread-\(item.id)")
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityValue(backgroundStatus?.accessibilityDescription ?? "")
@@ -573,6 +974,33 @@ private struct ConversationRow: View {
             Button("取消",role:.cancel) {}
             Button("删除",role:.destructive) { manage(delete:true) }
         } message: { Text("仅删除本地会话，不会修改项目文件。") }
+    }
+
+    @ViewBuilder
+    private func statusGlyph(isRunning: Bool) -> some View {
+        if isRunning {
+            ProgressView().controlSize(.mini).tint(.orange).scaleEffect(0.72)
+        } else if backgroundStatus?.status == .failed {
+            Image(systemName:"exclamationmark.circle.fill")
+                .font(.system(size:11))
+                .foregroundStyle(chatStatusFailedColor)
+        } else if backgroundStatus?.status == .completed {
+            Image(systemName:"checkmark")
+                .font(.system(size:10.5,weight:.semibold))
+                .foregroundStyle(chatStatusCompletedColor)
+        } else if item.pinned {
+            Image(systemName:"pin.fill")
+                .font(.system(size:9.5))
+                .foregroundStyle(muted)
+        } else if item.count > 0 {
+            Image(systemName:"checkmark")
+                .font(.system(size:10.5,weight:.medium))
+                .foregroundStyle(Color(white:0.54))
+        } else {
+            Circle()
+                .fill(Color(white:0.78))
+                .frame(width:5.5,height:5.5)
+        }
     }
 
     private func manage(rename:String? = nil,delete:Bool = false) {

@@ -21,11 +21,10 @@ final class WorkspaceEditorTests: XCTestCase {
         }
         element("sidebar-1").tap()
         element("new-project").tap()
-        let field = app.alerts.textFields.firstMatch
-        XCTAssertTrue(field.waitForExistence(timeout:10))
+        let field = element("new-project-name")
         field.tap()
         field.typeText("Atlas")
-        app.alerts.buttons["创建"].firstMatch.tap()
+        element("new-project-submit").tap()
         let editor = element("project-editor")
         XCTAssertTrue(editor.wait(for:\.isEnabled,toEqual:true,timeout:15))
         editor.tap()

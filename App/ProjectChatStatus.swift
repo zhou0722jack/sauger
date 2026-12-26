@@ -371,6 +371,54 @@ final class ProjectChatStatus: ObservableObject {
         )
     }
 
+    func hasRunning(projects: [String], excludingChatIDsByProject: [String: Set<String>] = [:]) -> Bool {
+        let projectSet = Set(projects)
+        return records.values.contains { item in
+            guard projectSet.contains(item.project), item.isRunning else { return false }
+            let excluded = excludingChatIDsByProject[item.project] ?? []
+            return !excluded.contains(item.chatID)
+        }
+    }
+
+    func groupSummary(
+        projects: [String],
+        excludingChatIDsByProject: [String: Set<String>] = [:]
+    ) -> GroupSummary? {
+        let projectSet = Set(projects)
+        var running = 0
+        var failed = 0
+        var completed = 0
+        var latestRunning: Record?
+        var latestFailed: Record?
+        var latestCompleted: Record?
+
+        for item in records.values where projectSet.contains(item.project) {
+            let excluded = excludingChatIDsByProject[item.project] ?? []
+            guard !excluded.contains(item.chatID) else { continue }
+            switch item.status {
+            case .running:
+                running += 1
+                if Self.isNewer(item, than: latestRunning) { latestRunning = item }
+            case .failed:
+                failed += 1
+                if Self.isNewer(item, than: latestFailed) { latestFailed = item }
+            case .completed:
+                completed += 1
+                if Self.isNewer(item, than: latestCompleted) { latestCompleted = item }
+            }
+        }
+
+        guard running > 0 || failed > 0 || completed > 0 else { return nil }
+        let highlighted = latestRunning ?? latestFailed ?? latestCompleted
+        return GroupSummary(
+            running: running,
+            failed: failed,
+            completed: completed,
+            lastActivity: highlighted?.summaryText,
+            updatedAt: highlighted?.updatedAt ?? Date()
+        )
+    }
+
     @discardableResult
     func clear(chatID: String, project: String, runID: UUID? = nil) -> Bool {
         guard let key = Self.validatedKey(chatID: chatID, project: project),

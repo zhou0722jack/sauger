@@ -10,11 +10,13 @@ final class WebPreviewTests: XCTestCase {
         XCTAssertTrue(project.waitForExistence(timeout:30))
         project.tap()
         app.buttons["new-project"].tap()
-        let field = app.alerts.textFields.firstMatch
+        let field = app.descendants(matching:.any)["new-project-name"].firstMatch
         XCTAssertTrue(field.waitForExistence(timeout:10))
         field.tap()
         field.typeText("WebDemo")
-        app.alerts.buttons["创建"].firstMatch.tap()
+        let submit = app.descendants(matching:.any)["new-project-submit"].firstMatch
+        XCTAssertTrue(submit.waitForExistence(timeout:10))
+        submit.tap()
         let terminal = app.buttons["project-terminal"]
         XCTAssertTrue(terminal.wait(for:\.isEnabled,toEqual:true,timeout:15))
         terminal.tap()

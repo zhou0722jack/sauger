@@ -80,13 +80,19 @@ final class TabletTests: XCTestCase {
         let add = app.buttons["new-project"]
         XCTAssertTrue(add.waitForExistence(timeout:10))
         add.tap()
-        let field = app.alerts.textFields.firstMatch
+        let field = app.descendants(matching:.any)["new-project-name"].firstMatch
         XCTAssertTrue(field.waitForExistence(timeout:10))
         field.tap()
         field.typeText("Demo")
-        app.alerts.buttons["创建"].firstMatch.tap()
+        let submit = app.descendants(matching:.any)["new-project-submit"].firstMatch
+        XCTAssertTrue(submit.waitForExistence(timeout:10))
+        submit.tap()
         let terminal = app.buttons["project-terminal"]
         XCTAssertTrue(terminal.wait(for:\.isEnabled,toEqual:true,timeout:15))
+        XCTAssertFalse(app.staticTexts["My Workspace"].exists)
+        XCTAssertTrue(app.descendants(matching:.any)["sidebar-new-project"].firstMatch.waitForExistence(timeout:10))
+        XCTAssertTrue(app.descendants(matching:.any)["project-add-worktree-Demo"].firstMatch.waitForExistence(timeout:10))
+        XCTAssertTrue(app.descendants(matching:.any)["worktree-row-Demo"].firstMatch.waitForExistence(timeout:10))
         let git = app.descendants(matching:.any)["local-git"].firstMatch
         XCTAssertTrue(git.waitForExistence(timeout:10))
         git.tap()
@@ -156,6 +162,73 @@ final class TabletTests: XCTestCase {
         }
         XCTAssertEqual(output.label.trimmingCharacters(in:.whitespacesAndNewlines),"42")
         capture("runner")
+    }
+
+    @MainActor
+    func testSidebarProjectAndWorktreeFlows() {
+        continueAfterFailure = false
+        let device = XCUIDevice.shared
+        let app = XCUIApplication()
+        app.launchArguments += ["-model", "Demo"]
+        device.orientation = .landscapeLeft
+        defer { device.orientation = .portrait }
+        app.launch()
+
+        func element(_ id: String) -> XCUIElement {
+            let e = app.descendants(matching:.any)[id].firstMatch
+            XCTAssertTrue(e.waitForExistence(timeout:20), id)
+            return e
+        }
+
+        // Home / My Workspace is removed; Projects header has independent + and toggle.
+        XCTAssertFalse(app.staticTexts["My Workspace"].exists)
+        let addProject = element("sidebar-new-project")
+        addProject.tap()
+
+        let projectName = "Agent-" + String(UUID().uuidString.prefix(5))
+        let nameField = element("new-project-name")
+        nameField.tap()
+        nameField.typeText(projectName)
+
+        // Enable initial README commit using explicit user Git identity.
+        let commitToggle = app.switches["new-project-initial-commit"].firstMatch
+        XCTAssertTrue(commitToggle.waitForExistence(timeout:10))
+        if (commitToggle.value as? String) == "0" {
+            commitToggle.coordinate(withNormalizedOffset:CGVector(dx:0.9,dy:0.5)).tap()
+        }
+        let authorName = element("new-project-author-name")
+        authorName.tap()
+        authorName.typeText("Sauger Tester")
+        let authorEmail = element("new-project-author-email")
+        authorEmail.tap()
+        authorEmail.typeText("tester@example.invalid")
+
+        element("new-project-submit").tap()
+
+        // Project appears with main worktree row (displayed as master + house) and independent + button.
+        let mainWorktree = element("worktree-row-" + projectName)
+        XCTAssertTrue(mainWorktree.exists)
+        let addWorktree = element("project-add-worktree-" + projectName)
+        addWorktree.tap()
+
+        // Create linked worktree from main branch.
+        let sourceBranch = element("new-worktree-source-branch")
+        XCTAssertTrue(sourceBranch.waitForExistence(timeout:15))
+        let wtName = "sauger-" + String(UUID().uuidString.prefix(4)).lowercased()
+        let wtNameField = element("new-worktree-name")
+        wtNameField.tap()
+        wtNameField.typeText(wtName)
+        element("new-worktree-submit").tap()
+
+        // Linked worktree is grouped under the project (not duplicated as a top-level project).
+        XCTAssertTrue(element("worktree-row-" + wtName).exists)
+        XCTAssertFalse(app.descendants(matching:.any)["project-row-" + wtName].exists)
+
+        // Toggling worktree collapse/expand works independently of sibling worktrees.
+        let toggleWT = element("worktree-toggle-" + wtName)
+        toggleWT.tap()
+        toggleWT.tap()
+        XCTAssertTrue(element("worktree-row-" + projectName).exists)
     }
 
     @MainActor
