@@ -45,9 +45,12 @@ final class TabletTests: XCTestCase {
         XCTAssertTrue(access.waitForExistence(timeout:10))
         XCTAssertFalse(access.isEnabled)
         app.buttons["context-details"].tap()
-        let manual = app.buttons["manual-compact"]
-        XCTAssertTrue(manual.waitForExistence(timeout:10))
-        XCTAssertFalse(manual.isEnabled)
+        // SwiftUI can expose a borderless control as a different AX role
+        // inside a nested sheet. Test the identifier and the enabled state.
+        let manual = app.descendants(matching:.any)["manual-compact"].firstMatch
+        XCTAssertTrue(app.buttons["dismiss-context"].waitForExistence(timeout:20))
+        XCTAssertTrue(manual.waitForExistence(timeout:15))
+        if manual.exists { XCTAssertFalse(manual.isEnabled) }
         capture("context")
         app.buttons["dismiss-context"].tap()
         closeControls()

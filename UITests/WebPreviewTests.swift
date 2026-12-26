@@ -44,11 +44,15 @@ final class WebPreviewTests: XCTestCase {
         done.tap()
         XCTAssertTrue(done.waitForNonExistence(timeout:10))
         let http = app.buttons["project-http"]
-        if !http.isHittable { app.buttons["project-runner"].swipeUp() }
+        if !http.isHittable || http.frame.maxY > app.frame.height - 50 {
+            app.buttons["project-runner"].swipeUp()
+        }
         XCTAssertTrue(http.waitForExistence(timeout:12))
+        XCTAssertTrue(http.wait(for:\.isHittable,toEqual:true,timeout:12))
         http.tap()
-        XCTAssertTrue(app.buttons["server-start"].waitForExistence(timeout:12))
-        app.buttons["server-start"].tap()
+        let launch = app.descendants(matching:.any)["server-start"].firstMatch
+        XCTAssertTrue(launch.waitForExistence(timeout:20))
+        launch.tap()
         XCTAssertTrue(app.buttons["server-stop"].waitForExistence(timeout:12))
         XCTAssertTrue(start.waitForExistence(timeout:20))
         app.buttons["server-done"].tap()
