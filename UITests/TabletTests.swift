@@ -9,8 +9,14 @@ final class TabletTests: XCTestCase {
         device.orientation = .portrait
         defer { device.orientation = .portrait }
         app.launch()
-        let chat = app.descendants(matching:.any)["sidebar-0"].firstMatch
-        XCTAssertTrue(chat.waitForExistence(timeout:30))
+        let menu = app.descendants(matching:.any)["workspace-menu"].firstMatch
+        XCTAssertTrue(menu.waitForExistence(timeout:30))
+        func openChat() {
+            menu.tap()
+            let chat = app.descendants(matching:.any)["sidebar-0"].firstMatch
+            XCTAssertTrue(chat.waitForExistence(timeout:10))
+            chat.tap()
+        }
         let window = app.windows.firstMatch
         XCTAssertGreaterThan(window.frame.height,window.frame.width)
         XCTAssertGreaterThan(window.frame.width,650)
@@ -21,11 +27,11 @@ final class TabletTests: XCTestCase {
             RunLoop.current.run(until:Date().addingTimeInterval(0.3))
         }
         XCTAssertGreaterThan(window.frame.width,window.frame.height)
-        XCTAssertTrue(chat.isHittable)
-        chat.tap()
+        XCTAssertTrue(menu.isHittable)
+        openChat()
         let welcome = app.staticTexts["chat-welcome"]
         XCTAssertTrue(welcome.waitForExistence(timeout:15))
-        XCTAssertGreaterThan(welcome.frame.minX,chat.frame.maxX)
+        XCTAssertGreaterThan(welcome.frame.minX,menu.frame.maxX)
         func controls() {
             let button = app.buttons["chat-actions"]
             XCTAssertTrue(button.waitForExistence(timeout:10))
@@ -82,7 +88,7 @@ final class TabletTests: XCTestCase {
         sync.tap()
         XCTAssertTrue(app.textFields["github-repository"].waitForExistence(timeout:15))
         capture("github-sync")
-        chat.tap()
+        openChat()
         controls()
         XCTAssertTrue(access.waitForExistence(timeout:10))
         XCTAssertTrue(access.isEnabled)

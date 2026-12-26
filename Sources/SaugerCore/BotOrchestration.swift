@@ -92,7 +92,8 @@ enum BotOrchestration {
     static func run(_ name:String, _ args:Object, bot:BotIdentity,
                     review:@escaping (Review) async -> String?,
                     execute:@escaping (String) async throws -> String,
-                    store: BotStore = .shared) async throws -> String {
+                    store: BotStore = .shared, authorizeRun:(String)throws -> Void = {_ in},
+                    bindNew:(String?)throws -> Void = {_ in}) async throws -> String {
         guard let schema = specs().first(where:{ $0["name"] as? String == name }) else {
             throw Failure("未知编排工具")
         }
@@ -104,6 +105,7 @@ enum BotOrchestration {
         func authorize() throws {
             try Task.checkCancellation()
             guard bot.enabled, try store.bots().contains(bot) else { throw Failure("Bot 已暂停、移除或配置已改变") }
+            if !readOnlyNames.contains(name), name != "run_create" { try authorizeRun(runID) }
             let policy = try BotGates.policy(botID:bot.id,store:store)
             if !readOnlyNames.contains(name) && (!policy.canWrite || !policy.canDelegate) {
                 throw Failure("此 Bot 的权限不允许编排派发")
@@ -123,7 +125,13 @@ enum BotOrchestration {
             return try page(ledger.list(botID:bot.id),offset:offset,key:"runs",format:summary)
         }
         if name == "run_create" {
-            return try json(summary(ledger.create(botID:bot.id,objective:args["objective"] as? String ?? "")))
+            return try store.transaction {
+                try bindNew(nil)
+                let run = try ledger.create(botID:bot.id,objective:args["objective"] as? String ?? "")
+                do { try bindNew(run.id) }
+                catch { try? ledger.remove(run.id); throw error }
+                return try json(summary(run))
+            }
         }
         let current = try load()
         func update(_ body:(inout BotRun)throws -> Void) throws -> String {

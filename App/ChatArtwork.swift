@@ -20,30 +20,3 @@ struct ModelEmblem: View {
         }.accessibilityHidden(true)
     }
 }
-
-struct AssistantPortrait: View {
-    var body: some View {
-        Canvas { ctx,size in
-            ctx.scaleBy(x:size.width/48,y:size.height/48)
-            func oval(_ x:CGFloat,_ y:CGFloat,_ w:CGFloat,_ h:CGFloat,_ color:Color) {
-                ctx.fill(Path(ellipseIn:CGRect(x:x,y:y,width:w,height:h)),with:.color(color))
-            }
-            let chestnut = Color(red:0.41,green:0.255,blue:0.185)
-            let cream = Color(red:1,green:0.938,blue:0.815)
-            let coffee = Color(red:0.22,green:0.14,blue:0.105)
-            oval(1,1,46,46,Color(red:0.78,green:0.898,blue:0.98))
-            oval(4,12,12,13,chestnut)
-            oval(32,9,11,13,chestnut)
-            oval(3,8,41,38,chestnut)
-            oval(6,18,21,20,cream)
-            oval(21,16,21,20,cream)
-            oval(14,24,22,14,cream)
-            oval(12,23,4,5,coffee)
-            oval(32,21,4,5,coffee)
-            oval(20,27,7,4,coffee)
-            oval(6,34,15,11,chestnut)
-            oval(24,33,16,12,chestnut)
-            oval(16,41,13,6,cream)
-        }.clipShape(Circle()).accessibilityHidden(true)
-    }
-}

@@ -147,7 +147,7 @@ enum BotGates {
     }
 
     static func run(_ name:String, _ args:Object, bot:BotIdentity,
-                    review:@escaping (Review) async -> String?, store:BotStore = .shared) async throws -> String {
+                    review:@escaping (Review) async -> String?, store:BotStore = .shared,authorize:(String)throws -> Void = {_ in}) async throws -> String {
         try Task.checkCancellation()
         guard let spec = specs().first(where:{ $0["name"] as? String == name }) else {
             throw Failure("未知决策工具")
@@ -176,6 +176,7 @@ enum BotGates {
             let choices = (args["options"] as? String ?? "").split(whereSeparator:\.isNewline).map(String.init)
             return try store.transaction {
                 guard try policy(botID:bot.id,store:store).canWrite else { throw Failure("只读 Bot 不能更改决策") }
+                try authorize(runID)
                 return try json(details(create(botID:bot.id,runID:runID,jobID:job,question:question,options:choices,store:store)))
             }
         }
@@ -192,6 +193,7 @@ enum BotGates {
         try Task.checkCancellation()
         return try store.transaction {
             guard try policy(botID:bot.id,store:store).canWrite else { throw Failure("权限已变化，未更改决策") }
+            try authorize(runID)
             return try json(details(resolve(botID:bot.id,runID:runID,gateID:id,answer:value,cancel:cancel,store:store)))
         }
     }

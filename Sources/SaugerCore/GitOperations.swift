@@ -63,9 +63,7 @@ enum GitOperations {
         return try withLock {
             try Task.checkCancellation()
             if op != "clone" {
-                let metadata = root.appendingPathComponent(".git")
-                guard try FileManager.default.attributesOfItem(atPath:metadata.path)[.type] as? FileAttributeType == .typeDirectory
-                else { throw Failure("需要项目内的 .git 目录") }
+                _ = try GitWorktrees.metadata(root)
             }
             if op == "pull" || op == "push" {
                 guard !branch.isEmpty, try run(root,"current") == branch, try run(root,"state") == "none"

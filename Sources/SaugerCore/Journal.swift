@@ -152,16 +152,68 @@ final class Journal {
         return items
     }
 
-    private func insert(scope: String, title: String) throws -> String {
+    private static func validateTitle(_ title: String) throws -> String {
+        let value = title.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !value.isEmpty, value.count <= 80, value.utf8.count <= 512,
+              value.rangeOfCharacter(from:CharacterSet.controlCharacters.union(.newlines)) == nil,
+              value != "新会话"
+        else { throw Failure("请为会话起一个 1 至 80 个字符的单行名称，且不要使用“新会话”。") }
+        return value
+    }
+
+    private func migrateLegacyEntries(scope: String) throws -> String? {
+        // v0.5 stored visible rows only, without call IDs or raw Responses items.
+        let old = try messages(scope)
+        guard !old.isEmpty else { return nil }
+        let id = try insert(scope:scope,title:"历史会话")
+        let turns: [Object] = old.compactMap { entry in
+            guard ["你","Sauger"].contains(entry.title) else { return nil }
+            return ["role":entry.title == "你" ? "user" : "assistant","content":entry.text]
+        }
+        try run("UPDATE entries SET scope=? WHERE scope=?",[id,scope])
+        try run("UPDATE conversations SET history=?,legacy=1 WHERE id=?",[try json(turns),id])
+        return id
+    }
+
+    private func insert(scope: String, title: String, activate: Bool = true) throws -> String {
         let id = Foundation.UUID().uuidString
-        try run("UPDATE conversations SET active=0 WHERE scope=?",[scope])
-        try run("INSERT INTO conversations(id,scope,title,modified,active) VALUES(?,?,?,?,1)",
+        if activate {
+            try run("UPDATE conversations SET active=0 WHERE scope=?",[scope])
+        }
+        try run("INSERT INTO conversations(id,scope,title,modified,active) VALUES(?,?,?,?,\(activate ? 1 : 0))",
                 [id,scope,title,String(Date().timeIntervalSince1970)])
         return id
     }
 
     func create(scope: String) throws -> String {
         try transaction { try insert(scope:scope,title:"新会话") }
+    }
+
+    private func createDetachedRecord(scope: String, title: String, prompt: String?) throws -> String {
+        let validatedTitle = try Self.validateTitle(title)
+        if let prompt, prompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
+            throw Failure("初始消息不能为空")
+        }
+        return try transaction {
+            var hasConversation = false
+            try run("SELECT 1 FROM conversations WHERE scope=? LIMIT 1",[scope]) { _ in hasConversation = true }
+            if !hasConversation {
+                _ = try migrateLegacyEntries(scope:scope)
+            }
+            let id = try insert(scope:scope,title:validatedTitle,activate:false)
+            if let prompt {
+                try startPending(prompt,id:id,renameUntitled:false)
+            }
+            return id
+        }
+    }
+
+    func createDetached(scope: String, title: String) throws -> String {
+        try createDetachedRecord(scope:scope,title:title,prompt:nil)
+    }
+
+    func createDetached(scope: String, title: String, prompt: String) throws -> String {
+        try createDetachedRecord(scope:scope,title:title,prompt:prompt)
     }
 
     func list(scope: String) throws -> [Conversation] {
@@ -185,17 +237,7 @@ final class Journal {
                     id = self.text($0,0)
                 }
                 if id.isEmpty {
-                    // v0.5 stored visible rows only, without call IDs or raw Responses items.
-                    let old = try messages(scope)
-                    id = try insert(scope:scope,title:old.isEmpty ? "新会话" : "历史会话")
-                    if !old.isEmpty {
-                        let turns: [Object] = old.compactMap { entry in
-                            guard ["你","Sauger"].contains(entry.title) else { return nil }
-                            return ["role":entry.title == "你" ? "user" : "assistant","content":entry.text]
-                        }
-                        try run("UPDATE entries SET scope=? WHERE scope=?",[id,scope])
-                        try run("UPDATE conversations SET history=?,legacy=1 WHERE id=?",[try json(turns),id])
-                    }
+                    id = try migrateLegacyEntries(scope:scope) ?? insert(scope:scope,title:"新会话")
                 }
             }
             var saved: (String,String,Bool,Bool)?
@@ -233,20 +275,28 @@ final class Journal {
         try run("UPDATE conversations SET draft=? WHERE id=?",[draft,id])
     }
 
-    func begin(_ prompt: String,id: String) throws {
-        try transaction {
+    private func startPending(_ prompt: String, id: String, renameUntitled: Bool) throws {
+        let modified = String(Date().timeIntervalSince1970)
+        if renameUntitled {
             let title = String(prompt.split(whereSeparator:\.isWhitespace).joined(separator:" ").prefix(40))
             try run("""
                 UPDATE conversations SET title=CASE WHEN title='新会话' AND history='[]' THEN ? ELSE title END,
                 modified=?,pending=1,draft=? WHERE id=? AND pending=0
-                """,[title,String(Date().timeIntervalSince1970),prompt,id])
-            guard sqlite3_changes(db) == 1 else { throw Failure("会话不存在或已有任务正在运行") }
-            try write(Entry("你",prompt),id:id)
-            try run("""
-                INSERT OR REPLACE INTO task_recovery(conversation,prompt,reason,checkpoints)
-                VALUES(?,?,?,0)
-                """,[id,prompt,TaskRecovery.Reason.crash.rawValue])
+                """,[title,modified,prompt,id])
+        } else {
+            try run("UPDATE conversations SET modified=?,pending=1,draft=? WHERE id=? AND pending=0",
+                    [modified,prompt,id])
         }
+        guard sqlite3_changes(db) == 1 else { throw Failure("会话不存在或已有任务正在运行") }
+        try write(Entry("你",prompt),id:id)
+        try run("""
+            INSERT OR REPLACE INTO task_recovery(conversation,prompt,reason,checkpoints)
+            VALUES(?,?,?,0)
+            """,[id,prompt,TaskRecovery.Reason.crash.rawValue])
+    }
+
+    func begin(_ prompt: String,id: String) throws {
+        try transaction { try startPending(prompt,id:id,renameUntitled:true) }
     }
 
     private func recovery(_ id: String) throws -> TaskRecovery? {
@@ -269,6 +319,15 @@ final class Journal {
             // Deliberately leave the previous fully acknowledged history intact.
             return try recovery(id)
         }
+    }
+
+    func isPendingTurn(_ id:String,prompt:String) throws -> Bool {
+        var present = false
+        try run("""
+            SELECT 1 FROM conversations c JOIN task_recovery r ON r.conversation=c.id
+            WHERE c.id=? AND c.pending=1 AND r.prompt=?
+            """,[id,prompt]) { _ in present = true }
+        return present
     }
 
     func dismissRecovery(id: String) throws {
@@ -322,6 +381,123 @@ final class Journal {
             try run("DELETE FROM task_recovery WHERE conversation=?",[id])
             try run("DELETE FROM entries WHERE scope=?",[id])
             try run("UPDATE conversations SET history='[]',draft='',pending=0,legacy=0 WHERE id=?",[id])
+        }
+    }
+}
+#endif
+
+#if canImport(SQLite3)
+extension Journal {
+    private func readSnapshot<T>(_ work: () throws -> T) throws -> T {
+        try run("BEGIN",[])
+        do {
+            let result = try work()
+            try run("COMMIT",[])
+            return result
+        } catch {
+            try? run("ROLLBACK",[])
+            throw error
+        }
+    }
+
+    private static func validateDetachedIdentity(scope: String, id: String) throws {
+        guard !scope.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              !id.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              !scope.contains("\0"), !id.contains("\0") else {
+            throw Failure("会话标识或作用域无效，未修改原记录")
+        }
+    }
+
+    private func readDetachedState(scope: String, id: String) throws -> (state: ConversationState, pending: Bool) {
+        var saved: (history: String, draft: String, pending: Bool, legacy: Bool)?
+        try run("SELECT history,draft,pending,legacy FROM conversations WHERE id=? AND scope=?",[id,scope]) {
+            saved = (
+                self.text($0,0),
+                self.text($0,1),
+                sqlite3_column_int($0,2) != 0,
+                sqlite3_column_int($0,3) != 0
+            )
+        }
+        guard let saved else {
+            throw Failure("未找到当前作用域下的会话，未修改原记录")
+        }
+        let history: [Object]
+        do {
+            guard let parsed = try JSONSerialization.jsonObject(with:Data(saved.history.utf8)) as? [Object] else {
+                throw Failure("会话历史格式无效，未修改原记录")
+            }
+            history = parsed
+        } catch let failure as Failure {
+            throw failure
+        } catch {
+            throw Failure("会话历史格式无效，未修改原记录")
+        }
+        try TaskRecovery.validate(history)
+        let state = ConversationState(
+            id:id,
+            entries:try messages(id),
+            history:history,
+            draft:saved.draft,
+            interrupted:saved.pending,
+            legacy:saved.legacy,
+            recovery:try recovery(id)
+        )
+        return (state,saved.pending)
+    }
+
+    /// Nonmutating snapshot read for a scoped conversation. Does not change
+    /// `active`, `pending`, `draft`, `entries`, `task_recovery`, or migrate legacy rows.
+    func inspectDetached(scope: String, id: String) throws -> ConversationState {
+        try Self.validateDetachedIdentity(scope:scope,id:id)
+        return try readSnapshot {
+            try readDetachedState(scope:scope,id:id).state
+        }
+    }
+
+    /// Atomically checks out an idle, recovery-free conversation for a detached
+    /// follow-up turn without changing `active`, `title`, `history`, or `draft`.
+    /// Returns the existing validated `history` and preserved `draft`, all `entries`
+    /// including the newly appended user prompt, `interrupted: false`, and the
+    /// newly armed `task_recovery` row.
+    func beginDetached(scope: String, id: String, prompt: String) throws -> ConversationState {
+        try Self.validateDetachedIdentity(scope:scope,id:id)
+        guard !prompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              !prompt.contains("\0") else {
+            throw Failure("跟进消息不能为空或包含空字符，未修改原记录")
+        }
+        return try transaction {
+            let current = try readDetachedState(scope:scope,id:id)
+            guard !current.pending else {
+                throw Failure("会话已有正在运行或中断待恢复的任务，未修改原记录")
+            }
+            guard current.state.recovery == nil else {
+                throw Failure("会话存在待处理的恢复记录，请先打开原会话确认，未修改原记录")
+            }
+            let modified = String(Date().timeIntervalSince1970)
+            try run("""
+                UPDATE conversations SET modified=?,pending=1
+                WHERE id=? AND scope=? AND pending=0
+                AND NOT EXISTS(SELECT 1 FROM task_recovery WHERE conversation=?)
+                """,[modified,id,scope,id])
+            guard sqlite3_changes(db) == 1 else {
+                throw Failure("会话状态已变化或存在冲突，未修改原记录")
+            }
+            try write(Entry("你",prompt),id:id)
+            try run("""
+                INSERT INTO task_recovery(conversation,prompt,reason,checkpoints)
+                VALUES(?,?,?,0)
+                """,[id,prompt,TaskRecovery.Reason.crash.rawValue])
+            let updatedEntries = try messages(id)
+            let armedRecovery = try recovery(id)
+            return ConversationState(
+                id:id,
+                entries:updatedEntries,
+                history:current.state.history,
+                draft:current.state.draft,
+                interrupted:false,
+                legacy:current.state.legacy,
+                recovery:armedRecovery
+            )
         }
     }
 }

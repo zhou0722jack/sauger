@@ -76,6 +76,11 @@ struct ChatHeader: View {
                 }.disabled(app.busy)
                 Button("会话设置与权限",systemImage:"slider.horizontal.3") { app.showControls = true }
                     .accessibilityIdentifier("chat-controls")
+                Toggle("任务完成后自动复核（额外调用模型）",isOn:Binding(
+                    get:{ app.autoReview },set:{ app.setAutoReview($0) }))
+                    .disabled(app.busy || app.currentID == nil)
+                Toggle("允许主代理审批本项目的子代理合并",isOn:$app.coordinatorApproval)
+                    .disabled(app.busy || app.currentID == nil || !app.allowsFullAccess)
                 Button("协作与变更",systemImage:"sidebar.right") { panel = true }
                 Button("项目",systemImage:"folder") { app.tab = 1 }
                 Button("设置",systemImage:"gearshape") { app.tab = 3 }

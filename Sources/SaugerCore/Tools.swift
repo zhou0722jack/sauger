@@ -103,6 +103,14 @@ enum Activity {
     case plan(String)
 }
 
+/// App-owned actions exist only on a user-initiated lead turn. Never pass
+/// this capability to isolated copies, event readers or child chats.
+struct ProjectActions {
+    let specs: [Object]
+    let guidance: String
+    let invoke: @MainActor (String,Object,String) async throws -> String
+}
+
 struct LocalTools {
     let workspace: Workspace
     let shell: Shell
@@ -113,6 +121,11 @@ struct LocalTools {
     var readOnly = false
     var isolated = false
     var features: TurnTools?
+    var projectActions: ProjectActions?
+    var workerContext: WorkerContext?
+    var workerID: String?
+    var allowCoordinatorReview: () async -> Bool = { false }
+    var parentMessages: [Object] = []
     static let workerTools: Set<String> = ["list_files","read_file","search_text","curr_time","read_skill","read_agents","list_skills"]
 
     private func approve(_ title: String, _ detail: String) async -> Bool {
@@ -130,7 +143,8 @@ struct LocalTools {
         }
     }
 
-    func run(_ name: String, _ args: Object) async throws -> Any {
+    func run(_ name: String, _ args: Object, callID: String = "") async throws -> Any {
+        if let workerContext,let result = try await workerContext.run(name,args) { return result }
         if let runtime = features?.botRuntime {
             try runtime.validate()
             guard runtime.permits(name) else { throw Failure("此 Bot 没有操作权限") }
@@ -141,6 +155,11 @@ struct LocalTools {
         }
         guard !isolated || Self.isolatedTools.contains(name) else { throw Failure("副本无此权限") }
         guard !readOnly || Self.workerTools.contains(name) else { throw Failure("协作 Agent 仅可读取和搜索") }
+        if let actions = projectActions, !readOnly, !isolated,
+           let schema = actions.specs.first(where:{ $0["name"] as? String == name }) {
+            try Tools.validate(args,against:schema)
+            return try await actions.invoke(name,args,callID)
+        }
         func str(_ key: String) -> String { args[key] as? String ?? "" }
         func number(_ key: String, _ fallback: Int) -> Int { args[key] as? Int ?? fallback }
         let path = str("path")

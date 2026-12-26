@@ -45,8 +45,9 @@ final class ParallelWorkspace: Sendable {
                 throw Failure("不支持链接的 Git 元数据")
             }
             guard fm.fileExists(atPath:git.path) else { return nil }
-            let metadata = try directoryID(git)
-            let url = git.appendingPathComponent("HEAD")
+            let location = try GitWorktrees.metadata(root)
+            let metadata = try directoryID(location)
+            let url = location.appendingPathComponent("HEAD")
             guard (try? fm.destinationOfSymbolicLink(atPath:url.path)) == nil else {
                 throw Failure("Git HEAD 无法安全读取")
             }

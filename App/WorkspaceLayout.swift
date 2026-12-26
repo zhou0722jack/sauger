@@ -2,6 +2,7 @@ import SwiftUI
 
 struct WorkspaceLayout: View {
     @EnvironmentObject private var app: Session
+    @ObservedObject private var chatStatus = ProjectChatStatus.shared
     @State private var collapsed = false
     @State private var search = ""
     @Environment(\.scenePhase) private var scenePhase
@@ -56,8 +57,8 @@ struct WorkspaceLayout: View {
                 do { try await Task.sleep(for:.seconds(30)) } catch { break }
             }
         }
-        .onAppear { app.updateSidebar() }
-        .onChange(of:scenePhase) { _,value in if value == .active { app.updateSidebar() } }
+        .onAppear { app.updateSidebar(); chatStatus.prune() }
+        .onChange(of:scenePhase) { _,value in if value == .active { app.updateSidebar(); chatStatus.prune() } }
         .onChange(of:app.scope) { _,_ in app.updateSidebar() }
         .onChange(of:app.projects.map(\.id)) { _,_ in app.updateSidebar() }
         .onChange(of:app.busy) { _,busy in if !busy { app.updateSidebar() } }
@@ -106,6 +107,7 @@ struct WorkspaceLayout: View {
                 }
                 Menu {
                     Button("会话",systemImage:"bubble.left") { go(0) }
+                        .accessibilityIdentifier("sidebar-0").keyboardShortcut("1",modifiers:.command)
                     Button("项目",systemImage:"folder") { go(1) }
                     Button("变更",systemImage:"arrow.triangle.branch") { go(2) }
                         .accessibilityIdentifier("sidebar-2").keyboardShortcut("3",modifiers:.command)
@@ -114,7 +116,7 @@ struct WorkspaceLayout: View {
                         .disabled(app.busy)
                 } label: {
                     Image(systemName:"ellipsis").font(.system(size:16,weight:.bold)).frame(width:42,height:44)
-                }.accessibilityLabel("工作区菜单")
+                }.accessibilityLabel("工作区菜单").accessibilityIdentifier("workspace-menu")
             }.padding(.horizontal,2).frame(height:48)
             Divider().opacity(0.5)
             ScrollView {
@@ -122,7 +124,6 @@ struct WorkspaceLayout: View {
                     if search.isEmpty || app.bots.contains(where:{ $0.name.localizedCaseInsensitiveContains(search) }) {
                         groupHeader("Bots",key:"bots",add:true)
                         if !folded.contains("bots") || !search.isEmpty {
-                            if search.isEmpty { assistant }
                             ForEach(app.bots.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }) { bot in
                                 Button { app.focusedBotID = bot.id; app.shelf = false; app.showBots = true } label: {
                                     HStack(spacing:12) {
@@ -184,7 +185,7 @@ struct WorkspaceLayout: View {
             .padding(.top,app.shelf ? 10 : 0)
     }
 
-    private func groupHeader(_ title:String,key:String,add:Bool = false) -> some View {
+    private func groupHeader(_ title:String,key:String,add:Bool = false,summary:ProjectChatStatus.GroupSummary? = nil) -> some View {
         HStack(spacing:0) {
             Button { fold(key) } label: {
                 Text(title).font(.system(size:15.5,weight:.semibold)).lineLimit(1)
@@ -196,9 +197,18 @@ struct WorkspaceLayout: View {
                 }.accessibilityLabel("管理 Bots").accessibilityIdentifier("bots-manage").disabled(app.busy)
             }
             Button { fold(key) } label: {
-                Image(systemName:folded.contains(key) ? "chevron.right" : "chevron.down")
-                    .font(.system(size:10,weight:.semibold)).frame(width:25,height:36)
+                HStack(spacing:4) {
+                    if let summary {
+                        GroupStatusBadges(summary:summary)
+                    }
+                    Image(systemName:folded.contains(key) ? "chevron.right" : "chevron.down")
+                        .font(.system(size:10,weight:.semibold)).frame(width:25,height:36)
+                }
+                .padding(.leading,summary == nil ? 0 : 6)
+                .frame(height:36)
+                .contentShape(Rectangle())
             }.accessibilityLabel((folded.contains(key) ? "展开" : "收起") + title)
+                .accessibilityValue(summary?.accessibilityDescription ?? "")
         }.padding(.leading,14).padding(.trailing,8).frame(height:36).padding(.top,8)
     }
 
@@ -206,28 +216,6 @@ struct WorkspaceLayout: View {
         withAnimation(.easeInOut(duration:0.17)) {
             if folded.contains(key) { folded.remove(key) } else { folded.insert(key) }
         }
-    }
-
-    private var assistant: some View {
-        Button { if app.currentBot != nil { app.reset() }; go(0) } label: {
-            HStack(spacing:13) {
-                AssistantPortrait().frame(width:30,height:30)
-                VStack(alignment:.leading,spacing:6) {
-                    HStack {
-                        Text("助理").font(.system(size:14.5,weight:.medium))
-                        Spacer()
-                        Image(systemName:"chevron.right").font(.caption2.weight(.semibold)).foregroundStyle(muted)
-                    }
-                    HStack(spacing:8) {
-                        Text(verbatim:app.entries.last(where:{$0.title == "Sauger"}).map { String($0.text.prefix(72)) } ?? "你好！今天想做什么？")
-                            .frame(maxWidth:.infinity,alignment:.leading)
-                        if let item = app.conversations.first(where:{$0.id == app.currentID}) {
-                            Text(item.modified,style:.relative).font(.caption2)
-                        }
-                    }.font(.system(size:12.5)).foregroundStyle(muted)
-                }.lineLimit(1)
-            }.padding(.horizontal,15).frame(minHeight:60).contentShape(Rectangle())
-        }.disabled(app.busy && app.currentBot != nil).accessibilityIdentifier("sidebar-0").keyboardShortcut("1",modifiers:.command)
     }
 
     private var home: some View {
@@ -255,18 +243,132 @@ struct WorkspaceLayout: View {
             let rows = search.isEmpty || project.id.localizedCaseInsensitiveContains(search)
                 || branch?.localizedCaseInsensitiveContains(search) == true
                 ? all : all.filter { $0.title.localizedCaseInsensitiveContains(search) }
-            groupHeader(project.id,key:key)
-            if !folded.contains(key) || !search.isEmpty {
+            let isFolded = folded.contains(key) && search.isEmpty
+            let activeOrdinaryID: String? = (project.url == app.folder && app.currentBot == nil) ? app.currentID : nil
+            let excludedActive: Set<String> = activeOrdinaryID.map { [$0] } ?? []
+            let collapsedSummary = isFolded
+                ? chatStatus.groupSummary(project:project.id,excludingChatIDs:excludedActive)
+                : nil
+            groupHeader(project.id,key:key,summary:collapsedSummary)
+            if isFolded {
+                if let collapsedSummary {
+                    Button { fold(key) } label: {
+                        GroupStatusActivityRow(summary:collapsedSummary)
+                    }
+                    .accessibilityIdentifier("group-status-" + project.id)
+                    .accessibilityLabel("\(project.id) 后台会话")
+                    .accessibilityValue(collapsedSummary.accessibilityDescription)
+                    .accessibilityHint("展开分组查看会话")
+                }
+            } else {
+                if search.isEmpty {
+                    let excludedListed = excludedActive.union(rows.map(\.id))
+                    if let unlistedSummary = chatStatus.groupSummary(project:project.id,excludingChatIDs:excludedListed) {
+                        GroupStatusActivityRow(summary:unlistedSummary)
+                            .accessibilityElement(children:.ignore)
+                            .accessibilityIdentifier("group-unlisted-" + project.id)
+                            .accessibilityLabel("\(project.id) 后台会话")
+                            .accessibilityValue(unlistedSummary.accessibilityDescription)
+                    }
+                }
                 if rows.isEmpty {
-                    Button { app.openThread(project:project.id,id:nil) } label: {
-                        SidebarLabel(title:branch ?? "本地项目",subtitle:"打开会话",date:nil,active:false,pinned:false)
-                    }.disabled(app.busy)
+                    let hasRunning = chatStatus.hasRunning(project:project.id,excludingChatIDs:excludedActive)
+                    Button {
+                        if !app.busy && !hasRunning { app.openThread(project:project.id,id:nil) }
+                    } label: {
+                        SidebarLabel(title:branch ?? "本地项目",subtitle:hasRunning ? "后台会话运行中" : "打开会话",
+                                     date:nil,active:hasRunning,pinned:false)
+                    }.disabled(app.busy || hasRunning)
+                        .accessibilityHint(hasRunning ? "会话正在运行，完成后可打开" : "打开会话")
                 }
                 ForEach(rows) { item in
-                    ConversationRow(project:project.id,branch:branch,item:item)
+                    let selected = item.id == app.currentID && app.currentBot == nil
+                    let backgroundStatus = selected ? nil : chatStatus.record(chatID:item.id,project:project.id)
+                    ConversationRow(project:project.id,branch:branch,item:item,backgroundStatus:backgroundStatus)
                 }
             }
         }
+    }
+}
+
+private let chatStatusRunningColor = Color(red:0.78,green:0.36,blue:0.0)
+private let chatStatusFailedColor = Color(red:0.78,green:0.14,blue:0.14)
+private let chatStatusCompletedColor = Color(red:0.04,green:0.48,blue:0.25)
+
+private func chatStatusColor(_ status:ProjectChatStatus.Status) -> Color {
+    switch status {
+    case .running: return chatStatusRunningColor
+    case .failed: return chatStatusFailedColor
+    case .completed: return chatStatusCompletedColor
+    }
+}
+
+private struct GroupStatusBadges: View {
+    let summary: ProjectChatStatus.GroupSummary
+    var body: some View {
+        HStack(spacing:5) {
+            if summary.running > 0 {
+                HStack(spacing:2) {
+                    ProgressView().controlSize(.mini).tint(.orange)
+                        .scaleEffect(0.75).frame(width:12,height:12)
+                    Text("\(summary.running)").foregroundStyle(chatStatusRunningColor)
+                }
+            }
+            if summary.failed > 0 {
+                HStack(spacing:2) {
+                    Image(systemName:"exclamationmark.circle.fill")
+                        .font(.system(size:10)).foregroundStyle(chatStatusFailedColor)
+                    Text("\(summary.failed)").foregroundStyle(chatStatusFailedColor)
+                }
+            }
+            if summary.completed > 0 {
+                HStack(spacing:2) {
+                    Image(systemName:"checkmark.circle.fill")
+                        .font(.system(size:10)).foregroundStyle(chatStatusCompletedColor)
+                    Text("\(summary.completed)").foregroundStyle(chatStatusCompletedColor)
+                }
+            }
+        }
+        .font(.system(size:11,weight:.semibold))
+        .monospacedDigit()
+        .fixedSize()
+        .accessibilityHidden(true)
+    }
+}
+
+private struct GroupStatusActivityRow: View {
+    let summary: ProjectChatStatus.GroupSummary
+    var body: some View {
+        let primary = summary.primaryStatus ?? .completed
+        let detail = summary.lastActivity ?? primary.label
+        HStack(spacing:6) {
+            Group {
+                if primary == .running {
+                    ProgressView().controlSize(.mini).tint(.orange)
+                        .scaleEffect(0.75).frame(width:12,height:12)
+                } else if primary == .failed {
+                    Image(systemName:"exclamationmark.circle.fill")
+                        .font(.system(size:10.5)).foregroundStyle(chatStatusFailedColor)
+                } else {
+                    Image(systemName:"checkmark.circle.fill")
+                        .font(.system(size:10.5)).foregroundStyle(chatStatusCompletedColor)
+                }
+            }.frame(width:14,height:14)
+            Text(verbatim:"\(primary.label) · \(detail)")
+                .font(.system(size:11.5))
+                .foregroundStyle(primary == .failed ? chatStatusFailedColor : muted)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth:.infinity,alignment:.leading)
+            Text(summary.updatedAt,style:.relative)
+                .font(.system(size:11))
+                .foregroundStyle(muted)
+                .fixedSize()
+        }
+        .padding(.leading,16).padding(.trailing,14).padding(.bottom,6)
+        .frame(minHeight:22)
+        .contentShape(Rectangle())
+        .accessibilityHidden(true)
     }
 }
 
@@ -276,25 +378,59 @@ private struct SidebarLabel: View {
     let date: Date?
     let active: Bool
     let pinned: Bool
+    var backgroundStatus: ProjectChatStatus.Record? = nil
     var body: some View {
+        let isRunning = active || backgroundStatus?.isRunning == true
         HStack(alignment:.top,spacing:13) {
             Group {
-                if active { ProgressView().controlSize(.mini).tint(.orange) }
+                if isRunning { ProgressView().controlSize(.mini).tint(.orange) }
+                else if backgroundStatus?.status == .failed {
+                    Image(systemName:"exclamationmark.circle.fill").font(.system(size:12))
+                        .foregroundStyle(chatStatusFailedColor)
+                }
+                else if backgroundStatus?.status == .completed {
+                    Image(systemName:"checkmark.circle.fill").font(.system(size:12))
+                        .foregroundStyle(chatStatusCompletedColor)
+                }
                 else if pinned { Image(systemName:"pin.fill").font(.caption2) }
                 else { Circle().fill(Color(white:0.79)).frame(width:7,height:7) }
-            }.frame(width:16,height:18)
-            VStack(alignment:.leading,spacing:4) {
+            }.frame(width:16,height:18).accessibilityHidden(true)
+            VStack(alignment:.leading,spacing:backgroundStatus == nil ? 4 : 3) {
                 HStack(spacing:6) {
                     Text(title).font(.system(size:14.5))
                     Spacer(minLength:0)
-                    ModelEmblem().frame(width:13,height:13).foregroundStyle(muted)
+                    if let backgroundStatus {
+                        if pinned {
+                            Image(systemName:"pin.fill").font(.system(size:9)).foregroundStyle(muted)
+                                .accessibilityHidden(true)
+                        }
+                        Text(backgroundStatus.status.label)
+                            .font(.system(size:10.5,weight:.medium))
+                            .foregroundStyle(chatStatusColor(backgroundStatus.status))
+                            .fixedSize()
+                            .accessibilityHidden(true)
+                    } else {
+                        ModelEmblem().frame(width:13,height:13).foregroundStyle(muted)
+                    }
                 }
                 HStack(spacing:6) {
                     Text(subtitle).font(.system(size:12.5)).frame(maxWidth:.infinity,alignment:.leading)
                     if let date { Text(date,style:.relative).font(.system(size:11.5)).fixedSize() }
                 }.foregroundStyle(muted)
+                if let backgroundStatus, !backgroundStatus.summaryText.isEmpty {
+                    Text(verbatim:backgroundStatus.summaryText)
+                        .font(.system(size:11.5))
+                        .foregroundStyle(backgroundStatus.status == .failed ? chatStatusFailedColor : muted)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .accessibilityHidden(true)
+                }
             }.lineLimit(1)
-        }.padding(.horizontal,16).frame(minHeight:56).contentShape(Rectangle())
+        }
+        .padding(.horizontal,16)
+        .padding(.vertical,backgroundStatus == nil ? 0 : 6)
+        .frame(minHeight:backgroundStatus == nil ? 56 : 66)
+        .contentShape(Rectangle())
     }
 }
 
@@ -303,24 +439,36 @@ private struct ConversationRow: View {
     let project: String
     let branch: String?
     let item: Conversation
+    let backgroundStatus: ProjectChatStatus.Record?
     @State private var title = ""
     @State private var renaming = false
     @State private var deleting = false
 
     var body: some View {
-        let selected = item.id == app.currentID
-        Button { if selected { app.shelf = false; app.tab = 0 } else { app.openThread(project:project,id:item.id) } } label: {
-            SidebarLabel(title:branch ?? project,subtitle:item.title,date:item.modified,
-                         active:selected && app.busy,pinned:item.pinned)
+        let selected = item.id == app.currentID && app.currentBot == nil
+        let targetBusy = backgroundStatus?.isRunning == true
+        Button {
+            if selected { app.shelf = false; app.tab = 0 }
+            else if !app.busy && !targetBusy { app.openThread(project:project,id:item.id) }
+        } label: {
+            SidebarLabel(title:branch ?? project,subtitle:item.title,
+                         date:backgroundStatus?.updatedAt ?? item.modified,
+                         active:selected && app.busy,pinned:item.pinned,
+                         backgroundStatus:backgroundStatus)
                 .background(selected ? Color(white:0.978) : Color.clear)
         }
         .accessibilityIdentifier("thread-\(item.id)")
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .disabled(app.busy && !selected)
+        .accessibilityValue(backgroundStatus?.accessibilityDescription ?? "")
+        .accessibilityHint(targetBusy ? "会话正在运行，完成后可切换" : (selected ? "当前会话" : "打开会话"))
+        .disabled(!selected && (app.busy || targetBusy))
         .contextMenu {
             Button(item.pinned ? "取消置顶" : "置顶",systemImage:"pin") { manage() }
+                .disabled(app.busy || targetBusy)
             Button("重命名",systemImage:"pencil") { title = item.title; renaming = true }
+                .disabled(app.busy || targetBusy)
             Button("删除会话",systemImage:"trash",role:.destructive) { deleting = true }
+                .disabled(app.busy || targetBusy)
         }
         .alert("重命名会话",isPresented:$renaming) {
             TextField("名称",text:$title)
@@ -334,6 +482,7 @@ private struct ConversationRow: View {
     }
 
     private func manage(rename:String? = nil,delete:Bool = false) {
+        guard !app.busy, backgroundStatus?.isRunning != true else { return }
         app.manage(item.id,project:project,rename:rename,delete:delete)
     }
 }

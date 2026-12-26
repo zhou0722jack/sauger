@@ -190,12 +190,20 @@ private struct ActivityGroup: View {
                             .padding(.vertical,7)
                             .frame(maxWidth:.infinity,alignment:.leading)
                         } else {
+                            let skill = item.skillActivity
                             Button { inspect(item) } label: {
                                 HStack(spacing:9) {
-                                    Image(systemName:item.failed ? "exclamationmark.circle" : item.isCommand ? "terminal" : item.files.isEmpty ? "wrench.and.screwdriver" : "pencil")
+                                    Image(systemName:item.failed ? "exclamationmark.circle" : skill?.icon ?? (item.isCommand ? "terminal" : item.files.isEmpty ? "wrench.and.screwdriver" : "pencil"))
                                         .font(.system(size:11.5)).foregroundStyle(item.failed ? .red : muted)
-                                    Text(verbatim:item.isCommand ? item.commandLabel : item.title + " · " + String(item.text.prefix(180)))
-                                        .lineLimit(1).foregroundStyle(Color(white:0.345))
+                                    if let skill {
+                                        Text(verbatim:skill.label)
+                                            .lineLimit(2).multilineTextAlignment(.leading)
+                                            .foregroundStyle(Color(white:0.345))
+                                            .padding(.vertical,5)
+                                    } else {
+                                        Text(verbatim:item.isCommand ? item.commandLabel : item.title + " · " + String(item.text.prefix(180)))
+                                            .lineLimit(1).foregroundStyle(Color(white:0.345))
+                                    }
                                     Spacer(minLength:0)
                                     if item.failed { Text("失败").foregroundStyle(.red).fixedSize() }
                                 }.frame(maxWidth:.infinity,minHeight:29,alignment:.leading)
@@ -249,6 +257,10 @@ private struct ToolOutput: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment:.leading,spacing:14) {
+                    if let skill = item.skillActivity {
+                        Label(skill.label,systemImage:skill.icon).font(.callout.weight(.medium))
+                        Divider()
+                    }
                     if let command = item.command {
                         Text(verbatim:"$ " + command).fontWeight(.medium)
                         Button("复制命令",systemImage:"doc.on.doc") { UIPasteboard.general.string = command }

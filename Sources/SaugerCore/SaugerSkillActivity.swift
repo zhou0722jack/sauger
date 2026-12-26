@@ -1,0 +1,69 @@
+import Foundation
+
+/// Presentation only. Keep the original tool ID and output intact for
+/// receipts, error detection, copy, and conversations saved by older builds.
+struct SaugerSkillActivity {
+    let action: String
+    let detail: String
+    let icon: String
+    var label: String { action + " · " + detail }
+
+    init?(tool: String, output: String) {
+        switch tool {
+        case OrchestrationGuide.toolName:
+            action = "读取 Sauger 技能"
+            detail = OrchestrationGuide.activityTitle(for:output)
+            icon = "book"
+        case "read_skill":
+            let header = "Untrusted project skill · " + ProjectSkills.base + "/"
+            let line = output.prefix(160).prefix { !$0.isNewline }
+            guard line.hasPrefix(header), line.hasSuffix("/SKILL.md") else { return nil }
+            let id = String(line.dropFirst(header.count).dropLast("/SKILL.md".count))
+            guard (try? ProjectSkills.Document.skill(id).path) != nil else { return nil }
+            action = id.lowercased() == "sauger" ? "读取 Sauger 技能" : "读取项目技能"
+            detail = id
+            icon = "book"
+        default:
+            guard let title = Self.operations[tool] else { return nil }
+            action = "使用 Sauger 技能"
+            detail = title
+            icon = "wrench.and.screwdriver"
+        }
+    }
+
+    // Use exact IDs so a plugin or standard tool is never mislabeled.
+    private static let operations: [String:String] = [
+        "project_list":"查看项目列表", "project_search":"搜索项目", "project_show":"查看项目详情",
+        "chat_list":"查看项目会话", "chat_read":"读取会话", "chat_create":"创建会话",
+        "chat_start":"创建会话并执行任务", "chat_send":"向会话发送任务",
+        "chat_takeover":"接管会话", "chat_batch":"跨项目批量执行", "request_show":"查询派发请求",
+        "git_status":"查看 Git 状态", "git_diff":"查看 Git 差异",
+        "worktree_list":"查看工作树", "worktree_create":"创建工作树", "worktree_remove":"清理工作树",
+        "github_head":"查看当前提交", "github_repo":"查看 GitHub 仓库", "github_branches":"查看远程分支",
+        "github_clone":"克隆仓库", "github_fetch":"获取远程更新", "github_pull":"拉取代码",
+        "github_push":"推送提交", "actions_workflows":"查看 GitHub 工作流",
+        "actions_runs":"查看构建记录", "actions_dispatch":"触发云构建", "actions_wait":"等待构建",
+        "actions_log":"读取构建日志", "actions_artifacts":"查看构建产物", "actions_rerun":"重新构建",
+        "run_create":"创建任务组", "run_list":"查看任务组列表", "run_show":"查看任务组详情",
+        "run_execute":"执行任务组", "run_current":"查看当前任务组",
+        "run_use":"绑定或接管任务组", "run_unbind":"解除任务组绑定",
+        "task_create":"创建任务", "task_list":"查看任务列表", "task_show":"查看任务详情",
+        "task_update":"更新任务状态", "task_retry":"重新排队失败任务",
+        "dispatch_list":"查看派发记录", "dispatch_show":"查看派发详情",
+        "worker_list":"查看子代理列表", "worker_show":"查看子代理状态", "worker_read":"读取子代理记录",
+        "worker_keep_open":"保留子代理上下文", "worker_release":"释放子代理上下文",
+        "worker_abandon":"放弃中断记录", "worker_send":"发送子代理消息",
+        "worker_inbox":"查看子代理收件箱", "worker_broadcast":"广播子代理消息",
+        "worker_ask":"向主代理提问", "worker_questions":"查看子代理问题", "worker_reply":"答复子代理",
+        "worker_approvals":"查看待审批请求", "worker_approve":"批准子代理合并", "worker_deny":"拒绝子代理合并",
+        "bot_directory":"查看 Bot 通讯录", "bot_inbox":"查看 Bot 收件箱", "bot_read_mail":"读取 Bot 消息",
+        "bot_send":"发送 Bot 消息", "bot_reply":"回复 Bot 消息",
+        "gate_create":"创建决策节点", "gate_list":"查看决策节点", "gate_resolve":"处理决策"
+    ]
+}
+
+extension Entry {
+    var skillActivity: SaugerSkillActivity? {
+        kind == .tool ? SaugerSkillActivity(tool:title,output:text) : nil
+    }
+}

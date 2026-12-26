@@ -53,12 +53,11 @@ struct Agent {
             \(prompt)
             """
             let result = try await loop(request, history: history, tools: tools, attachments: attachments)
-            await tools.features?.pool?.stopAll()
-            await tools.shell.stopAll()
+            try await tools.workerContext?.pool.requireSettled()
+            await tools.finishTurn()
             return result
         } catch {
-            await tools.features?.pool?.stopAll()
-            await tools.shell.stopAll()
+            await tools.finishTurn()
             throw error
         }
     }
@@ -73,8 +72,9 @@ struct Agent {
         if (advanced != nil || input.isEmpty) && !guidance.isEmpty {
             input.insert(["role":"user","content":ContextWindow.projectPrefix + guidance],at:0)
         }
-        let runtimeContext = [advanced?.instructions,advanced?.profile.guidance].compactMap { $0 }.joined(separator:"\n")
-        let extras = advanced.map { TurnTools.specs(autonomous:$0.pool != nil) } ?? []
+        let runtimeContext = [advanced?.instructions,advanced?.profile.guidance,tools.projectActions?.guidance,tools.workerContext?.pool.instructions,tools.workerContext == nil ? nil : WorkerChannel.guidance].compactMap { $0 }.joined(separator:"\n")
+        var extras = advanced.map { TurnTools.specs(autonomous:$0.pool != nil) } ?? []
+        if !tools.readOnly && !tools.isolated { extras += tools.projectActions?.specs ?? [] }
         var needsReports = false
         var requestSummary = showSummary && !tools.readOnly && !tools.isolated
         input.append(["role":"user","content":ChatAttachment.display(prompt,attachments)])
@@ -83,7 +83,7 @@ struct Agent {
         let options = connection.options
         var lastAttempt = 0
         var attempts = 0
-        let rounds = tools.readOnly ? 4 : (advanced == nil ? 12 : 36)
+        let rounds = tools.workerContext != nil ? 16 : (tools.readOnly ? 4 : (advanced == nil ? 12 : 36))
         for round in 1...rounds {
             try Task.checkCancellation()
             var specs = Tools.specs(customPatch:connection.customPatch,shellEnabled:tools.shell.enabled)
@@ -95,6 +95,10 @@ struct Agent {
             }
             if tools.readOnly {
                 specs = round == rounds ? [] : specs.filter { LocalTools.workerTools.contains($0["name"] as? String ?? "") }
+            }
+            if let worker = tools.workerContext, round < rounds {
+                specs += await worker.pool.availableSpecs()
+                specs += WorkerChannel.specs + WorkerQuestions.childSpecs
             }
             var cost = ContextWindow.cost(input,tools:specs) + attachmentCost
             if !tools.readOnly && options.autoCompact && cost >= options.limit * options.threshold / 100 &&
@@ -147,9 +151,14 @@ struct Agent {
             }
             input += output
             let calls = output.filter { ["function_call","custom_tool_call"].contains($0["type"] as? String ?? "") }
-            if calls.isEmpty, needsReports, let pool = advanced?.pool {
+            if calls.isEmpty, needsReports, let pool = advanced?.pool ?? tools.workerContext?.pool {
                 tools.emit(.runningTool("wait_agent",nil))
-                let reports = try await pool.run("wait_agent",["timeout_ms":120000])
+                let reports:String
+                if let team = advanced?.team {
+                    reports = try await team.wait(["timeout_ms":120000],pool:pool)
+                } else {
+                    reports = try await pool.run("wait_agent",["timeout_ms":120000])
+                }
                 needsReports = await pool.hasPending
                 // Record an actual host-initiated wait, pairing the result on all three protocols.
                 let id = "wait_" + UUID().uuidString.replacingOccurrences(of:"-",with:"")
@@ -190,9 +199,9 @@ struct Agent {
                         try Tools.validate(args, against:spec)
                     }
                     tools.emit(.runningTool(name,name == "exec_command" ? args["cmd"] as? String : nil))
-                    result = try await tools.run(name,args)
+                    result = try await tools.run(name,args,callID:id)
                     if ["spawn_agent","send_message","followup_task"].contains(name) { needsReports = true }
-                    if name == "wait_agent",args["target"] == nil,let pool = advanced?.pool {
+                    if name == "wait_agent",args["target"] == nil,let pool = advanced?.pool ?? tools.workerContext?.pool {
                         needsReports = await pool.hasPending
                     }
                     if let text = result as? String {
