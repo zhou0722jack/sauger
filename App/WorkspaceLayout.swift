@@ -88,13 +88,16 @@ struct WorkspaceLayout: View {
                         }
                     } else {
                         if !shown {
-                            HStack {
-                                Button { if wide { toggleShelf() } else { app.shelf = true } } label: {
-                                    Image(systemName:"sidebar.left").frame(width:44,height:40)
-                                }.accessibilityLabel("侧栏")
-                                Spacer()
-                                Button("返回会话") { app.tab = 0 }.padding(.trailing,16)
-                            }.font(.subheadline)
+                            VStack(spacing:0) {
+                                HStack {
+                                    Button { if wide { toggleShelf() } else { app.shelf = true } } label: {
+                                        Image(systemName:"sidebar.left").frame(width:44,height:40)
+                                    }.accessibilityLabel("侧栏")
+                                    Spacer()
+                                    Button("返回会话") { app.tab = 0 }.padding(.trailing,16)
+                                }.font(.subheadline).background(Color.white)
+                                Divider().opacity(0.5)
+                            }
                         }
                         switch app.tab {
                         case 1: Project()

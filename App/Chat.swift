@@ -383,15 +383,17 @@ private struct ConversationControls: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section {
+                Section("模型与协作") {
                     Button { activeSheet = .profiles } label: {
                         LabeledContent("中转站与模型",value:app.activeModel.isEmpty ? "连接模型" : app.activeModel)
                     }.disabled(app.busy).accessibilityIdentifier("switch-relay")
                     if !app.model.isEmpty { ContextBar().buttonStyle(.borderless) }
-                    Toggle("显示模型思考摘要",isOn:$showSummary).disabled(app.busy)
-                        .accessibilityIdentifier("reasoning-summaries")
-                    Text("仅显示服务返回的公开摘要。未提供摘要时，只显示已知的推理用量或计时。两者都没有时不显示思考记录。")
-                        .font(.caption).foregroundStyle(muted)
+                    VStack(alignment:.leading,spacing:4) {
+                        Toggle("显示模型思考摘要",isOn:$showSummary).disabled(app.busy)
+                            .accessibilityIdentifier("reasoning-summaries")
+                        Text("仅显示服务返回的公开摘要，无摘要时仅展示已知推理用量或计时。")
+                            .font(.caption).foregroundStyle(muted)
+                    }
                     TeamMenu().accessibilityIdentifier("composer-team")
                     if app.workerCount > 0 && app.workerCount < 4 {
                         ForEach(WorkerRole.allCases.prefix(app.workerCount)) { role in
@@ -418,24 +420,29 @@ private struct ConversationControls: View {
                 Section {
                     Label("完全访问 · 自动执行",systemImage:"lock.open.fill")
                         .foregroundStyle(.orange).accessibilityIdentifier("automatic-approval-note")
+                } header: {
+                    Text("执行权限")
                 } footer: {
-                    Text("所有会话和 Bot 均可自动改删文件、运行命令、跨项目派发任务和调用已启用的服务。项目内容可能发送给模型或外部服务，操作可能产生费用。")
+                    Text("所有会话和 Bot 均可自动改删文件、运行命令、派发任务及调用已启用服务，操作可能产生费用。")
                 }
-            }.navigationTitle("会话设置").navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button("完成") { dismiss() }.accessibilityIdentifier("controls-done") }
-                .sheet(item:$activeSheet) { sheet in
-                    switch sheet {
-                    case .profiles: RelayProfileView(session:app)
-                    case .undo: TurnUndoView(session:app)
-                    }
+            }
+            .settingsFormSurface()
+            .navigationTitle("会话设置").navigationBarTitleDisplayMode(.inline)
+            .toolbar { Button("完成") { dismiss() }.accessibilityIdentifier("controls-done") }
+            .sheet(item:$activeSheet) { sheet in
+                switch sheet {
+                case .profiles: RelayProfileView(session:app)
+                case .undo: TurnUndoView(session:app)
                 }
-                .alert("清空当前会话？",isPresented:$clear) {
-                    Button("取消",role:.cancel) {}
-                    Button("清空",role:.destructive) { app.clear(); dismiss() }
-                }
-                .onChange(of:app.tab) { _,_ in dismiss() }
-                .onChange(of:app.busy) { _,busy in if busy && activeSheet == nil { dismiss() } }
+            }
+            .alert("清空当前会话？",isPresented:$clear) {
+                Button("取消",role:.cancel) {}
+                Button("清空",role:.destructive) { app.clear(); dismiss() }
+            }
+            .onChange(of:app.tab) { _,_ in dismiss() }
+            .onChange(of:app.busy) { _,busy in if busy && activeSheet == nil { dismiss() } }
         }
+        .settingsTheme()
     }
 }
 

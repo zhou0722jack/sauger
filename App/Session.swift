@@ -419,7 +419,10 @@ final class Session: ObservableObject {
 
     private static func derivedSplitTitle(from text: String) -> String? {
         let forbidden = CharacterSet.controlCharacters.union(.newlines)
-        let cleaned = String(text.unicodeScalars.map { forbidden.contains($0) ? " " : $0 })
+        let scalars = text.unicodeScalars.map { scalar -> Unicode.Scalar in
+            forbidden.contains(scalar) ? " " : scalar
+        }
+        let cleaned = String(String.UnicodeScalarView(scalars))
             .split(whereSeparator:\.isWhitespace)
             .joined(separator:" ")
         let title = String(cleaned.prefix(40)).trimmingCharacters(in:.whitespacesAndNewlines)
