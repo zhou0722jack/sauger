@@ -64,7 +64,8 @@ extension Agent {
                     \(prompt)
                     """
                     do {
-                        let result = try await self.turn(task,tools:worker)
+                        let model = tools.features?.profile.model(for:role,fallback:connection.model)
+                        let result = try await self.usingModel(model).turn(task,tools:worker)
                         return WorkerUpdate(role:role,phase:.done,text:String(result.reply.prefix(4500)))
                     } catch {
                         return WorkerUpdate(role:role,phase:.failed,text:Task.isCancelled ? "已停止" : error.localizedDescription)

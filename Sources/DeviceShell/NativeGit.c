@@ -240,6 +240,12 @@ int sg_git_action(const char *path, const char *op, const char *arg, const char 
             if (rc < 0) goto failed;
         }
     }
+    if (!strcmp(op,"head-oid")) {
+        r.used = 0;
+        text[0] = 0;
+        if (!unborn && git_reference_target(head)) put(&r,git_oid_tostr_s(git_reference_target(head)));
+        goto done;
+    }
     if (!strcmp(op,"branch")) goto done;
     if (!summary) { r.used = 0; text[0] = 0; }
     if (!strcmp(op,"log")) {

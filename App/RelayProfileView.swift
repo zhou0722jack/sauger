@@ -56,7 +56,7 @@ struct RelayProfileView: View {
                     }
                 } header: { Text("已保存的连接 · \(profiles.count)") }
                   footer: {
-                    Text("轻点切换并恢复相应会话。切换地址或模型后需重新授权。相同 Responses 地址的模型共用钥匙串中的密钥，思考强度和上下文偏好分别保存。")
+                    Text("轻点切换并恢复相应会话。切换地址或模型后需重新授权。相同完整接口地址的模型共用钥匙串中的密钥，思考强度和上下文偏好分别保存。")
                 }
             }
             .disabled(session.busy)
@@ -127,10 +127,12 @@ private struct ProfileForm: Identifiable {
     var label: String
     var model: String
     var customPatch: Bool
+    var api: ModelProtocol
 
     init(item: RelayProfile? = nil, address: String = "") {
         self.item = item
         self.address = item?.endpoint ?? address
+        api = Connection.detect(item?.endpoint ?? address) ?? .responses
         label = item?.label ?? ""
         model = item?.model ?? ""
         customPatch = item?.customPatch ?? false
@@ -155,10 +157,12 @@ private struct RelayProfileForm: View {
             Form {
                 Section {
                     TextField("显示名称（可选）", text: $form.label)
+                    ProtocolPicker(selection:$form.api).disabled(form.item != nil)
+                        .onChange(of:form.api) { _,_ in key = ""; models = [] }
                     TextField("HTTPS 中转站地址", text: $form.address)
                         .keyboardType(.URL).disabled(form.item != nil)
                         .accessibilityIdentifier("relay-profile-address")
-                        .onChange(of: form.address) { _,_ in key = ""; models = [] }
+                        .onChange(of: form.address) { _,value in if let detected = Connection.detect(value) { form.api = detected }; key = ""; models = [] }
                     SecureField("API Key · 可留空复用此地址的密钥", text: $key)
                         .accessibilityIdentifier("relay-profile-secret")
                         .onChange(of: key) { _,_ in models = [] }
@@ -167,9 +171,9 @@ private struct RelayProfileForm: View {
                     if form.item == nil {
                         Button("拉取模型列表") { fetch() }
                     }
-                    Toggle("自由格式补丁", isOn: $form.customPatch)
+                    if form.api == .responses { Toggle("自由格式补丁", isOn: $form.customPatch) }
                 } footer: {
-                    if let address = try? Connection.resolve(form.address) {
+                    if let address = try? Connection.resolve(form.address,using:form.api) {
                         Text(address.absoluteString)
                     }
                 }
@@ -203,9 +207,9 @@ private struct RelayProfileForm: View {
         lookup = Task {
             defer { lookup = nil }
             do {
-                let address = try Connection.resolve(form.address)
+                let address = try Connection.resolve(form.address,using:form.api)
                 let secret = try key.isEmpty ? Vault.read(address) : key
-                let values = try await Relay().models(form.address, key: secret)
+                let values = try await Relay().models(address.absoluteString, key: secret)
                 try Task.checkCancellation()
                 models = values
                 choosing = true
@@ -215,8 +219,8 @@ private struct RelayProfileForm: View {
 
     private func save(confirmed: Bool = false) {
         do {
-            let profile = try RelayProfile(endpoint: form.address, model: form.model,
-                                           customPatch: form.customPatch, label: form.label)
+            let profile = try RelayProfile(endpoint: Connection.resolve(form.address,using:form.api).absoluteString, model: form.model,
+                                           customPatch: form.api == .responses && form.customPatch, label: form.label)
             let address = try Connection.resolve(profile.endpoint)
             let current = try Vault.read(address)
             var options = ModelOptions.load(address, profile.model)

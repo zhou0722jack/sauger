@@ -226,6 +226,8 @@ struct SettingsPage: View {
     @State private var limitText = "128000"
     @State private var models: [ModelInfo] = []
     @State private var showModels = false
+    @State private var api: ModelProtocol = .responses
+    @State private var extensions = false
     @State private var profiles = false
     @State private var usage = false
     @State private var toolchains = false
@@ -233,7 +235,7 @@ struct SettingsPage: View {
     @State private var lookupError = ""
     @State private var lookup: Task<Void,Never>?
     @State private var generation = UUID()
-    private var target: URL? { try? Connection.resolve(url) }
+    private var target: URL? { try? Connection.resolve(url,using:api) }
 
     private func restoreOptions() {
         var draft = target.map { ModelOptions.load($0,model) } ?? ModelOptions()
@@ -260,9 +262,9 @@ struct SettingsPage: View {
         lookup = Task { @MainActor in
             defer { if generation == token { fetching = false } }
             do {
-                let endpoint = try Connection.resolve(address)
+                let endpoint = try Connection.resolve(address,using:api)
                 let secret = try enteredKey.isEmpty ? Vault.read(endpoint) : enteredKey
-                let result = try await Relay().models(address,key:secret)
+                let result = try await Relay().models(endpoint.absoluteString,key:secret)
                 guard !Task.isCancelled, token == generation else { return }
                 models = result
                 if let match = result.first(where:{ $0.id == model }) {
@@ -280,14 +282,14 @@ struct SettingsPage: View {
 
     func save(test: Bool) {
         do {
-            let address = try Connection.resolve(url)
+            let address = try Connection.resolve(url,using:api)
             let secret = try key.isEmpty ? Vault.read(address) : key
             guard let limit = Int(limitText), ModelOptions.valid.contains(limit) else {
                 throw Failure("上下文长度需为 1,024 至 10,000,000 之间的整数")
             }
             var chosen = options
             chosen.limit = limit
-            let config = try Connection(url,model:model,key:secret,customPatch:custom,options:chosen)
+            let config = try Connection(address.absoluteString,model:model,key:secret,customPatch:custom,options:chosen)
             try app.configure(config)
             options = chosen
             key = ""
@@ -300,8 +302,10 @@ struct SettingsPage: View {
         NavigationStack {
             Form {
                 Section {
+                    ProtocolPicker(selection:$api)
+                        .onChange(of:api) { _,_ in key = ""; resetLookup(); restoreOptions() }
                     TextField("中转站地址",text:$url,prompt:Text(verbatim:"https://relay.example/v1")).keyboardType(.URL)
-                        .onChange(of:url) { _,_ in key = ""; resetLookup(); restoreOptions() }
+                        .onChange(of:url) { _,value in if let detected = Connection.detect(value) { api = detected }; key = ""; resetLookup(); restoreOptions() }
                     SecureField("API Key · 留空使用该地址已保存的密钥",text:$key)
                         .onChange(of:key) { _,newKey in if !newKey.isEmpty || !saved { resetLookup() } }
                     HStack {
@@ -315,14 +319,16 @@ struct SettingsPage: View {
                     if !lookupError.isEmpty { Text(lookupError).font(.footnote).foregroundStyle(.orange) }
                     TextField("模型 ID",text:$model)
                         .onChange(of:model) { _,_ in saved = false; restoreOptions() }
-                    Toggle("自由格式补丁",isOn:$custom)
-                } header: { Text("Responses API") }
+                    if api == .responses { Toggle("自由格式补丁",isOn:$custom) }
+                } header: { Text("模型接口") }
                 footer: {
                     Text(target?.absoluteString ?? "输入 HTTPS 中转站地址") +
                     Text("\n密钥仅保存在当前设备的钥匙串。更换地址需绑定对应密钥。默认使用 JSON 函数补丁。")
                 }
-                ContextSettings(options:$options,limitText:$limitText)
+                ContextSettings(options:$options,limitText:$limitText,supportsEffort:api != .anthropic)
                 Section {
+                    Button("Agent 工具与记忆",systemImage:"slider.horizontal.3") { extensions = true }
+                        .accessibilityIdentifier("agent-settings")
                     Button("中转站管理",systemImage:"server.rack") { profiles = true }
                         .accessibilityIdentifier("manage-relays").disabled(fetching)
                     Button("用量与费用",systemImage:"chart.bar") { usage = true }.accessibilityIdentifier("usage-stats")
@@ -348,15 +354,17 @@ struct SettingsPage: View {
                 Section {
                     Button("删除该地址的密钥",role:.destructive) {
                         do {
-                            try Vault.remove(Connection.resolve(url))
+                            try Vault.remove(Connection.resolve(url,using:api))
                             key = ""; resetLookup(); app.reset()
                         } catch { app.error = error.localizedDescription }
                     }
                 }
             }.disabled(app.busy).autocorrectionDisabled().textInputAutocapitalization(.never)
+                .sheet(isPresented:$extensions) { AgentSettings(session:app) }
                 .sheet(isPresented:$profiles,onDismiss:{
                     resetLookup()
                     key = ""
+                    api = Connection.detect(app.endpoint) ?? .responses
                     url = app.endpoint
                     model = app.model
                     custom = app.customPatch
@@ -376,6 +384,7 @@ struct SettingsPage: View {
                     if fetching { resetLookup() }
                 }
                 .scrollContentBackground(.hidden).background(ink).navigationTitle("设置").navigationBarTitleDisplayMode(.inline).onAppear {
+                    api = Connection.detect(app.endpoint) ?? .responses
                     url = app.endpoint; model = app.model; author = app.authorName; email = app.authorEmail; custom = app.customPatch
                     restoreOptions()
                 }

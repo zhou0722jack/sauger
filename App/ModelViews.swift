@@ -56,10 +56,11 @@ struct EffortPicker: View {
 struct ContextSettings: View {
     @Binding var options: ModelOptions
     @Binding var limitText: String
+    var supportsEffort = true
 
     var body: some View {
         Section {
-            EffortPicker(effort:$options.effort,choices:options.choices)
+            if supportsEffort { EffortPicker(effort:$options.effort,choices:options.choices) }
             HStack {
                 Text("上下文上限")
                 Spacer()
@@ -121,11 +122,13 @@ struct ContextBar: View {
             }.accessibilityIdentifier("context-details")
             Spacer()
             Menu {
-                EffortPicker(effort:Binding(get:{app.options.effort},set:{app.setEffort($0)}),choices:app.options.choices)
-                    .pickerStyle(.inline)
+                if Connection.detect(app.endpoint) != .anthropic {
+                    EffortPicker(effort:Binding(get:{app.options.effort},set:{app.setEffort($0)}),choices:app.options.choices)
+                        .pickerStyle(.inline)
+                }
                 Button("模型与上下文设置") { app.tab = 3 }
             } label: {
-                Label("思考 · \(app.options.effort.title)",systemImage:"brain")
+                Label(Connection.detect(app.endpoint) == .anthropic ? "模型设置" : "思考 · \(app.options.effort.title)",systemImage:"brain")
             }.disabled(app.busy)
         }
         .font(.caption.weight(.medium)).lineLimit(1)

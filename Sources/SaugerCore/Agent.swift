@@ -10,7 +10,7 @@ extension Array where Element == Object {
 
 struct Agent {
     let connection: Connection
-    var relay: Transport = Relay()
+    var relay: Transport = RetryingTransport(Relay())
 
     // Nothing from the project is included in the probe.
     func probe() async throws -> String {
@@ -28,7 +28,7 @@ struct Agent {
         let second = try connection.request(input: input, tools: tools, choice: "none")
         let final = try await relay.send(second) { _ in }
         guard final.reply.contains(token) else { throw Failure("工具结果回传未通过") }
-        return "认证、SSE 和工具结果回传通过"
+        return "认证和工具结果回传通过 · " + connection.modelProtocol.title
     }
 
     func turn(_ prompt: String, history: [Object] = [], tools: LocalTools, workers: Int = 0,
@@ -45,9 +45,11 @@ struct Agent {
             \(prompt)
             """
             let result = try await loop(request, history: history, tools: tools, attachments: attachments)
+            await tools.features?.pool?.stopAll()
             await tools.shell.stopAll()
             return result
         } catch {
+            await tools.features?.pool?.stopAll()
             await tools.shell.stopAll()
             throw error
         }
@@ -55,19 +57,32 @@ struct Agent {
 
     private func loop(_ prompt: String, history: [Object], tools: LocalTools, attachments: [ChatAttachment]) async throws -> [Object] {
         var input = history
-        if input.isEmpty, let guidance = try? tools.workspace.read("AGENTS.md") {
-            input.append(["role":"user","content":ContextWindow.projectPrefix + guidance.prefix(10000)])
+        let advanced = tools.features
+        let guidance = try ProjectSkills.guidance(tools.workspace)
+        if advanced != nil, (input.first?["content"] as? String)?.hasPrefix(ContextWindow.projectPrefix) == true {
+            input.removeFirst()
         }
+        if (advanced != nil || input.isEmpty) && !guidance.isEmpty {
+            input.insert(["role":"user","content":ContextWindow.projectPrefix + guidance],at:0)
+        }
+        let runtimeContext = [advanced?.instructions,advanced?.profile.guidance].compactMap { $0 }.joined(separator:"\n")
+        let extras = advanced.map { TurnTools.specs(autonomous:$0.pool != nil) } ?? []
+        var needsReports = false
         input.append(["role":"user","content":ChatAttachment.display(prompt,attachments)])
-        let attachmentCost = attachments.reduce(0) { $0 + $1.estimate }
+        let attachmentCost = attachments.reduce(runtimeContext.utf8.count / 3) { $0 + $1.estimate }
         var seen = Set(history.compactMap { $0["call_id"] as? String })
         let options = connection.options
         var lastAttempt = 0
         var attempts = 0
-        let rounds = tools.readOnly ? 4 : 12
+        let rounds = tools.readOnly ? 4 : (advanced == nil ? 12 : 36)
         for round in 1...rounds {
             try Task.checkCancellation()
             var specs = Tools.specs(customPatch:connection.customPatch,shellEnabled:tools.shell.enabled)
+            if advanced != nil || tools.readOnly || tools.isolated { specs += ProjectSkills.specs() }
+            specs += extras
+            if tools.isolated {
+                specs = round == rounds ? [] : specs.filter { LocalTools.isolatedTools.contains($0["name"] as? String ?? "") }
+            }
             if tools.readOnly {
                 specs = round == rounds ? [] : specs.filter { LocalTools.workerTools.contains($0["name"] as? String ?? "") }
             }
@@ -97,11 +112,23 @@ struct Agent {
             }
             tools.emit(.context("",cost))
             let items = try ChatAttachment.requestItems(input,prompt:prompt,files:attachments)
-            let req = try connection.request(input: items, tools: specs)
+            let req = try connection.request(input: items, tools: specs, context:runtimeContext)
             let output = try await relay.send(req) { tools.emit(.delta($0)) }
             try Task.checkCancellation()
             input += output
             let calls = output.filter { ["function_call","custom_tool_call"].contains($0["type"] as? String ?? "") }
+            if calls.isEmpty, needsReports, let pool = advanced?.pool {
+                let reports = try await pool.run("wait_agent",["timeout_ms":120000])
+                needsReports = await pool.hasPending
+                // Record an actual host-initiated wait, pairing the result on all three protocols.
+                let id = "wait_" + UUID().uuidString.replacingOccurrences(of:"-",with:"")
+                seen.insert(id)
+                input.append(["type":"function_call","name":"wait_agent","call_id":id,"arguments":"{\"timeout_ms\":120000}"])
+                input.append(["type":"function_call_output","call_id":id,"output":reports])
+                tools.emit(.checkpoint(input))
+                tools.emit(.tool("wait_agent",reports))
+                continue
+            }
             if !output.reply.isEmpty { tools.emit(.message(output.reply)) }
             if calls.isEmpty {
                 guard !output.reply.isEmpty else { throw Failure("未收到文本或可执行的工具调用") }
@@ -130,6 +157,10 @@ struct Agent {
                         try Tools.validate(args, against:spec)
                     }
                     result = try await tools.run(name,args)
+                    if ["spawn_agent","send_message","followup_task"].contains(name) { needsReports = true }
+                    if name == "wait_agent",args["target"] == nil,let pool = advanced?.pool {
+                        needsReports = await pool.hasPending
+                    }
                     if let text = result as? String {
                         let maxChars = min(10000, max(1, args["max_output_tokens"] as? Int ?? 8000)) * 3
                         result = text.count > maxChars ? String(text.prefix(maxChars)) + "\n[输出已截断]" : text

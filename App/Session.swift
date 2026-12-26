@@ -32,6 +32,8 @@ final class Session: ObservableObject {
     }
     @Published private(set) var conversations = [Conversation]()
     @Published private(set) var currentID: String?
+    @Published var recovery: TaskRecovery?
+    @Published var agentStates = [String:String]()
     @Published var workerCount = 0
     @Published var workers = [WorkerUpdate]()
     @Published var inspector = true
@@ -141,6 +143,8 @@ final class Session: ObservableObject {
         loading = true
         defer { loading = false }
         currentID = state?.id
+        recovery = state?.recovery
+        agentStates.removeAll()
         attachments = []
         workerCount = 0
         workers = []
@@ -272,7 +276,8 @@ final class Session: ObservableObject {
     }
 
     private func updateContext() {
-        estimatedTokens = history.isEmpty ? 0 : ContextWindow.cost(history,tools:Tools.specs(customPatch:customPatch))
+        let specs = Tools.specs(customPatch:customPatch) + ProjectSkills.specs() + TurnTools.specs(autonomous:workerCount == 4)
+        estimatedTokens = history.isEmpty ? 0 : ContextWindow.cost(history,tools:specs)
         canCompact = ContextWindow.split(history,manual:true,limit:options.limit) != nil
     }
 
@@ -306,11 +311,35 @@ final class Session: ObservableObject {
         catch { self.error = error.localizedDescription }
     }
 
+    func prepareResume() {
+        guard let recovery, !busy else { return }
+        fullAccess = false
+        let continuation = recovery.continuation
+        if draft.isEmpty || draft == recovery.prompt { draft = continuation }
+        else if !draft.hasPrefix(continuation) { draft = continuation + "\n\n" + draft }
+    }
+
+    func dismissResume() {
+        guard let currentID, !busy else { return }
+        do { try journal?.dismissRecovery(id:currentID); recovery = nil }
+        catch { self.error = error.localizedDescription }
+    }
+
     private func ask(_ item: Review) async -> String? {
+        // Concurrent workers must never replace an outstanding approval.
+        while reply != nil {
+            do { try await Task.sleep(for:.milliseconds(120)) } catch { return nil }
+        }
         guard !Task.isCancelled else { return nil }
-        return await withCheckedContinuation { pending in
-            reply = pending
-            review = item
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { pending in
+                reply = pending
+                review = item
+            }
+        } onCancel: {
+            Task { @MainActor in
+                if self.review?.id == item.id { self.answer(nil) }
+            }
         }
     }
 
@@ -377,6 +406,12 @@ final class Session: ObservableObject {
     private func receive(_ event: Activity, id: UUID) {
         guard id == turnID, task?.isCancelled == false else { return }
         switch event {
+        case .agent(let name,let status,let detail):
+            let labels = ["running":"执行中","completed":"已完成","failed":"失败","queued":"排队中","interrupted":"已中断","stopped":"已关闭"]
+            agentStates[name] = labels[status] ?? status
+            if ["failed","completed","interrupted"].contains(status) {
+                append(Entry("子代理 · " + name,String(detail.prefix(1600))))
+            }
         case .worker(let update):
             if let index = workers.firstIndex(where: { $0.role == update.role }) { workers[index] = update }
             else { workers.append(update) }
@@ -450,7 +485,7 @@ final class Session: ObservableObject {
 
                 将发送你的消息、所选附件、项目指令、模型读取的代码、图片及命令结果。仅对可信项目和中转站继续。记录保存在本机，可随时清除。
                 """
-                guard await ask(Review(title:"允许本次会话共享源码？",detail:details + "\n恢复的上下文也将发送至此地址。启用协作后，辅助 Agent 将使用同一模型并额外消耗额度。")) != nil else { return }
+                guard await ask(Review(title:"允许本次会话共享源码？",detail:details + "\n恢复的上下文也将发送至此地址。项目记忆与技能目录会随请求发送。协作使用当前中转站的已选模型，可能额外计费。")) != nil else { return }
                 consent = true
             }
             guard !Task.isCancelled else { return }
@@ -461,6 +496,8 @@ final class Session: ObservableObject {
             draftJob?.cancel()
             do {
                 try journal.begin(visible,id:conversation)
+                recovery = nil
+                agentStates.removeAll()
                 conversations = try journal.list(scope:scope)
             } catch { try? snapshot?.discard(); self.error = error.localizedDescription; return }
             inFlight = true
@@ -483,12 +520,20 @@ final class Session: ObservableObject {
                 for await event in events.stream { receive(event,id:id) }
             }
             do {
-                let tools = LocalTools(workspace:try Workspace(folder),shell:shell,
+                var tools = LocalTools(workspace:try Workspace(folder),shell:shell,
                     review:{ item in await self.ask(item) },
                     emit:{ event in events.continuation.yield(event) },
                     fullAccess:{ @MainActor in self.fullAccess && self.turnID == id && self.folder == folder })
-                let relay = Relay { usage in events.continuation.yield(.usage(usage)) }
-                let completed = try await Agent(connection:config,relay:relay).turn(prompt,history:history,tools:tools,workers:count,attachments:files)
+                let transport = Relay { usage in events.continuation.yield(.usage(usage)) }
+                let relay = RetryingTransport(transport,onRetry:{ text in events.continuation.yield(.tool("网络重试",text)) })
+                let agent = Agent(connection:config,relay:relay)
+                tools.features = try TurnTools(agent:agent,tools:tools,autonomous:count == 4) {
+                    try await MainActor.run {
+                        guard try GitHubAccount.login() != nil else { return "" }
+                        return try GitHubAccount.token()
+                    }
+                }
+                let completed = try await agent.turn(prompt,history:history,tools:tools,workers:count == 4 ? 0 : count,attachments:files)
                 events.continuation.finish()
                 await renderer.value
                 try Task.checkCancellation()
@@ -504,7 +549,8 @@ final class Session: ObservableObject {
                 for i in workers.indices where workers[i].phase == .running {
                     workers[i] = WorkerUpdate(role:workers[i].role,phase:.failed,text:"已停止")
                 }
-                do { try journal.checkpoint(history,id:conversation,finished:true,draft:draft) }
+                fullAccess = false
+                do { recovery = try journal.interrupt(id:conversation,draft:draft,reason:Task.isCancelled ? .cancelled : .failure) }
                 catch { self.error = error.localizedDescription }
                 append(Entry("已停止", (Task.isCancelled ? "用户取消" : error.localizedDescription) + "。已保留最近一次完整上下文，本轮已完成的文件改动不会回滚。请先检查变更。"))
             }

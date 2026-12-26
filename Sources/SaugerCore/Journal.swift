@@ -22,6 +22,7 @@ struct ConversationState {
     let draft: String
     let interrupted: Bool
     let legacy: Bool
+    let recovery: TaskRecovery?
 }
 
 #if canImport(SQLite3)
@@ -59,6 +60,13 @@ final class Journal {
                 legacy INTEGER NOT NULL DEFAULT 0)
             """,[])
         try run("CREATE INDEX IF NOT EXISTS conversation_scope ON conversations(scope)",[])
+        // Store the request separately from the editable composer. Neither
+        // attachments nor tool parameters are copied into this table.
+        try run("""
+            CREATE TABLE IF NOT EXISTS task_recovery(
+                conversation TEXT PRIMARY KEY, prompt TEXT NOT NULL,
+                reason TEXT NOT NULL, checkpoints INTEGER NOT NULL DEFAULT 0)
+            """,[])
     }
 
     deinit { sqlite3_close(db) }
@@ -160,12 +168,21 @@ final class Journal {
             guard let saved,let history = try JSONSerialization.jsonObject(with:Data(saved.0.utf8)) as? [Object] else {
                 throw Failure("会话不可用，未覆盖原记录")
             }
+            try TaskRecovery.validate(history)
             try run("UPDATE conversations SET active=(id=?) WHERE scope=?",[id,scope])
             if saved.2 {
+                // Older versions tracked pending turns only via the draft.
+                // The first reopen atomically transfers that state once.
+                try run("""
+                    INSERT OR IGNORE INTO task_recovery(conversation,prompt,reason)
+                    VALUES(?,COALESCE((SELECT body FROM entries WHERE scope=? AND title='你'
+                        ORDER BY rowid DESC LIMIT 1),?),?)
+                    """,[id,id,saved.1,TaskRecovery.Reason.crash.rawValue])
                 try write(Entry("已停止","上次任务中断。已恢复最近一次完整上下文，请先检查项目变更。未自动重放任何操作。"),id:id)
                 try run("UPDATE conversations SET pending=0 WHERE id=?",[id])
             }
-            return ConversationState(id:id,entries:try messages(id),history:history,draft:saved.1,interrupted:saved.2,legacy:saved.3)
+            return ConversationState(id:id,entries:try messages(id),history:history,draft:saved.1,
+                                     interrupted:saved.2,legacy:saved.3,recovery:try recovery(id))
         }
     }
 
@@ -182,19 +199,64 @@ final class Journal {
             let title = String(prompt.split(whereSeparator:\.isWhitespace).joined(separator:" ").prefix(40))
             try run("""
                 UPDATE conversations SET title=CASE WHEN title='新会话' AND history='[]' THEN ? ELSE title END,
-                modified=?,pending=1,draft=? WHERE id=?
+                modified=?,pending=1,draft=? WHERE id=? AND pending=0
                 """,[title,String(Date().timeIntervalSince1970),prompt,id])
+            guard sqlite3_changes(db) == 1 else { throw Failure("会话不存在或已有任务正在运行") }
             try write(Entry("你",prompt),id:id)
+            try run("""
+                INSERT OR REPLACE INTO task_recovery(conversation,prompt,reason,checkpoints)
+                VALUES(?,?,?,0)
+                """,[id,prompt,TaskRecovery.Reason.crash.rawValue])
         }
     }
 
+    private func recovery(_ id: String) throws -> TaskRecovery? {
+        var result: TaskRecovery?
+        try run("SELECT prompt,reason,checkpoints FROM task_recovery WHERE conversation=?",[id]) { row in
+            result = TaskRecovery(prompt:self.text(row,0),
+                                  reason:TaskRecovery.Reason(rawValue:self.text(row,1)) ?? .crash,
+                                  checkpoints:Int(sqlite3_column_int(row,2)))
+        }
+        return result
+    }
+
+    func interrupt(id: String, draft: String, reason: TaskRecovery.Reason) throws -> TaskRecovery? {
+        try transaction {
+            try run("UPDATE conversations SET modified=?,draft=?,pending=0 WHERE id=? AND pending=1",
+                    [String(Date().timeIntervalSince1970),draft,id])
+            if sqlite3_changes(db) == 1 {
+                try run("UPDATE task_recovery SET reason=? WHERE conversation=?",[reason.rawValue,id])
+            }
+            // Deliberately leave the previous fully acknowledged history intact.
+            return try recovery(id)
+        }
+    }
+
+    func dismissRecovery(id: String) throws {
+        try run("""
+            DELETE FROM task_recovery WHERE conversation=?
+            AND NOT EXISTS(SELECT 1 FROM conversations WHERE id=? AND pending=1)
+            """,[id,id])
+    }
+
     func checkpoint(_ history: [Object],id: String,finished: Bool,draft: String = "") throws {
+        try TaskRecovery.validate(history)
         let payload = try json(history)
-        if finished {
-            try run("UPDATE conversations SET history=?,modified=?,draft=?,pending=0 WHERE id=?",
-                    [payload,String(Date().timeIntervalSince1970),draft,id])
-        } else {
-            try run("UPDATE conversations SET history=? WHERE id=?",[payload,id])
+        try transaction {
+            if finished {
+                // Updating idle history (manual compression or undo) must
+                // not accidentally dismiss an interrupted task.
+                try run("""
+                    DELETE FROM task_recovery WHERE conversation=?
+                    AND EXISTS(SELECT 1 FROM conversations WHERE id=? AND pending=1)
+                    """,[id,id])
+                try run("UPDATE conversations SET history=?,modified=?,draft=?,pending=0 WHERE id=?",
+                        [payload,String(Date().timeIntervalSince1970),draft,id])
+            } else {
+                try run("UPDATE conversations SET history=? WHERE id=? AND pending=1",[payload,id])
+                guard sqlite3_changes(db) == 1 else { throw Failure("任务已结束，未保存过期的检查点") }
+                try run("UPDATE task_recovery SET checkpoints=checkpoints+1 WHERE conversation=?",[id])
+            }
         }
     }
 
@@ -210,6 +272,7 @@ final class Journal {
 
     func remove(_ id: String) throws {
         try transaction {
+            try run("DELETE FROM task_recovery WHERE conversation=?",[id])
             try run("DELETE FROM entries WHERE scope=?",[id])
             try run("DELETE FROM conversations WHERE id=?",[id])
         }
@@ -217,6 +280,7 @@ final class Journal {
 
     func clear(_ id: String) throws {
         try transaction {
+            try run("DELETE FROM task_recovery WHERE conversation=?",[id])
             try run("DELETE FROM entries WHERE scope=?",[id])
             try run("UPDATE conversations SET history='[]',draft='',pending=0,legacy=0 WHERE id=?",[id])
         }

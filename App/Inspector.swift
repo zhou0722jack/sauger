@@ -44,10 +44,15 @@ struct Inspector: View {
                             Text(app.workers.contains(where:{ $0.phase == .running }) ? "等待分析" : app.busy ? "处理中" : "就绪")
                                 .font(.caption).foregroundStyle(muted)
                         }
-                        Text("主 Agent 汇总结果、修改文件并运行测试。辅助 Agent 只能读取和搜索项目。")
+                        Text(app.workerCount == 4 ? "主代理按需创建子代理，最多 3 个同时运行。可写任务在副本中测试，合并前核对冲突。" : "主 Agent 汇总结果、修改文件并运行测试。固定团队的辅助 Agent 只能读取和搜索项目。")
                             .font(.caption).foregroundStyle(muted)
                         Divider()
-                        if app.workers.isEmpty {
+                        if app.workerCount == 4 {
+                            ForEach(app.agentStates.keys.sorted(),id:\.self) { name in
+                                LabeledContent(name,value:app.agentStates[name] ?? "")
+                            }
+                            Text("开启完全访问后自动合并无冲突修改。模型可在设置中指定。").font(.caption).foregroundStyle(muted)
+                        } else if app.workers.isEmpty {
                             ForEach(WorkerRole.allCases.prefix(app.workerCount)) { role in
                                 HStack { WorkerBadge(role:role); Text(role.title); Spacer(); Text("待开始").foregroundStyle(muted) }
                                     .font(.subheadline)

@@ -12,6 +12,7 @@ struct ChatHeader: View {
     @State private var runner = false
     @State private var editor = false
     @State private var undo = false
+    @State private var agentSettings = false
     @State private var usage = false
 
     var body: some View {
@@ -58,6 +59,7 @@ struct ChatHeader: View {
             Menu {
                 Button("项目文件与编辑器",systemImage:"doc.text") { editor = true }.disabled(app.busy || app.folder == nil)
                 Button("撤销 AI 修改",systemImage:"arrow.uturn.backward") { undo = true }.disabled(app.busy || app.currentID == nil)
+                Button("Agent 工具与记忆",systemImage:"slider.horizontal.3") { agentSettings = true }.disabled(app.busy)
                 Button("用量与费用",systemImage:"chart.bar") { usage = true }
                 Button("项目终端",systemImage:"terminal") { terminal = true }.disabled(app.busy || app.folder == nil)
                 Button("运行与测试",systemImage:"play") { runner = true }.disabled(app.busy || app.folder == nil)
@@ -75,6 +77,7 @@ struct ChatHeader: View {
         .fullScreenCover(isPresented:$editor,onDismiss:{ app.changes = "" }) {
             if let f = app.folder { ProjectEditor(root:f) }
         }
+        .sheet(isPresented:$agentSettings) { AgentSettings(session:app) }
         .sheet(isPresented:$undo) { TurnUndoView(session:app) }
         .sheet(isPresented:$usage) { UsageView(session:app) }
         .alert("清空当前会话？",isPresented:$clear) {
@@ -93,6 +96,19 @@ struct Chat: View {
 
     var body: some View {
         VStack(spacing:0) {
+            if let recovery = app.recovery, !app.busy {
+                VStack(alignment:.leading,spacing:6) {
+                    Text(recovery.reason.title + " · 已保存 \(recovery.checkpoints) 组工具结果").font(.subheadline.bold())
+                    Text(recovery.prompt).font(.caption).lineLimit(2)
+                    HStack {
+                        Button("准备继续") { app.prepareResume(); typing = true }
+                            .accessibilityIdentifier("prepare-resume")
+                        Spacer()
+                        Text("核对后发送，附件需重选").font(.caption2).foregroundStyle(muted)
+                        Button("忽略") { app.dismissResume() }
+                    }
+                }.padding(12).background(surface,in:RoundedRectangle(cornerRadius:12)).padding(.horizontal)
+            }
             if app.entries.isEmpty {
                 GeometryReader { area in
                     ScrollView {
@@ -135,6 +151,16 @@ struct Chat: View {
                         Image(systemName:"chevron.right")
                     }.font(.caption).padding(.horizontal,20)
                 }.frame(maxWidth:820).buttonStyle(.plain)
+            }
+            if !app.agentStates.isEmpty {
+                ScrollView(.horizontal,showsIndicators:false) {
+                    HStack {
+                        ForEach(app.agentStates.keys.sorted(),id:\.self) { name in
+                            Label(name + " · " + (app.agentStates[name] ?? ""),systemImage:"person.crop.circle")
+                                .font(.caption).padding(8).background(surface,in:Capsule())
+                        }
+                    }.padding(.horizontal)
+                }.frame(maxWidth:840)
             }
             composer.frame(maxWidth:840)
         }
@@ -234,12 +260,13 @@ struct TeamMenu: View {
                 Text("双人 · 主 Agent + 代码分析").tag(1)
                 Text("三人 · 加入风险审查").tag(2)
                 Text("四人 · 加入测试设计").tag(3)
+                Text("自主协作 · 并行改码").tag(4)
             }
-            Text("辅助 Agent 并行只读，使用同一模型，额外消耗额度。")
+            Text("固定团队并行只读。自主协作最多同时运行 3 个子代理，在独立副本中改码。协作会额外计费。")
         } label: {
             HStack(spacing:6) {
                 Image(systemName:app.workerCount == 0 ? "person" : "person.2.fill")
-                Text(app.workerCount == 0 ? "单 Agent" : "\(app.workerCount+1) 人协作")
+                Text(app.workerCount == 4 ? "自主协作" : app.workerCount == 0 ? "单 Agent" : "\(app.workerCount+1) 人协作")
                 Image(systemName:"chevron.down").font(.caption2)
             }.foregroundStyle(app.workerCount == 0 ? muted : mint)
         }.disabled(app.busy)

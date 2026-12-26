@@ -46,12 +46,20 @@ final class WorkspaceEditorTests: XCTestCase {
         XCTAssertTrue((reopened.value as? String)?.contains("Hello") == true)
         element("editor-done").tap()
         element("sidebar-3").tap()
-        for (open,close) in [("manage-relays","relay-profile-close"),("usage-stats","usage-done"),("manage-tools","toolchains-done")] {
+        for (open,close) in [("agent-settings","agent-settings-done"),("manage-relays","relay-profile-close"),("usage-stats","usage-done"),("manage-tools","toolchains-done")] {
             let button = app.buttons[open]
             if !button.isHittable { app.swipeUp() }
             XCTAssertTrue(button.waitForExistence(timeout:12))
             button.tap()
             let done = element(close)
+            if open == "agent-settings" {
+                for (tool,exit) in [("open-skills","skills-close"),("open-search","web-settings-done"),("open-mcp","mcp-done")] {
+                    element(tool).tap()
+                    let back = element(exit)
+                    back.tap()
+                    XCTAssertTrue(back.waitForNonExistence(timeout:12))
+                }
+            }
             shot(open)
             done.tap()
             XCTAssertTrue(done.waitForNonExistence(timeout:12))

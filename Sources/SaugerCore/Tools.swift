@@ -86,6 +86,7 @@ struct Review: Identifiable {
 }
 
 enum Activity {
+    case agent(String,String,String)
     case worker(WorkerUpdate)
     case checkpoint([Object])
     case context(String,Int)
@@ -104,7 +105,9 @@ struct LocalTools {
     // Read again on every decision, including the staged-diff check inside a command.
     var fullAccess: () async -> Bool = { false }
     var readOnly = false
-    static let workerTools: Set<String> = ["list_files","read_file","search_text","curr_time"]
+    var isolated = false
+    var features: TurnTools?
+    static let workerTools: Set<String> = ["list_files","read_file","search_text","curr_time","read_skill","read_agents","list_skills"]
 
     private func approve(_ title: String, _ detail: String) async -> Bool {
         guard !Task.isCancelled else { return false }
@@ -122,6 +125,7 @@ struct LocalTools {
     }
 
     func run(_ name: String, _ args: Object) async throws -> Any {
+        guard !isolated || Self.isolatedTools.contains(name) else { throw Failure("副本无此权限") }
         guard !readOnly || Self.workerTools.contains(name) else { throw Failure("协作 Agent 仅可读取和搜索") }
         func str(_ key: String) -> String { args[key] as? String ?? "" }
         func number(_ key: String, _ fallback: Int) -> Int { args[key] as? Int ?? fallback }
@@ -160,9 +164,10 @@ struct LocalTools {
             let patch = str("patch")
             let changes = try workspace.prepare(patch)
             try await ask("审阅 \(changes.count) 项文件变更", patch)
-            try workspace.commit(changes)
+            try ParallelWorkspace.serialized { try workspace.commit(changes) }
             return "已写入 " + changes.map(\.path).joined(separator:", ")
         case "exec_command":
+            if isolated { try Self.checkIsolatedCommand(str("cmd")) }
             let relative = args["workdir"] as? String ?? "."
             let cwd = try workspace.url(relative)
             try await ask("运行内置命令 · \(relative)",str("cmd") + "\n\n程序可读当前目录文本，文件和 Git 操作可能修改项目。curl 和安装依赖会联网，工具输出将发往中转站。")
@@ -217,7 +222,11 @@ struct LocalTools {
             guard (1...10000).contains(ms) else { throw Failure("等待范围为 1 到 10000 毫秒") }
             try await Task.sleep(nanoseconds:UInt64(ms)*1_000_000)
             return "已等待 \(ms) 毫秒"
-        default: throw Failure("当前版本不支持 \(name)")
+        case "list_skills","read_skill","read_agents":
+            return try ProjectSkills.run(name,args,workspace:workspace)
+        default:
+            guard let features else { throw Failure("当前版本不支持 \(name)") }
+            return try await features.run(name,args,tools:self)
         }
     }
 }
