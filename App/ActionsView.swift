@@ -108,7 +108,7 @@ private struct ActionDispatch: View {
                     TextField("输入参数（可选 JSON）", text: $inputs, axis: .vertical)
                         .lineLimit(2...10).font(.body.monospaced())
                 } footer: {
-                    Text("例如 {\"ipad_preview\":true}。留空沿用默认参数。参数可能出现在日志中，请勿填写密钥。运行可能消耗 GitHub Actions 额度。")
+                    Text("无输入参数时请留空。参数可能出现在日志中，请勿填写密钥。运行可能消耗 GitHub Actions 额度。")
                 }
                 .textInputAutocapitalization(.never).autocorrectionDisabled().disabled(sending)
                 if let error { Text(error).foregroundStyle(.orange) }
