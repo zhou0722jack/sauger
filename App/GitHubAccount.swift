@@ -89,69 +89,110 @@ struct GitHubAccountView: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("GitHub.com",value:login.map { "@" + $0 } ?? "未登录")
+                HStack(spacing: 10) {
+                    Text("GitHub.com")
+                    Spacer(minLength: 8)
+                    if let login {
+                        Text(verbatim: "@" + login)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(mint)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        SettingsBadge(text: "已登录", tone: .positive)
+                    } else {
+                        SettingsBadge(text: "未登录", tone: .neutral)
+                    }
+                }
                 if login != nil {
-                    Button("退出登录",role:.destructive) {
+                    Button("退出登录", role: .destructive) {
                         do {
                             try GitHubAccount.signOut()
                             login = nil
                             candidate = ""
                             problem = nil
                         } catch { problem = error.localizedDescription }
-                    }.disabled(task != nil)
+                    }
+                    .disabled(task != nil)
                 }
+            } header: {
+                Text("账号状态")
             } footer: {
-                Text("登录凭据仅保存在此设备的钥匙串。退出只清除本机记录。")
-                Link("管理已授权的应用",destination:URL(string:"https://github.com/settings/applications")!)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("凭据仅保存在本机钥匙串，退出只清除本机记录。")
+                    Link("管理已授权的应用", destination: URL(string: "https://github.com/settings/applications")!)
+                }
             }
             Section {
                 if task != nil {
-                    ProgressView(progress)
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(progress).font(.footnote).foregroundStyle(muted)
+                    }
                     if let challenge {
                         Text(challenge.userCode).font(.title.monospaced().bold()).textSelection(.enabled)
                         Button("复制验证码并打开 GitHub") { present(challenge) }
-                        Text("验证码有效至 \(challenge.expiresAt.formatted(date:.omitted,time:.standard))").font(.caption)
+                        Text("验证码有效至 \(challenge.expiresAt.formatted(date: .omitted, time: .standard))")
+                            .font(.caption)
+                            .foregroundStyle(muted)
                     }
-                    Button("取消登录",role:.cancel) { cancel() }
+                    Button("取消登录", role: .cancel) { cancel() }
                 } else {
                     if builtInID.isEmpty {
-                        TextField("OAuth App Client ID",text:$customID)
-                            .textInputAutocapitalization(.never).autocorrectionDisabled()
-                        Text("此构建未预设 Client ID。请填写已开启 Device Flow 的 Sauger 应用公开 ID，切勿填写密钥或令牌。")
-                            .font(.caption).foregroundStyle(.secondary)
+                        TextField("OAuth App Client ID", text: $customID)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Text("此构建未预设 Client ID，请填写开启 Device Flow 的公开 ID，切勿填写密钥或令牌。")
+                            .font(.caption)
+                            .foregroundStyle(muted)
                     }
-                    Button(action:signInWithBrowser) {
-                        Label(login == nil ? "使用 GitHub 登录" : "使用 GitHub 切换账号",systemImage:"safari")
-                            .font(.headline).frame(maxWidth:.infinity,minHeight:32)
-                    }.buttonStyle(.borderedProminent).tint(.black).foregroundStyle(.white)
-                        .disabled(builtInID.isEmpty && customID.isEmpty)
-                        .accessibilityIdentifier("github-web-login")
+                    Button(action: signInWithBrowser) {
+                        Label(login == nil ? "使用 GitHub 登录" : "使用 GitHub 切换账号", systemImage: "safari")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 32)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(white: 0.09))
+                    .foregroundStyle(.white)
+                    .disabled(builtInID.isEmpty && customID.isEmpty)
+                    .accessibilityIdentifier("github-web-login")
                     DisclosureGroup("授权范围 · " + (privateRepos ? "含私有仓库" : "公开仓库") + (workflows ? "和工作流" : "")) {
-                        Toggle("包含私有仓库",isOn:$privateRepos)
-                        Toggle("允许修改工作流文件",isOn:$workflows)
+                        Toggle("包含私有仓库", isOn: $privateRepos)
+                        Toggle("允许修改工作流文件", isOn: $workflows)
                     }
                 }
-                if let problem { Text(verbatim:problem).foregroundStyle(.red) }
-            } header: { Text("网页授权") } footer: {
-                Text("登录会复制一次性验证码并打开 GitHub。请在官方页面粘贴并授权，完成后自动返回。默认申请公开仓库读写权限，已启用的 Agent 可直接执行仓库操作。")
+                if let problem {
+                    SettingsNotice(tone: .error, text: problem)
+                }
+            } header: {
+                Text("网页授权")
+            } footer: {
+                Text("会复制一次性验证码并打开 GitHub 官方授权页。默认申请公开仓库读写权限，已启用的 Agent 可直接执行仓库操作。")
             }
             Section {
-                DisclosureGroup("使用个人访问令牌 (PAT)",isExpanded:$manual) {
-                    SecureField("个人访问令牌 (PAT)",text:$candidate)
-                        .textInputAutocapitalization(.never).autocorrectionDisabled()
+                DisclosureGroup("使用个人访问令牌 (PAT)", isExpanded: $manual) {
+                    SecureField("个人访问令牌 (PAT)", text: $candidate)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                         .accessibilityIdentifier("github-token")
                     Button(login == nil ? "验证并登录" : "验证并更换令牌") {
                         let token = candidate
                         candidate = ""
                         start("正在验证账号…") { try await GitHubAccount.signIn(token) }
-                    }.disabled(candidate.isEmpty)
-                    Link("在 GitHub 创建细粒度令牌",destination:URL(string:"https://github.com/settings/personal-access-tokens/new")!)
-                    Text("仅选择需要的仓库。推送需要 Contents 写入权限，编辑工作流需要 Workflows 写入权限，触发构建需要 Actions 写入权限。")
-                        .font(.caption).foregroundStyle(.secondary)
-                }.disabled(task != nil)
+                    }
+                    .disabled(candidate.isEmpty)
+                    Link("在 GitHub 创建细粒度令牌", destination: URL(string: "https://github.com/settings/personal-access-tokens/new")!)
+                    Text("仅勾选需要的仓库：推送需 Contents 写入，修改工作流需 Workflows 写入，触发构建需 Actions 写入。")
+                        .font(.caption)
+                        .foregroundStyle(muted)
+                }
+                .disabled(task != nil)
+            } header: {
+                Text("高级登录方式")
             }
         }
+        .settingsFormSurface()
         .navigationTitle("GitHub 账号")
+        .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             do { login = try GitHubAccount.login() }
             catch { problem = error.localizedDescription }
