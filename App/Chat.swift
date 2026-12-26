@@ -63,6 +63,9 @@ struct ChatHeader: View {
                 Button("用量与费用",systemImage:"chart.bar") { usage = true }
                 Button("项目终端",systemImage:"terminal") { terminal = true }.disabled(app.busy || app.folder == nil)
                 Button("运行与测试",systemImage:"play") { runner = true }.disabled(app.busy || app.folder == nil)
+                Button("准备修复云构建",systemImage:"hammer") {
+                    app.draft = "检查当前项目 origin 和当前分支的 GitHub Actions 构建。核实失败运行的提交与本地 HEAD 一致，读取失败日志，修复并测试。只暂存与本任务有关的文件，确认后提交和推送，按新提交追踪构建。最多修复两次，结果不明时不要重复触发。成功后给出产物链接。"
+                }.disabled(app.busy || app.folder == nil || !app.draft.isEmpty || !app.attachments.isEmpty)
                 Button("查看变更",systemImage:"arrow.triangle.branch") { app.tab = 2 }
                 Divider()
                 Button("清空当前会话",systemImage:"trash",role:.destructive) { clear = true }.disabled(app.busy || app.entries.isEmpty)

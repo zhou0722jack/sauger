@@ -57,7 +57,7 @@ struct Inspector: View {
                                 HStack { WorkerBadge(role:role); Text(role.title); Spacer(); Text("待开始").foregroundStyle(muted) }
                                     .font(.subheadline)
                             }
-                            Text(app.workerCount == 0 ? "在输入框选择协作方式，下一条任务即可开始。" : "将额外调用当前模型，每个辅助 Agent 最多请求 4 次。")
+                            Text(app.workerCount == 0 ? "在输入框选择协作方式，下一条任务即可开始。" : "将额外调用当前中转站的已选模型，每个辅助 Agent 最多请求 4 次。")
                                 .font(.caption).foregroundStyle(muted)
                         } else {
                             ForEach(app.workers) { worker in

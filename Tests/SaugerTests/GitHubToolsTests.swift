@@ -96,7 +96,7 @@ final class GitHubToolsTests: XCTestCase {
             let name = tool["name"] as! String
             return (name, name == "github_clone" ? ["repository":repo] : [:])
         }
-        XCTAssertEqual(denied.count,6)
+        XCTAssertEqual(denied.count,7)
         for (index,item) in (invalid + denied).enumerated() {
             var prompted = false
             do {
@@ -118,7 +118,9 @@ final class GitHubToolsTests: XCTestCase {
             XCTAssertEqual(token,"")
             XCTAssertEqual(repository.slug,self.repo)
             XCTAssertEqual(project,"hello")
-            XCTAssertEqual(store.root.path,ws.root.deletingLastPathComponent().path)
+            let resolved = try Workspace(store.open("demo"))
+            XCTAssertEqual(resolved.root.path,ws.root.path)
+            XCTAssertEqual(store.root.lastPathComponent,"项目")
             return store.root.appendingPathComponent(project)
         }
         let value = try await GitHubTools.run("github_clone",["repository":repo],workspace:ws,

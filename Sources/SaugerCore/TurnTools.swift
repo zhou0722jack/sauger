@@ -7,15 +7,19 @@ struct TurnTools {
     let profile: ProjectMemory.Profile
     let token: () async throws -> String
     let pool: AgentPool?
-    let builds = BuildTools()
+    let builds: BuildTools
+    let github: GitHubTools.Operations
 
     init(agent: Agent, tools: LocalTools, autonomous: Bool,
-         token: @escaping () async throws -> String) throws {
-        let memory = try ProjectMemory(root:tools.workspace.root,endpoint:agent.connection.endpoint)
+         memoryDirectory: URL? = nil, github: GitHubTools.Operations = .init(),
+         builds: BuildTools = BuildTools(), token: @escaping () async throws -> String) throws {
+        let memory = try ProjectMemory(root:tools.workspace.root,endpoint:agent.connection.endpoint,directory:memoryDirectory)
         let profile = try memory.load()
         self.memory = memory
         self.profile = profile
         self.token = token
+        self.github = github
+        self.builds = builds
         let allowed = [agent.connection.model] + profile.allowedModels.filter { $0 != agent.connection.model }
         self.pool = autonomous ? AgentPool(limit:3,models:allowed,onUpdate:{ task,state,detail in
             tools.emit(.agent(task,state,detail))
@@ -58,7 +62,7 @@ struct TurnTools {
         if name == "propose_memory" { return try await memory.run(name,args,review:tools.review) }
         #if SAUGER_NATIVE_GIT
         if name.hasPrefix("github_") {
-            return try await GitHubTools.run(name,args,workspace:tools.workspace,token:token,review:tools.review)
+            return try await GitHubTools.run(name,args,workspace:tools.workspace,token:token,review:tools.review,git:github)
         }
         if name.hasPrefix("actions_") {
             return try await builds.run(name,args,workspace:tools.workspace,token:token,review:tools.review)

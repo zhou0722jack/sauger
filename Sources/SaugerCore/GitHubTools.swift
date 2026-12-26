@@ -5,6 +5,7 @@ import Foundation
 enum GitHubTools {
     static func specs() -> [Object] {
         [
+            Tools.function("github_head","Read exact current local branch and full commit SHA before comparing with CI. No network request."),
             Tools.function("github_repo", "Read GitHub metadata. Optional repository is owner/repo, defaulting to this project's origin. Requires GitHub sign-in.", ["repository":"string"], optional:["repository"]),
             Tools.function("github_branches", "List GitHub branches and commit IDs, 30 per page. Defaults to origin and page 1. Requires GitHub sign-in.", ["repository":"string","page":"integer"], optional:["repository","page"]),
             Tools.function("github_clone", "Clone owner/repo into a NEW sibling project without switching the current conversation. Optional project_name is a single folder name.", ["repository":"string","project_name":"string"], optional:["project_name"]),
@@ -60,6 +61,22 @@ enum GitHubTools {
         }
     }
 
+    // /var and /private/var refer to the same directory on Apple devices.
+    // Bind the approval to its actual directory identity, including replacement
+    // at an unchanged path while a user is reviewing the operation.
+    private static func directoryID(_ url: URL) throws -> String {
+        let attrs = try FileManager.default.attributesOfItem(atPath:url.path)
+        guard attrs[.type] as? FileAttributeType == .typeDirectory else { throw Failure("项目目录不可用") }
+        #if canImport(Darwin)
+        guard let volume = attrs[.systemNumber] as? NSNumber, let file = attrs[.systemFileNumber] as? NSNumber else {
+            throw Failure("无法识别项目目录")
+        }
+        return "\(volume):\(file)"
+        #else
+        return url.standardizedFileURL.resolvingSymlinksInPath().path
+        #endif
+    }
+
     private static func visible(_ value: String) -> Bool {
         value.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil
     }
@@ -92,6 +109,18 @@ enum GitHubTools {
             return key
         }
 
+        if name == "github_head" {
+            let value = try GitOperations.withLock {
+                let branch = try git.branch(root)
+                let head = try git.head(root)
+                guard !head.isEmpty else { throw Failure("当前分支尚无提交") }
+                return try json(["branch":branch,"head_sha":head])
+            }
+            guard await review(Review(title:"将本地分支与提交编号发送给模型？",detail:value)) != nil else {
+                throw Failure("用户拒绝了本次操作，请勿重试")
+            }
+            return value
+        }
         if name == "github_repo" || name == "github_branches" {
             let repo = try GitHubProject((args["repository"] as? String) ?? git.origin(root))
             let branches = name == "github_branches"
@@ -114,10 +143,12 @@ enum GitHubTools {
                   !project.hasPrefix("."), !project.hasSuffix("."), visible(project),
                   project.rangeOfCharacter(from:CharacterSet(charactersIn:"/\\:")) == nil
             else { throw Failure("克隆目标必须是应用“项目”目录下的一个新项目名称") }
+            let parentID = try directoryID(parent)
+            let originalID = try directoryID(root)
             let key = try await authorize("允许克隆 GitHub 仓库？",
                 "\(repo.url)\n目标为项目 / \(project)\n下载默认分支和仓库历史。当前会话仍在 \(local)。",requiresLogin:false)
             let store = try ProjectStore(documents:parent.deletingLastPathComponent())
-            guard store.root.path == parent.path, try store.open(local).path == root.path else {
+            guard try directoryID(store.root) == parentID, try directoryID(store.open(local)) == originalID else {
                 throw Failure("项目目录已变化，请刷新")
             }
             try Task.checkCancellation()
