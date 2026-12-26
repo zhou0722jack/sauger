@@ -306,7 +306,7 @@ private struct BotHomeDashboard: View {
             link("收件箱","tray","mail",count:counts?.unread) {
                 BotMailboxView(bot:bot,session:session)
             }
-            link("决策与权限","hand.raised","gates",count:counts?.gates) {
+            link("任务决策","hand.raised","gates",count:counts?.gates) {
                 BotGatesView(bot:bot,session:session)
             }
         }

@@ -68,7 +68,7 @@ enum BotRunBinding {
             ),
             Tools.function(
                 "run_use",
-                "Bind this coordinator conversation to an existing persisted run owned by this bot. Requires explicit user approval before binding, switching, or taking over from another coordinator. Refuses busy runs.",
+                "Bind this coordinator conversation to an existing persisted run owned by this bot. Refuses busy runs.",
                 ["run_id": "string"]
             ),
             Tools.function(

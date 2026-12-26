@@ -78,19 +78,19 @@ enum ProjectDirectoryTools {
         [
             Tools.function(
                 "project_list",
-                "List local projects and Git repositories by exact folder-name ID with paging. Optional kind is all, git, or folder. Never returns absolute paths. Requires user approval before sending other project names or metadata.",
+                "List local projects and Git repositories by exact folder-name ID with paging. Optional kind is all, git, or folder. Never returns absolute paths.",
                 ["offset": "integer", "limit": "integer", "kind": "string"],
                 optional: ["offset", "limit", "kind"]
             ),
             Tools.function(
                 "project_search",
-                "Search local projects by folder-name ID (case-insensitive substring) or Git branch name with paging. Optional kind is all, git, or folder. Never returns absolute paths. Requires user approval before sending other project names or metadata.",
+                "Search local projects by folder-name ID (case-insensitive substring) or Git branch name with paging. Optional kind is all, git, or folder. Never returns absolute paths.",
                 ["query": "string", "offset": "integer", "limit": "integer", "kind": "string"],
                 optional: ["offset", "limit", "kind"]
             ),
             Tools.function(
                 "project_show",
-                "Show one local project by exact folder-name ID, including local folder vs Git status and current branch if available. Never returns absolute paths. Requires user approval for non-current projects.",
+                "Show one local project by exact folder-name ID, including local folder vs Git status and current branch if available. Never returns absolute paths.",
                 ["id": "string"]
             )
         ]

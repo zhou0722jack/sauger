@@ -17,10 +17,10 @@ struct SaugerApp: App {
             WorkspaceLayout()
             .tint(Color(white:0.09)).preferredColorScheme(.light)
             .onChange(of:phase) { _, value in
-                if value == .active { session.refreshProjects() } else { session.flushDraft() }
+                if value == .active { session.refreshProjects() } else { session.flushDraft(); session.splitSession?.flushDraft() }
             }
             .sheet(isPresented:Binding(get:{ session.review != nil },set:{ if !$0 { session.answer(nil) } })) {
-                if let review = session.review { Approval(item:review).id(review.id).interactiveDismissDisabled() }
+                if let review = session.review { QuestionSheet(item:review).id(review.id).interactiveDismissDisabled() }
             }
             .alert("Sauger",isPresented:Binding(get:{ session.error != nil },set:{ if !$0 { session.error = nil } })) {
                 Button("知道了") { session.error = nil }
@@ -30,7 +30,7 @@ struct SaugerApp: App {
     }
 }
 
-private struct Approval: View {
+struct QuestionSheet: View {
     @EnvironmentObject var app: Session
     let item: Review
     @State private var answer = ""
@@ -41,17 +41,15 @@ private struct Approval: View {
                     Text(item.detail).font(.callout.monospaced()).textSelection(.enabled)
                         .frame(maxWidth:.infinity,alignment:.leading)
                 }
-                if item.needsText {
-                    ForEach(item.options.indices,id:\.self) { index in
-                        Button(item.options[index]) { app.answer(item.options[index]) }
-                            .buttonStyle(.bordered)
-                    }
-                    TextField("输入回答",text:$answer,axis:.vertical).textFieldStyle(.roundedBorder)
+                ForEach(item.options.indices,id:\.self) { index in
+                    Button(item.options[index]) { app.answer(item.options[index]) }
+                        .buttonStyle(.bordered)
                 }
+                TextField("输入回答",text:$answer,axis:.vertical).textFieldStyle(.roundedBorder)
                 HStack {
-                    Button("拒绝",role:.destructive) { app.answer(nil) }
+                    Button("跳过",role:.cancel) { app.answer(nil) }
                     Spacer()
-                    Button(item.needsText ? "回复" : "允许这一次") { app.answer(answer) }
+                    Button("回复") { app.answer(answer) }
                         .buttonStyle(.borderedProminent).foregroundStyle(ink)
                 }.controlSize(.large)
             }.padding().navigationTitle(item.title).navigationBarTitleDisplayMode(.inline)

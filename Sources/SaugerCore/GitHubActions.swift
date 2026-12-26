@@ -73,6 +73,13 @@ struct GitHubActions {
         return try await get("\(path)/runs?per_page=\(Self.pageSize)&page=\(page)", Runs.self).workflowRuns
     }
 
+    func runs(headSHA: String) async throws -> [Run] {
+        guard headSHA.count == 40, headSHA.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
+            throw Failure("PR 提交编号无效")
+        }
+        return try await get("/runs?head_sha=\(headSHA)&per_page=100", Runs.self).workflowRuns
+    }
+
     func run(_ id: Int) async throws -> Run {
         try await get("/runs/\(id)", Run.self)
     }

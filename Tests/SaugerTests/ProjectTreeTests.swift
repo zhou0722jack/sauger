@@ -20,6 +20,8 @@ final class ProjectTreeTests: XCTestCase {
         let lib = try tree.create("Lib", in: src, folder: true)
         let file = try tree.create("App.swift", in: lib, folder: false)
         XCTAssertEqual(file, "源码/Lib/App.swift")
+        XCTAssertEqual(try tree.listing(in:src,search:"").map(\.path), [lib])
+        XCTAssertEqual(try tree.listing(in:src,search:"readme").map(\.path), [path])
         XCTAssertEqual(try Workspace(root).read(file), "")
         XCTAssertEqual(try tree.visible(expanded: [], search: "").map(\.path), [src, path])
         XCTAssertEqual(try tree.visible(expanded: [src], search: "").map(\.path), [src, lib, path])

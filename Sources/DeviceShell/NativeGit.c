@@ -51,7 +51,7 @@ static int diff_line(const git_diff_delta *delta, const git_diff_hunk *hunk,
     return r->truncated ? GIT_EUSER : 0;
 }
 
-static int status(git_repository *repo, Report *r) {
+static int status(git_repository *repo, Report *r, int panel) {
     git_status_options opts = GIT_STATUS_OPTIONS_INIT;
     opts.flags = GIT_STATUS_OPT_INCLUDE_UNTRACKED | GIT_STATUS_OPT_RECURSE_UNTRACKED_DIRS |
                  GIT_STATUS_OPT_EXCLUDE_SUBMODULES;
@@ -69,8 +69,14 @@ static int status(git_repository *repo, Report *r) {
         if (entry->index_to_workdir) xy[1] = git_diff_status_char(entry->index_to_workdir->status);
         if (entry->status & GIT_STATUS_WT_NEW) xy[0] = xy[1] = '?';
         if (entry->status & GIT_STATUS_CONFLICTED) xy[0] = xy[1] = 'U';
+        const char *path = d->new_file.path ?: d->old_file.path;
+        if (panel && (!path || strpbrk(path,"\r\n"))) {
+            git_status_list_free(list);
+            git_error_set_str(GIT_ERROR_INDEX,"无法在列表中显示含换行符的路径");
+            return -1;
+        }
         put(r, xy);
-        put(r, d->new_file.path ?: d->old_file.path ?: "?");
+        put(r, path ?: "?");
         put(r, "\n");
     }
     git_status_list_free(list);
@@ -123,6 +129,11 @@ static int stage_files(git_repository *repo, const char *paths, Report *r, int r
             }
         }
         rc = git_index_add_bypath(index,path);
+        if (rc == GIT_ENOTFOUND && git_index_get_bypath(index,path,0)) {
+            unsigned int flags = 0;
+            if (!git_status_file(&flags,repo,path) && (flags & GIT_STATUS_WT_DELETED))
+                rc = git_index_remove_bypath(index,path);
+        }
         if (rc < 0) break;
         if (!count++) put(r,"已暂存\n");
         put(r,path); put(r,"\n");
@@ -172,8 +183,9 @@ done:
 int sg_git_action(const char *path, const char *op, const char *arg, const char *name,
                   const char *email, char *text, size_t capacity) {
     int staging = !strcmp(op,"add") || !strcmp(op,"add-dir");
-    int summary = !strcmp(op,"report") || !strcmp(op,"status");
-    int include_diff = strcmp(op,"status") && strcmp(op,"log") && strcmp(op,"branch") &&
+    int panel = !strcmp(op,"panel-status");
+    int summary = panel || !strcmp(op,"report") || !strcmp(op,"status");
+    int include_diff = !panel && strcmp(op,"status") && strcmp(op,"log") && strcmp(op,"branch") &&
                        !staging && strcmp(op,"commit");
     if (capacity < 128) return -1;
     Report r = {text, 0, capacity - 64, 0};
@@ -266,7 +278,7 @@ int sg_git_action(const char *path, const char *op, const char *arg, const char 
         goto done;
     }
     if (summary) {
-        rc = status(repo,&r);
+        rc = status(repo,&r,panel);
         if (rc < 0) goto failed;
     }
     if (include_diff && !r.truncated) {

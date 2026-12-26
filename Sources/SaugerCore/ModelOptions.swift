@@ -17,6 +17,35 @@ enum ReasoningEffort: String, CaseIterable, Codable, Identifiable {
     }
 }
 
+/// The model profile is shared, but explicit composer choices belong to a single chat.
+/// An explicit .automatic must take precedence even over a preset from a Bot.
+enum ConversationEffort {
+    private static func key(_ id:String) -> String { "chatEffort.v1." + id }
+
+    static func save(_ effort:ReasoningEffort?,chat:String,model:String,defaults:UserDefaults = .standard) {
+        let storage = key(chat)
+        var choices = defaults.dictionary(forKey:storage) as? [String:String] ?? [:]
+        choices[model] = effort?.rawValue
+        if choices.isEmpty { defaults.removeObject(forKey:storage) }
+        else { defaults.set(choices,forKey:storage) }
+    }
+
+    static func remove(chat:String,defaults:UserDefaults = .standard) {
+        defaults.removeObject(forKey:key(chat))
+    }
+
+    static func resolve(_ options:ModelOptions,chat:String?,model:String,
+                        bot:ReasoningEffort?,defaults:UserDefaults = .standard) -> ReasoningEffort {
+        let levels = options.choices
+        if let chat, let raw = defaults.dictionary(forKey:key(chat))?[model] as? String,
+           let selected = ReasoningEffort(rawValue:raw) {
+            return levels.contains(selected) ? selected : .automatic
+        }
+        if let bot, bot != .automatic, levels.contains(bot) { return bot }
+        return levels.contains(options.effort) ? options.effort : .automatic
+    }
+}
+
 struct ModelOptions: Codable, Equatable {
     static let valid = 1024...10_000_000
     var effort: ReasoningEffort = .automatic

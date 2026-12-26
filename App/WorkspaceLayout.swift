@@ -4,6 +4,33 @@ struct WorkspaceLayout: View {
     @EnvironmentObject private var app: Session
     @ObservedObject private var chatStatus = ProjectChatStatus.shared
     @State private var collapsed = false
+    @State private var tray = false
+    @State private var tool: WorkspaceTool?
+    @State private var hiddenTabs = [String:Set<String>]()
+    private var tabs: [Conversation] {
+        let hidden = hiddenTabs[app.scope] ?? []
+        return app.conversations.filter { !hidden.contains($0.id) || $0.id == app.currentID }
+    }
+
+    private func closeTab(_ id:String) {
+        guard !app.busy, let project = app.folder?.lastPathComponent,
+              !chatStatus.isRunning(chatID:id,project:project) else { return }
+        let scope = app.scope
+        if id == app.currentID {
+            if let next = tabs.first(where:{ $0.id != id && $0.id != app.splitSession?.currentID }) { app.switchChat(next.id) }
+            else { app.newChat() }
+            guard app.currentID != id else { return }
+        }
+        if app.splitSession?.currentID == id { app.closeSplitChat() }
+        hiddenTabs[scope,default:[]].insert(id)
+    }
+
+    private func sideTray(compact:Bool) -> some View {
+        WorkspaceTray(tabs:tabs,selection:$tool,compact:compact,closeTab:closeTab) {
+            withAnimation(.easeInOut(duration:0.18)) { tray = false; tool = nil }
+        }
+    }
+
     @State private var search = ""
     @Environment(\.scenePhase) private var scenePhase
     @State private var folded = Set<String>()
@@ -11,8 +38,17 @@ struct WorkspaceLayout: View {
     var body: some View {
         GeometryReader { proxy in
             let wide = proxy.size.width >= 740
-            let shown = wide && !collapsed
+            let expanded = tray && app.tab == 0
+            let rail = max(238,min(344,proxy.size.width * 0.227))
+            let inspector = max(284,min(415,proxy.size.width * 0.241))
+            let split = app.splitSession != nil
+            let browserInline = app.browserPresented && !split && wide && !expanded
+            let inline = expanded && wide && (!split || proxy.size.width >= 1024)
+            let minimumChat: CGFloat = split || browserInline ? 640 : 330
+            let showRail = inline && (tool == nil || proxy.size.width >= rail + inspector + minimumChat)
+            let reserved = (showRail ? rail : 0) + (inline && tool != nil ? inspector : 0)
             let width = max(220,min(318,proxy.size.width * 0.208))
+            let shown = wide && !collapsed && proxy.size.width - reserved - width >= minimumChat
             HStack(spacing:0) {
                 if shown {
                     shelf.frame(width:width).transition(.move(edge:.leading))
@@ -20,8 +56,36 @@ struct WorkspaceLayout: View {
                 }
                 VStack(spacing:0) {
                     if app.tab == 0 {
-                        ChatHeader(sidebar:{ if wide { toggleShelf() } else { app.shelf = true } },sidebarVisible:shown)
-                        Chat().id(app.currentID)
+                        ChatHeader(sidebar:{
+                            if wide {
+                                if !shown && (expanded || split || browserInline) { app.shelf = true }
+                                else { toggleShelf() }
+                            } else { app.shelf = true }
+                        },sidebarVisible:shown,tabCount:tabs.count,trayVisible:expanded) {
+                            withAnimation(.easeInOut(duration:0.18)) {
+                                if !tray { app.browserPresented = false }
+                                tray.toggle()
+                                if !tray { tool = nil }
+                            }
+                        }
+                        HStack(spacing:0) {
+                            Chat().id(app.currentID)
+                                .frame(minWidth:0,maxWidth:.infinity).clipped()
+                            if let secondary = app.splitSession {
+                                Divider()
+                                SplitChatPane(session:secondary) { app.closeSplitChat() }
+                                    .frame(minWidth:0,maxWidth:.infinity).clipped()
+                            } else if browserInline, let browser = app.browser {
+                                Divider()
+                                BrowserWorkspace(browser:browser,close:{ app.browserPresented = false })
+                                    .frame(minWidth:0,maxWidth:.infinity).clipped()
+                            }
+                            if inline, let tool {
+                                Divider()
+                                WorkspaceInspector(tool:tool) { self.tool = nil }
+                                    .id(app.folder).frame(width:inspector)
+                            }
+                        }
                     } else {
                         if !shown {
                             HStack {
@@ -39,8 +103,28 @@ struct WorkspaceLayout: View {
                         }
                     }
                 }.frame(maxWidth:.infinity,maxHeight:.infinity)
+                if showRail {
+                    Divider()
+                    sideTray(compact:false).frame(width:rail).transition(.move(edge:.trailing))
+                }
             }
             .background(Color.white)
+            .sheet(isPresented:Binding(get:{ expanded && !inline },set:{ if !$0 { tray = false; tool = nil } })) {
+                if let tool {
+                    WorkspaceInspector(tool:tool) { self.tool = nil }.id(app.folder)
+                } else { sideTray(compact:true) }
+            }
+            .sheet(isPresented:Binding(
+                get:{ app.tab == 0 && app.browserPresented && !browserInline && !expanded },
+                set:{ if !$0 { app.browserPresented = false } }
+            )) {
+                if let browser = app.browser {
+                    BrowserWorkspace(browser:browser,close:{ app.browserPresented = false })
+                        .presentationDetents([.medium,.large])
+                        .presentationDragIndicator(.visible)
+                        .presentationBackgroundInteraction(.enabled(upThrough:.medium))
+                }
+            }
             .sheet(isPresented:$app.shelf) {
                 shelf.presentationDetents([.large]).presentationDragIndicator(.visible)
             }
@@ -59,14 +143,21 @@ struct WorkspaceLayout: View {
         }
         .onAppear { app.updateSidebar(); chatStatus.prune() }
         .onChange(of:scenePhase) { _,value in if value == .active { app.updateSidebar(); chatStatus.prune() } }
+        .onChange(of:app.browserPresented) { _,show in
+            if show { tray = false; tool = nil; app.shelf = false }
+        }
+        .onChange(of:app.splitSession?.currentID) { _,id in
+            if id != nil { tray = false; tool = nil; app.browserPresented = false }
+        }
         .onChange(of:app.scope) { _,_ in app.updateSidebar() }
         .onChange(of:app.projects.map(\.id)) { _,_ in app.updateSidebar() }
         .onChange(of:app.busy) { _,busy in if !busy { app.updateSidebar() } }
         .onChange(of:app.tab) { _,tab in
-            if tab != 0 { app.showControls = false }
+            if tab != 0 { app.showControls = false; tray = false; tool = nil }
             app.updateSidebar()
         }
-        .onChange(of:app.currentID) { _,_ in
+        .onChange(of:app.currentID) { _,id in
+            if let id { hiddenTabs[app.scope]?.remove(id) }
             if let project = app.folder { folded.remove("folder:" + project.lastPathComponent) }
         }
     }

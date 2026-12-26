@@ -38,6 +38,11 @@ struct ProjectTreeModel {
         }
     }
 
+    func listing(in parent: String, search: String) throws -> [Item] {
+        if search.isEmpty { return try children(of:parent,depth:0) }
+        return try visible(expanded:[],search:search)
+    }
+
     // Inspect collapsed folders only for an explicit project-wide search.
     func visible(expanded: Set<String>, search: String) throws -> [Item] {
         let query = search.trimmingCharacters(in: .whitespacesAndNewlines)

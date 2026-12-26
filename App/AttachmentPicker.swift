@@ -80,7 +80,8 @@ struct AttachmentPicker: View {
     var body: some View {
         Menu {
             if let settings {
-                Button("会话设置与权限",systemImage:"slider.horizontal.3",action:settings)
+                Button("会话设置",systemImage:"slider.horizontal.3",action:settings)
+                    .accessibilityIdentifier("chat-controls")
                 Divider()
             }
             Button("照片图库",systemImage:"photo") { prepare(); showPhotos = true }.disabled(cannotAttach)

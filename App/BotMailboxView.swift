@@ -167,7 +167,6 @@ private struct MailComposer: View {
     @State private var kind = BotMail.Kind.status
     @State private var subject = ""
     @State private var issue = ""
-    @State private var confirming = false
     @State private var key = UUID().uuidString
 
     var body: some View {
@@ -195,7 +194,7 @@ private struct MailComposer: View {
             .toolbar {
                 ToolbarItem(placement:.cancellationAction) { Button("取消") { dismiss() } }
                 ToolbarItem(placement:.confirmationAction) {
-                    Button("发送") { confirming = true }
+                    Button("发送") { deliver() }
                         .disabled(subject.isEmpty || draft.isEmpty || target.isEmpty)
                         .accessibilityIdentifier("bot-mail-send")
                 }
@@ -205,10 +204,6 @@ private struct MailComposer: View {
                 kind = parent == nil ? .status : .reply
                 subject = parent?.subject ?? ""
             }
-            .alert("发送给 \(contacts.first(where:{ $0.id == target })?.name ?? "Bot")？",isPresented:$confirming) {
-                Button("取消",role:.cancel) {}
-                Button("确认发送") { deliver() }
-            } message: { Text(kind.effect) }
         }
     }
 

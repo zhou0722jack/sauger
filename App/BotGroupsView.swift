@@ -141,7 +141,6 @@ private struct BotRoom: View {
     @State private var draft = ""
     @State private var problem = ""
     @State private var editing = false
-    @State private var plan: BotGroups.Plan?
     @State private var sending = false
 
     private var current: Bool {
@@ -187,14 +186,6 @@ private struct BotRoom: View {
         .onChange(of:session.scope) { _,_ in
             if !current { if sending { session.stop() }; dismiss() }
         }
-        .alert("发送到群聊？",isPresented:Binding(get:{plan != nil},set:{ if !$0 { plan = nil } }),presenting:plan) { request in
-            Button("取消",role:.cancel) {}
-            Button("确认发送") { send(request) }
-        } message: { request in
-            let targets = request.targets.map { $0.name + " · " + ($0.model.isEmpty ? session.activeModel : $0.model) }
-            Text("\(room.project) → \(room.endpoint)\n" + targets.joined(separator:"\n") +
-                 "\n将分别发送提问、各成员的相关历史、人格记忆和只读项目分析所需的内容。多模型请求会额外计费。")
-        }
     }
 
     private var composer: some View {
@@ -218,7 +209,7 @@ private struct BotRoom: View {
                         .accessibilityIdentifier("bot-group-cancel")
                 } else {
                     Button("发送") {
-                        do { plan = try store.prepare(room,text:draft); problem = "" }
+                        do { problem = ""; send(try store.prepare(room,text:draft)) }
                         catch { problem = error.localizedDescription }
                     }.disabled(session.busy || draft.isEmpty || !current)
                         .accessibilityIdentifier("bot-group-send")

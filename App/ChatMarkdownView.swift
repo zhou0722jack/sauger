@@ -4,6 +4,8 @@ import UIKit
 struct ChatMarkdownView: View {
     let source: String
     @State private var selection: Target?
+    @EnvironmentObject private var session: Session
+    @State private var pendingURL: URL?
 
     private struct Target: Identifiable {
         let id = UUID()
@@ -18,7 +20,14 @@ struct ChatMarkdownView: View {
             }
         }
         .frame(maxWidth:.infinity,alignment:.leading)
-        .sheet(item:$selection) { target in ChatLinkPreview(raw:target.raw) }
+        .sheet(item:$selection,onDismiss:{
+            guard let url = pendingURL else { return }
+            pendingURL = nil
+            do { try session.openBrowser().navigate(url) }
+            catch { session.error = error.localizedDescription }
+        }) { target in
+            ChatLinkPreview(raw:target.raw) { pendingURL = $0 }
+        }
     }
 
     @ViewBuilder private func block(_ item:ChatMarkdown.Block) -> some View {
@@ -96,6 +105,7 @@ struct ChatMarkdownView: View {
 
 private struct ChatLinkPreview: View {
     let raw: String
+    let openInApp: (URL) -> Void
     @EnvironmentObject private var app: Session
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
@@ -125,7 +135,11 @@ private struct ChatLinkPreview: View {
                             }
                         }
                     case .web(let url):
-                        Button("在浏览器中打开",systemImage:"safari") { openURL(url) }
+                        Button("在内置浏览器中打开",systemImage:"globe") {
+                            openInApp(url)
+                            dismiss()
+                        }
+                        Button("使用系统浏览器",systemImage:"safari") { openURL(url) }
                     case .blocked:
                         Text("不支持此链接或路径超出项目范围。").foregroundStyle(muted)
                     }

@@ -33,7 +33,7 @@ final class TabletTests: XCTestCase {
         XCTAssertTrue(welcome.waitForExistence(timeout:15))
         XCTAssertGreaterThan(welcome.frame.minX,menu.frame.maxX)
         func controls() {
-            let button = app.buttons["chat-actions"]
+            let button = app.buttons["attach-file"]
             XCTAssertTrue(button.waitForExistence(timeout:10))
             button.tap()
             let action = app.descendants(matching:.any)["chat-controls"].firstMatch
@@ -46,10 +46,20 @@ final class TabletTests: XCTestCase {
             XCTAssertTrue(app.buttons["controls-done"].waitForNonExistence(timeout:10))
         }
         capture("landscape")
+        let paletteButton = app.buttons["chat-actions"]
+        XCTAssertTrue(paletteButton.waitForExistence(timeout:10))
+        paletteButton.tap()
+        XCTAssertTrue(app.textFields["palette-search"].waitForExistence(timeout:10))
+        XCTAssertTrue(app.buttons["palette-new-chat"].waitForExistence(timeout:10))
+        XCTAssertTrue(app.buttons["palette-terminal"].waitForExistence(timeout:10))
+        XCTAssertTrue(app.buttons["palette-browser"].waitForExistence(timeout:10))
+        XCTAssertFalse(app.descendants(matching:.any)["chat-controls"].exists)
+        capture("action-palette")
+        app.coordinate(withNormalizedOffset:CGVector(dx:0.5,dy:0.7)).tap()
+        XCTAssertTrue(app.buttons["palette-new-chat"].waitForNonExistence(timeout:10))
         controls()
         let access = app.switches["full-access"]
-        XCTAssertTrue(access.waitForExistence(timeout:10))
-        XCTAssertFalse(access.isEnabled)
+        XCTAssertFalse(access.exists)
         app.buttons["context-details"].tap()
         // SwiftUI can expose a borderless control as a different AX role
         // inside a nested sheet. Test the identifier and the enabled state.
@@ -90,8 +100,7 @@ final class TabletTests: XCTestCase {
         capture("github-sync")
         openChat()
         controls()
-        XCTAssertTrue(access.waitForExistence(timeout:10))
-        XCTAssertTrue(access.isEnabled)
+        XCTAssertFalse(access.exists)
         closeControls()
         let draft = app.descendants(matching:.any)["chat-input"].firstMatch
         guard draft.waitForExistence(timeout:10) else { return XCTFail("Missing composer: \(app.debugDescription)") }
@@ -114,15 +123,8 @@ final class TabletTests: XCTestCase {
         app.descendants(matching:.any)["四人 · 加入测试设计"].firstMatch.tap()
         XCTAssertTrue(app.staticTexts["测试设计"].firstMatch.waitForExistence(timeout:6))
         capture("team")
-        XCTAssertEqual(access.value as? String,"0")
-        let toggle = access.coordinate(withNormalizedOffset:CGVector(dx:1,dy:0.5))
-            .withOffset(CGVector(dx:-22,dy:0))
-        toggle.tap()
+        XCTAssertFalse(access.exists)
         XCTAssertTrue(app.staticTexts["automatic-approval-note"].waitForExistence(timeout:5))
-        XCTAssertEqual(access.value as? String,"1")
-        toggle.tap()
-        XCTAssertTrue(app.staticTexts["automatic-approval-note"].waitForNonExistence(timeout:5))
-        XCTAssertEqual(access.value as? String,"0")
         closeControls()
         app.descendants(matching:.any)["sidebar-1"].firstMatch.tap()
         terminal.tap()

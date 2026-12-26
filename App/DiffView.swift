@@ -2,6 +2,8 @@ import SwiftUI
 
 struct GitDiffView: View {
     let report: String
+    var initialFile: String? = nil
+    var initialStaged = false
     @Environment(\.dismiss) private var dismiss
     @State private var diff: SideBySideDiff?
     @State private var selection = 0
@@ -75,7 +77,7 @@ struct GitDiffView: View {
                     SideBySideDiff(report: report)
                 }.value
                 guard !Task.isCancelled else { return }
-                selection = 0
+                selection = data.files.firstIndex { $0.path == initialFile && ($0.stage == .staged) == initialStaged } ?? 0
                 diff = data
             }
         }

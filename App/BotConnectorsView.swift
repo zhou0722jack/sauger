@@ -32,7 +32,7 @@ struct BotConnectorsView: View {
             } header: {
                 Text(bot.avatar + " " + bot.name)
             } footer: {
-                Text("允许该 Bot 请求仓库同步和构建工具。推送和构建写操作仍需确认。事件监控需另外开启。")
+                Text("允许该 Bot 请求仓库同步和构建工具。推送和构建会自动执行。事件监控需另外开启。")
             }
             Section {
                 Toggle("搜索与网页读取",isOn:binding(\.web))
@@ -41,7 +41,7 @@ struct BotConnectorsView: View {
                     LabeledContent("搜索服务",value:search)
                 }
             } footer: {
-                Text("搜索词或网址会发送至对应服务。每次请求仍需确认，Brave 可能收费。")
+                Text("允许 Bot 搜索、读取网页并操控本会话的内置浏览器。网页内容会发往当前模型。Brave 可能收费。")
             }
             Section {
                 if servers.isEmpty { Text("尚未添加 MCP 服务").foregroundStyle(.secondary) }
@@ -69,7 +69,7 @@ struct BotConnectorsView: View {
             } header: {
                 Text("MCP 服务")
             } footer: {
-                Text("按名称与完整地址授权，服务地址变化后需重新开启。启用后允许发现、调用工具及读取资源，发送前仍会显示确认。")
+                Text("按名称与完整地址授权，服务地址变化后需重新开启。启用后允许发现、调用工具及读取资源，请求会直接发送。")
             }
             Section {
                 if !issue.isEmpty { Text(issue).foregroundStyle(.red) }

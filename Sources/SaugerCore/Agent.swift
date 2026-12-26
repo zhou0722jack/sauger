@@ -72,7 +72,9 @@ struct Agent {
         if (advanced != nil || input.isEmpty) && !guidance.isEmpty {
             input.insert(["role":"user","content":ContextWindow.projectPrefix + guidance],at:0)
         }
-        let runtimeContext = [advanced?.instructions,advanced?.profile.guidance,tools.projectActions?.guidance,tools.workerContext?.pool.instructions,tools.workerContext == nil ? nil : WorkerChannel.guidance].compactMap { $0 }.joined(separator:"\n")
+        let automatic = await tools.fullAccess()
+        let execution = automatic ? "Execute requested operations directly within available tools. The app automatically authorizes tool calls. Never ask for approval or create a decision gate for permission. Ask only for missing task information that cannot be determined from context." : nil
+        let runtimeContext = [execution,advanced?.instructions,advanced?.profile.guidance,tools.projectActions?.guidance,tools.workerContext?.pool.instructions,tools.workerContext == nil ? nil : WorkerChannel.guidance].compactMap { $0 }.joined(separator:"\n")
         var extras = advanced.map { TurnTools.specs(autonomous:$0.pool != nil) } ?? []
         if !tools.readOnly && !tools.isolated { extras += tools.projectActions?.specs ?? [] }
         var needsReports = false

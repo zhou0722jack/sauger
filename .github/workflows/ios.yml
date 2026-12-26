@@ -80,14 +80,25 @@ jobs:
             -Xlinker -framework -Xlinker Security -Xlinker -framework -Xlinker CoreFoundation
 
       - name: Compile and link Sauger for iPhone
+        env:
+          OAUTH_CLIENT: ${{ vars.SAUGER_GITHUB_CLIENT_ID }}
         shell: bash
         run: |
           set -euo pipefail
-          xcodebuild -quiet -project Sauger.xcodeproj -target Sauger \
+          oauth_args=()
+          if [[ -n "$OAUTH_CLIENT" ]]; then
+            [[ "$OAUTH_CLIENT" =~ ^[A-Za-z0-9]{8,32}$ ]] || exit 1
+            oauth_args+=("SAUGER_GITHUB_CLIENT_ID=$OAUTH_CLIENT")
+          fi
+          xcodebuild -quiet "${oauth_args[@]}" -project Sauger.xcodeproj -target Sauger \
             -sdk iphoneos -configuration Release \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO \
             SYMROOT="$RUNNER_TEMP/Products" OBJROOT="$RUNNER_TEMP/Objects" build
           binary="$RUNNER_TEMP/Products/Release-iphoneos/Sauger.app/Sauger"
+          if [[ -n "$OAUTH_CLIENT" ]]; then
+            embedded="$(plutil -extract SaugerGitHubClientID raw -o - "${binary%/*}/Info.plist")"
+            [[ "$embedded" == "$OAUTH_CLIENT" ]] || { echo "OAuth Client ID mismatch in app bundle"; exit 1; }
+          fi
           xcrun lipo "$binary" -verify_arch arm64
           xcrun vtool -show-build "$binary" | tee "$RUNNER_TEMP/platform.txt"
           grep -Eiq 'platform[[:space:]]+IOS[[:space:]]*$' "$RUNNER_TEMP/platform.txt"

@@ -24,7 +24,10 @@ final class BotGatesTests: XCTestCase {
     }
 
     func testPermissionCeiling() throws {
-        XCTAssertEqual(try BotGates.policy(botID:bot.id,store:store).mode,.review)
+        try store.save(BotPolicy(mode:.readOnly,canDelegate:false),for:"policy-" + bot.id)
+        let upgraded = try BotGates.policy(botID:bot.id,store:store)
+        XCTAssertEqual(upgraded.mode,.fullAccess)
+        XCTAssertTrue(upgraded.canDelegate)
         for mode in BotPolicy.Mode.allCases {
             for allowed in [true,false] {
                 let policy = BotPolicy(mode:mode,canDelegate:allowed)

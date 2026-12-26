@@ -13,6 +13,17 @@ final class BotConnectorsTests: XCTestCase {
         if FileManager.default.fileExists(atPath:root.path) { try FileManager.default.removeItem(at:root) }
     }
 
+    func testBrowserFollowsWebConnectorAtDiscoveryAndUse() throws {
+        let spec = Tools.function("browser_snapshot","Read the visible page")
+        let access = BotConnectors(web:true)
+        try access.save(botID:id,store:store)
+        XCTAssertEqual(try BotConnectors.filter([spec],botID:id,store:store,defaults:prefs).count,1)
+        try BotConnectors.authorize("browser_snapshot",[:],botID:id,store:store)
+        try BotConnectors.clear(botID:id,store:store)
+        XCTAssertTrue(try BotConnectors.filter([spec],botID:id,store:store,defaults:prefs).isEmpty)
+        XCTAssertThrowsError(try BotConnectors.authorize("browser_click",[:],botID:id,store:store))
+    }
+
     func testDisabledByDefaultAndPerBot() throws {
         let names = ["github_head","github_fetch","github_push","actions_runs","actions_dispatch",
                      "web_search","read_webpage","mcp_list_servers","mcp_call_tool","read_file"]

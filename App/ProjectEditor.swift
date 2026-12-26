@@ -20,8 +20,15 @@ struct ProjectEditor: View {
     @State private var prompt: Prompt?
     @State private var saving = false
 
-    init(root: URL) {
-        _documents = State(initialValue:EditorDocuments(root:root))
+    init(root: URL, initialPath: String? = nil) {
+        var initial = EditorDocuments(root:root)
+        if let initialPath {
+            do {
+                try initial.open(initialPath)
+                _treeVisible = State(initialValue:false)
+            } catch { _prompt = State(initialValue:.error(error.localizedDescription)) }
+        }
+        _documents = State(initialValue:initial)
     }
 
     var body: some View {

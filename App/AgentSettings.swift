@@ -37,7 +37,7 @@ struct AgentSettings: View {
                         .accessibilityIdentifier("open-mcp")
                     NavigationLink("GitHub 账号") { GitHubAccountView() }
                 } header: { Text("联网工具") }
-                  footer: { Text("联网查询、MCP 调用、推送和构建写操作需要确认。请检查目标、数据范围和可能产生的费用。") }
+                  footer: { Text("联网查询、MCP 调用、推送和构建操作会自动执行。请检查目标、数据范围和可能产生的费用。") }
             }
             .navigationTitle("Agent 工具与记忆").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { dismiss() }.accessibilityIdentifier("agent-settings-done") }

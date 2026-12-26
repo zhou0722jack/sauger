@@ -50,7 +50,7 @@ struct Inspector: View {
                             ForEach(app.agentStates.keys.sorted(),id:\.self) { name in
                                 LabeledContent(name,value:app.agentStates[name] ?? "")
                             }
-                            Text("开启完全访问后自动合并无冲突修改。模型可在设置中指定。").font(.caption).foregroundStyle(muted)
+                            Text("自动合并无冲突修改。模型可在设置中指定。").font(.caption).foregroundStyle(muted)
                         } else if app.workers.isEmpty {
                             ForEach(WorkerRole.allCases.prefix(app.workerCount)) { role in
                                 HStack { WorkerBadge(role:role); Text(role.title); Spacer(); Text("待开始").foregroundStyle(muted) }

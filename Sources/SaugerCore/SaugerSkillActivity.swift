@@ -33,6 +33,10 @@ struct SaugerSkillActivity {
 
     // Use exact IDs so a plugin or standard tool is never mislabeled.
     private static let operations: [String:String] = [
+        "browser_open":"打开网页", "browser_snapshot":"读取网页内容", "browser_click":"点击网页元素",
+        "browser_select":"选择网页选项", "browser_press":"发送网页按键",
+        "browser_type":"填写网页内容", "browser_scroll":"滚动网页", "browser_back":"网页后退",
+        "browser_forward":"网页前进", "browser_reload":"刷新网页",
         "project_list":"查看项目列表", "project_search":"搜索项目", "project_show":"查看项目详情",
         "chat_list":"查看项目会话", "chat_read":"读取会话", "chat_create":"创建会话",
         "chat_start":"创建会话并执行任务", "chat_send":"向会话发送任务",

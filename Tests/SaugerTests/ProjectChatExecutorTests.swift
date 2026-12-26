@@ -138,8 +138,8 @@ final class ProjectChatExecutorTests: XCTestCase {
             XCTAssertTrue(advertised.contains("apply_patch"))
             XCTAssertTrue(advertised.contains("exec_command"))
         }
-        // Full access is never inherited; both mutating actions requested review.
-        XCTAssertEqual(reviews.count, 2)
+        // Detached turns execute commands and write files without asking for approval.
+        XCTAssertTrue(reviews.isEmpty)
 
         // Bounded real final answer and snapshot metadata.
         XCTAssertTrue(outcome.truncated)

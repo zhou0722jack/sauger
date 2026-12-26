@@ -56,7 +56,7 @@ struct RelayProfileView: View {
                     }
                 } header: { Text("已保存的连接 · \(profiles.count)") }
                   footer: {
-                    Text("轻点切换并恢复相应会话。切换地址或模型后需重新授权。相同完整接口地址的模型共用钥匙串中的密钥，思考强度和上下文偏好分别保存。")
+                    Text("轻点切换并恢复相应会话。切换后会直接向所选地址发送后续请求。相同完整接口地址的模型共用钥匙串中的密钥，思考强度和上下文偏好分别保存。")
                 }
             }
             .disabled(session.busy)

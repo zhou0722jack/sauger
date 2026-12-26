@@ -11,7 +11,7 @@ enum GitHubTools {
             Tools.function("github_clone", "Clone owner/repo into a NEW sibling project without switching the current conversation. Optional project_name is a single folder name.", ["repository":"string","project_name":"string"], optional:["project_name"]),
             Tools.function("github_fetch", "Fetch branches from this project's existing GitHub origin without changing the working tree."),
             Tools.function("github_pull", "Fetch origin and fast-forward the current branch from the same branch name only. Aborts on divergence."),
-            Tools.function("github_push", "Push the current committed branch and its history to the same branch of the configured GitHub origin. Requires user confirmation. No force push.")
+            Tools.function("github_push", "Push the current committed branch and its history to the same branch of the configured GitHub origin. No force push.")
         ]
     }
 

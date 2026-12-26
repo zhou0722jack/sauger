@@ -50,7 +50,7 @@ struct BotConnectors: Codable, Equatable, Sendable {
 
     private func allowed(_ name:String, available:[MCPServer]) -> Bool {
         if name.hasPrefix("actions_") || name.hasPrefix("github_") { return github }
-        if name.hasPrefix("web_") || name == "read_webpage" { return web }
+        if name.hasPrefix("web_") || name.hasPrefix("browser_") || name == "read_webpage" { return web }
         if name.hasPrefix("mcp_") { return !available.isEmpty }
         return true
     }

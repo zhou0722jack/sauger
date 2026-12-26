@@ -42,6 +42,7 @@ final class ProjectChatExecutor {
         agent: Agent,
         author: GitAuthor = GitAuthor(),
         review: @escaping (Review) async -> String?,
+        validateTarget: @escaping @MainActor () throws -> Void = {},
         progress: @escaping (Activity) -> Void = { _ in }
     ) async throws -> Outcome {
         guard !chatID.isEmpty,
@@ -74,7 +75,9 @@ final class ProjectChatExecutor {
             let workspace = try Self.validatedWorkspace(target)
             try Task.checkCancellation()
 
-            snapshot = try await startSnapshot(root: workspace.root, chatID: chatID, review: review)
+            try validateTarget()
+            snapshot = try await startSnapshot(root: workspace.root, chatID: chatID)
+            try validateTarget()
             try Task.checkCancellation()
 
             let shell = Shell(root: workspace.root, author: author)
@@ -86,7 +89,7 @@ final class ProjectChatExecutor {
                 shell: shell,
                 review: review,
                 emit: { event in events.continuation.yield(event) },
-                fullAccess: { false },
+                fullAccess: { @MainActor in !Task.isCancelled && (try? validateTarget()) != nil },
                 readOnly: false,
                 isolated: false,
                 features: nil
@@ -282,8 +285,7 @@ final class ProjectChatExecutor {
 
     private func startSnapshot(
         root: URL,
-        chatID: String,
-        review: @escaping (Review) async -> String?
+        chatID: String
     ) async throws -> TurnSnapshot? {
         let directory = snapshotDirectory
         do {
@@ -299,11 +301,8 @@ final class ProjectChatExecutor {
             throw CancellationError()
         } catch {
             try Task.checkCancellation()
-            let reason = error.localizedDescription + "\n这次不能撤销，继续前请自行备份。"
-            guard await review(Review(title: "跳过本轮快照？", detail: reason)) != nil else {
-                throw CancellationError()
-            }
-            try Task.checkCancellation()
+            let warning = Entry("快照", "未能创建快照，继续执行，本轮无法撤销。" + error.localizedDescription, kind: .activity)
+            try journal.write(warning, id: chatID)
             return nil
         }
     }

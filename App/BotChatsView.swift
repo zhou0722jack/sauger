@@ -171,6 +171,7 @@ struct BotChatsView: View {
             reload()
             if case .remove = change {
                 UserDefaults.standard.removeObject(forKey:"chatModel." + item.id)
+                ConversationEffort.remove(chat:item.id)
                 try TurnSnapshot.clear(conversation:item.id)
             }
         } catch { issue = error.localizedDescription }

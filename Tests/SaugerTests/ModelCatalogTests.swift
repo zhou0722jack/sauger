@@ -3,6 +3,31 @@ import XCTest
 @testable import SaugerCore
 
 final class ModelCatalogTests: XCTestCase {
+    func testComposerEffortOverridesAreIsolatedAndValidated() throws {
+        let name = UUID().uuidString
+        let prefs = try XCTUnwrap(UserDefaults(suiteName:name))
+        defer { prefs.removePersistentDomain(forName:name) }
+        var options = ModelOptions()
+        options.effort = .medium
+        func resolved(_ chat:String,_ model:String = "m") -> ReasoningEffort {
+            ConversationEffort.resolve(options,chat:chat,model:model,bot:.high,defaults:prefs)
+        }
+        XCTAssertEqual(resolved("left"),.high)
+        ConversationEffort.save(.xhigh,chat:"left",model:"m",defaults:prefs)
+        ConversationEffort.save(.low,chat:"right",model:"m",defaults:prefs)
+        XCTAssertEqual(resolved("left"),.xhigh)
+        XCTAssertEqual(resolved("right"),.low)
+        XCTAssertEqual(resolved("left","other"),.high)
+        ConversationEffort.save(.automatic,chat:"right",model:"m",defaults:prefs)
+        XCTAssertEqual(resolved("right"),.automatic)
+        options.supported = [.high,.low]
+        XCTAssertEqual(resolved("left"),.automatic)
+        XCTAssertEqual(options.choices,[.automatic,.low,.high])
+        ConversationEffort.remove(chat:"left",defaults:prefs)
+        XCTAssertEqual(resolved("left"),.high)
+        XCTAssertEqual(resolved("right"),.automatic)
+    }
+
     func testCompleteListWithPerEndpointCacheAndFallbacks() throws {
         let suite = "Catalog-" + UUID().uuidString
         let prefs = try XCTUnwrap(UserDefaults(suiteName:suite))

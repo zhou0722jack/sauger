@@ -31,7 +31,7 @@ struct BotRunsView: View {
             } header: { Text(bot.name) } footer: {
                 Text("先创建任务组，再添加任务并勾选前置任务。彼此独立的任务可同时运行，前置任务全部成功后才会执行下一步。")
             }
-            NavigationLink("决策与审批") { BotGatesView(bot:bot,session:session) }
+            NavigationLink("任务决策") { BotGatesView(bot:bot,session:session) }
             NavigationLink("重试与清理") { BotRetriesView(bot:bot,session:session) }
         }
         .navigationTitle("任务编排").navigationBarTitleDisplayMode(.inline)
@@ -84,7 +84,6 @@ private struct RunDetailPage: View {
     @ObservedObject var session: Session
     @State var run: BotRun
     @State private var adding = false
-    @State private var confirm = false
     @State private var issue = ""
 
     var body: some View {
@@ -95,7 +94,7 @@ private struct RunDetailPage: View {
                 if !issue.isEmpty { Text(issue).foregroundStyle(.red) }
                 Button("添加任务",systemImage:"plus") { adding = true }
                     .disabled(session.busy).accessibilityIdentifier("bot-job-add")
-                Button("运行任务组",systemImage:"play.fill") { confirm = true }
+                Button("运行任务组",systemImage:"play.fill") { startRun() }
                     .disabled(!bot.enabled || session.busy || run.ready.isEmpty ||
                               run.jobs.contains { $0.activeDispatchID != nil })
                     .accessibilityIdentifier("bot-run-start")
@@ -132,21 +131,17 @@ private struct RunDetailPage: View {
         .refreshable { refresh() }
         .onChange(of:session.busy) { _,busy in if !busy { refresh() } }
         .sheet(isPresented:$adding,onDismiss:refresh) { JobComposer(run:run) }
-        .alert("运行任务组？",isPresented:$confirm) {
-            Button("取消",role:.cancel) {}
-            Button("确认运行") {
-                do {
-                    guard try BotRuns().load(run.id) == run else {
-                        refresh()
-                        issue = "任务组有变化，请核对后再次确认。"
-                        return
-                    }
-                    session.startRun(run.id,bot:bot)
-                } catch { issue = error.localizedDescription }
+    }
+
+    private func startRun() {
+        do {
+            guard try BotRuns().load(run.id) == run else {
+                refresh()
+                issue = "任务组有变化，已刷新。"
+                return
             }
-        } message: {
-            Text("将使用 \(bot.name) 在 \(session.folder?.lastPathComponent ?? "当前项目") 运行 \(run.ready.count) 个就绪任务及随后解锁的任务。每次调用模型都可能产生费用。")
-        }
+            session.startRun(run.id,bot:bot)
+        } catch { issue = error.localizedDescription }
     }
 
     @ViewBuilder private func jobDetails(_ job: BotJob) -> some View {

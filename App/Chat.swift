@@ -5,14 +5,35 @@ struct ChatHeader: View {
     @EnvironmentObject var app: Session
     let sidebar: () -> Void
     let sidebarVisible: Bool
-    @State private var clear = false
+    let tabCount: Int
+    let trayVisible: Bool
+    let toggleTray: () -> Void
     @State private var panel = false
     @State private var terminal = false
-    @State private var runner = false
-    @State private var editor = false
-    @State private var undo = false
-    @State private var agentSettings = false
-    @State private var usage = false
+    @State private var showPalette = false
+    @State private var pendingPalette: PendingPaletteAction?
+    @State private var paletteTask: Task<Void, Never>?
+
+    private struct PendingPaletteAction {
+        let action: ChatPaletteAction
+        let url: URL?
+    }
+
+    private var canOpenSplitChat: Bool {
+        app.folder != nil && app.currentID != nil && !app.busy && app.splitSession == nil
+    }
+
+    private var canOpenTerminal: Bool {
+        !app.busy && app.folder != nil
+    }
+
+    private var canOpenBrowser: Bool {
+        #if canImport(WebKit) && os(iOS)
+        return true
+        #else
+        return false
+        #endif
+    }
 
     var body: some View {
         ZStack {
@@ -23,22 +44,14 @@ struct ChatHeader: View {
                 }.accessibilityLabel("切换会话列表").accessibilityIdentifier("open-sessions")
                 Spacer()
                 actions
-                Menu {
-                    Button("新建会话",systemImage:"plus") { app.newChat() }
-                        .disabled(app.busy || app.folder == nil)
-                    Divider()
-                    ForEach(app.conversations) { item in
-                        Button { app.switchChat(item.id) } label: {
-                            if item.id == app.currentID { Label(item.title,systemImage:"checkmark") }
-                            else { Text(item.title) }
-                        }.disabled(app.busy)
-                    }
-                } label: {
-                    Text("\(app.conversations.count)").font(.system(size:11,weight:.bold)).monospacedDigit()
+                Button(action:toggleTray) {
+                    Text("\(tabCount)").font(.system(size:11,weight:.bold)).monospacedDigit()
                         .padding(.horizontal,4).frame(minWidth:20,minHeight:20)
                         .overlay(RoundedRectangle(cornerRadius:4).stroke(Color.primary,lineWidth:1.8))
-                        .frame(minWidth:38,minHeight:44)
-                }.accessibilityLabel("切换会话，共 \(app.conversations.count) 个")
+                        .frame(minWidth:35,minHeight:35)
+                        .background(trayVisible ? Color(white:0.915) : .clear,in:RoundedRectangle(cornerRadius:11))
+                        .frame(minWidth:40,minHeight:44)
+                }.accessibilityLabel("工作区，共 \(tabCount) 个标签页").accessibilityIdentifier("workspace-tray")
             }
             Button { panel = true } label: {
                 VStack(spacing:2) {
@@ -55,58 +68,100 @@ struct ChatHeader: View {
         }.frame(height:48).padding(.horizontal,3).buttonStyle(.plain)
         .sheet(isPresented:$panel) { Inspector().presentationDragIndicator(.visible) }
         .sheet(isPresented:$terminal) { if let f = app.folder { Console(folder:f,author:app.author) } }
-        .sheet(isPresented:$runner) { if let f = app.folder { ProjectRunner(folder:f) } }
-        .fullScreenCover(isPresented:$editor,onDismiss:{ app.changes = "" }) {
-            if let f = app.folder { ProjectEditor(root:f) }
+        .onChange(of:showPalette) { _,shown in
+            if !shown, pendingPalette != nil {
+                paletteTask?.cancel()
+                paletteTask = Task { @MainActor in
+                    try? await Task.sleep(for:.milliseconds(360))
+                    guard !Task.isCancelled, !showPalette else { return }
+                    performPendingPalette()
+                }
+            }
         }
-        .sheet(isPresented:$agentSettings) { AgentSettings(session:app) }
-        .sheet(isPresented:$undo) { TurnUndoView(session:app) }
-        .sheet(isPresented:$usage) { UsageView(session:app) }
-        .alert("清空当前会话？",isPresented:$clear) {
-            Button("取消",role:.cancel) {}
-            Button("清空",role:.destructive) { app.clear() }
+        .onChange(of:app.showControls) { _,shown in
+            if shown { showPalette = false; pendingPalette = nil; paletteTask?.cancel(); paletteTask = nil }
+        }
+        .onChange(of:app.showBots) { _,shown in
+            if shown { showPalette = false; pendingPalette = nil; paletteTask?.cancel(); paletteTask = nil }
+        }
+        .onDisappear {
+            paletteTask?.cancel()
+            paletteTask = nil
+            pendingPalette = nil
         }
     }
 
     private var actions: some View {
-        Menu {
-                Button("Bot 中心",systemImage:"person.2") {
-                    app.focusedBotID = app.currentBot?.id
-                    app.showBots = true
-                }.disabled(app.busy)
-                Button("会话设置与权限",systemImage:"slider.horizontal.3") { app.showControls = true }
-                    .accessibilityIdentifier("chat-controls")
-                Toggle("任务完成后自动复核（额外调用模型）",isOn:Binding(
-                    get:{ app.autoReview },set:{ app.setAutoReview($0) }))
-                    .disabled(app.busy || app.currentID == nil)
-                Toggle("允许主代理审批本项目的子代理合并",isOn:$app.coordinatorApproval)
-                    .disabled(app.busy || app.currentID == nil || !app.allowsFullAccess)
-                Button("协作与变更",systemImage:"sidebar.right") { panel = true }
-                Button("项目",systemImage:"folder") { app.tab = 1 }
-                Button("设置",systemImage:"gearshape") { app.tab = 3 }
-                Button("项目文件与编辑器",systemImage:"doc.text") { editor = true }.disabled(app.busy || app.folder == nil)
-                Button("撤销 AI 修改",systemImage:"arrow.uturn.backward") { undo = true }.disabled(app.busy || app.currentID == nil)
-                Button("Agent 工具与记忆",systemImage:"slider.horizontal.3") { agentSettings = true }.disabled(app.busy)
-                Button("用量与费用",systemImage:"chart.bar") { usage = true }
-                Button("项目终端",systemImage:"terminal") { terminal = true }.disabled(app.busy || app.folder == nil)
-                Button("运行与测试",systemImage:"play") { runner = true }.disabled(app.busy || app.folder == nil)
-                Button("准备修复云构建",systemImage:"hammer") {
-                    app.draft = "检查当前项目 origin 和当前分支的 GitHub Actions 构建。核实失败运行的提交与本地 HEAD 一致，读取失败日志，修复并测试。只暂存与本任务有关的文件，确认后提交和推送，按新提交追踪构建。最多修复两次，结果不明时不要重复触发。成功后给出产物链接。"
-                }.disabled(app.busy || app.folder == nil || !app.draft.isEmpty || !app.attachments.isEmpty)
-                Button("查看变更",systemImage:"arrow.triangle.branch") { app.tab = 2 }
-                Divider()
-                Button("清空当前会话",systemImage:"trash",role:.destructive) { clear = true }.disabled(app.busy || app.entries.isEmpty)
-            } label: { Image(systemName:"ellipsis").frame(width:34,height:42) }
-                .accessibilityLabel("会话操作").accessibilityIdentifier("chat-actions")
+        Button {
+            guard !terminal, !panel, !app.showControls, !app.showBots else { return }
+            paletteTask?.cancel()
+            paletteTask = nil
+            pendingPalette = nil
+            showPalette = true
+        } label: {
+            Image(systemName:"ellipsis").frame(width:34,height:42)
+        }
+        .accessibilityLabel("会话操作").accessibilityIdentifier("chat-actions")
+        .popover(isPresented:$showPalette,attachmentAnchor:.rect(.bounds),arrowEdge:.top) {
+            ChatActionPalette(
+                canNewChat:canOpenSplitChat,
+                canOpenTerminal:canOpenTerminal,
+                canOpenBrowser:canOpenBrowser
+            ) { action, url in
+                pendingPalette = PendingPaletteAction(action:action,url:url)
+                showPalette = false
+            }
+            .presentationCompactAdaptation(.popover)
+            .presentationCornerRadius(16)
+            .presentationBackground(ChatActionPalette.background)
+            .onDisappear { flushPendingPaletteAfterDismiss() }
+        }
+    }
+
+    private func flushPendingPaletteAfterDismiss() {
+        guard pendingPalette != nil else { return }
+        paletteTask?.cancel()
+        paletteTask = Task { @MainActor in
+            try? await Task.sleep(for:.milliseconds(120))
+            guard !Task.isCancelled, !showPalette else { return }
+            performPendingPalette()
+        }
+    }
+
+    private func performPendingPalette() {
+        guard let next = pendingPalette else { return }
+        pendingPalette = nil
+        paletteTask = nil
+        switch next.action {
+        case .newChat:
+            guard canOpenSplitChat else { return }
+            app.openSplitChat()
+        case .terminal:
+            guard canOpenTerminal, !terminal, !panel, !app.showControls, !app.showBots else { return }
+            terminal = true
+        case .browser:
+            #if canImport(WebKit) && os(iOS)
+            let browser = app.openBrowser()
+            if let url = next.url {
+                do { try browser.navigate(url) }
+                catch { app.error = error.localizedDescription }
+            }
+            #endif
+        }
     }
 }
 
 struct Chat: View {
     @EnvironmentObject var app: Session
     @State private var showingReports = false
+    @State private var paneWidth: CGFloat = 0
     @StateObject private var voice = DictationInput()
     @Environment(\.scenePhase) private var phase
     @FocusState private var typing: Bool
+
+    private var compact: Bool {
+        paneWidth > 0 && paneWidth < 310
+    }
 
     var body: some View {
         VStack(spacing:0) {
@@ -114,14 +169,26 @@ struct Chat: View {
                 VStack(alignment:.leading,spacing:6) {
                     Text(recovery.reason.title + " · 已保存 \(recovery.checkpoints) 组工具结果").font(.subheadline.bold())
                     Text(recovery.prompt).font(.caption).lineLimit(2)
-                    HStack {
-                        Button("准备继续") { app.prepareResume(); typing = true }
-                            .accessibilityIdentifier("prepare-resume")
-                        Spacer()
-                        Text("核对后发送，附件需重选").font(.caption2).foregroundStyle(muted)
-                        Button("忽略") { app.dismissResume() }
+                    ViewThatFits(in:.horizontal) {
+                        HStack {
+                            Button("准备继续") { app.prepareResume(); typing = true }
+                                .accessibilityIdentifier("prepare-resume")
+                            Spacer()
+                            Text("核对后发送，附件需重选").font(.caption2).foregroundStyle(muted)
+                            Button("忽略") { app.dismissResume() }
+                        }
+                        VStack(alignment:.leading,spacing:4) {
+                            Text("核对后发送，附件需重选").font(.caption2).foregroundStyle(muted)
+                            HStack {
+                                Button("准备继续") { app.prepareResume(); typing = true }
+                                    .accessibilityIdentifier("prepare-resume")
+                                Spacer()
+                                Button("忽略") { app.dismissResume() }
+                            }
+                        }
                     }
-                }.padding(12).background(surface,in:RoundedRectangle(cornerRadius:12)).padding(.horizontal)
+                }.padding(compact ? 10 : 12).background(surface,in:RoundedRectangle(cornerRadius:12))
+                    .padding(.horizontal,compact ? 8 : 15)
             }
             if app.entries.isEmpty {
                 GeometryReader { area in
@@ -140,10 +207,10 @@ struct Chat: View {
                 } label: {
                     HStack {
                         ForEach(app.workers) { worker in WorkerBadge(role:worker.role) }
-                        Text("协作进度 \(app.workers.filter { $0.phase != .running }.count)/\(app.workers.count)")
+                        Text("协作进度 \(app.workers.filter { $0.phase != .running }.count)/\(app.workers.count)").lineLimit(1)
                         Spacer()
                         Image(systemName:"chevron.right")
-                    }.font(.caption).padding(.horizontal,20)
+                    }.font(.caption).padding(.horizontal,compact ? 10 : 20)
                 }.buttonStyle(.plain)
             }
             if !app.agentStates.isEmpty {
@@ -157,6 +224,15 @@ struct Chat: View {
                 }.frame(height:40)
             }
             composer
+        }
+        .background {
+            GeometryReader { proxy in
+                Color.clear
+                    .preference(key:ChatWidthKey.self,value:proxy.size.width)
+            }
+        }
+        .onPreferenceChange(ChatWidthKey.self) { width in
+            if abs(paneWidth - width) > 0.5 { paneWidth = width }
         }
         .sheet(isPresented:$showingReports) { Inspector().presentationDragIndicator(.visible) }
         .sheet(isPresented:$app.showControls) { ConversationControls() }
@@ -178,7 +254,7 @@ struct Chat: View {
                 Text(app.folder?.lastPathComponent ?? "Sauger").lineLimit(1)
             }.font(.callout.weight(.medium)).foregroundStyle(muted)
             Text(app.folder == nil ? "选择工作项目" : "今天想做什么？")
-                .font(.system(size:29,weight:.semibold)).accessibilityIdentifier("chat-welcome")
+                .font(.system(size:compact ? 22 : 29,weight:.semibold)).accessibilityIdentifier("chat-welcome")
             if app.folder == nil {
                 Button("打开项目",systemImage:"folder") { app.tab = 1 }.buttonStyle(.bordered)
             } else {
@@ -196,18 +272,12 @@ struct Chat: View {
                     Divider()
                 }
             }
-        }.padding(26)
+        }.padding(compact ? 16 : 26)
     }
 
     private var composer: some View {
         let empty = app.attachments.isEmpty && app.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
         return VStack(alignment:.leading,spacing:2) {
-            if app.fullAccess {
-                Button { app.showControls = true } label: {
-                    Label("完全访问权限已开启",systemImage:"lock.open.fill")
-                        .font(.caption).foregroundStyle(.orange)
-                }.padding(.leading,11).padding(.top,5)
-            }
             if !app.attachments.isEmpty {
                 AttachedFiles(attachments:$app.attachments).disabled(app.busy)
                     .padding(.horizontal,7).padding(.top,5)
@@ -218,62 +288,103 @@ struct Chat: View {
                 .padding(.horizontal,10).padding(.top,10).padding(.bottom,6)
                 .accessibilityIdentifier("chat-input")
                 .disabled(voice.listening)
-            HStack(spacing:3) {
-                AttachmentPicker(attachments:$app.attachments,settings:{ app.showControls = true })
-                    .id(app.currentID)
-                ComposerModels().frame(maxWidth:300,alignment:.leading)
-                Spacer(minLength:1)
-                Button {
-                    if voice.listening { voice.stop() }
-                    else {
-                        typing = false
-                        let initial = app.draft
-                        let thread = app.currentID
-                        voice.start { result in
-                            guard app.currentID == thread else { return }
-                            app.draft = initial + result
-                        }
-                    }
-                } label: {
-                    Image(systemName:voice.listening ? "waveform" : "mic")
-                        .font(.system(size:16,weight:.medium))
-                        .foregroundStyle(voice.listening ? Color.red : Color(white:0.18))
-                        .frame(width:34,height:34).background(surface,in:Circle()).frame(width:37,height:42)
-                }.accessibilityLabel(voice.listening ? "结束听写" : "语音输入")
-                Button {
-                    voice.stop()
-                    if app.busy { app.stop() }
-                    else if app.folder == nil { app.tab = 1 }
-                    else { typing = false; app.send() }
-                } label: {
-                    Image(systemName:app.busy ? "stop.fill" : "arrow.up")
-                        .font(.system(size:app.busy ? 12 : 17,weight:.semibold))
-                        .foregroundStyle(app.busy ? Color.black : empty ? muted : Color.white)
-                        .frame(width:34,height:34)
-                        .background(app.busy || empty ? surface : Color(white:0.09),in:Circle())
-                        .frame(width:39,height:42)
-                }.accessibilityLabel(app.busy ? "停止" : "发送")
-                    .disabled(!app.busy && empty)
-                    .keyboardShortcut(.return,modifiers:.command)
-            }.buttonStyle(.plain)
+            if compact {
+                VStack(alignment:.leading,spacing:2) {
+                    ComposerModels()
+                        .frame(maxWidth:.infinity,alignment:.leading)
+                        .padding(.horizontal,6)
+                    HStack(spacing:3) {
+                        AttachmentPicker(attachments:$app.attachments,settings:{ app.showControls = true })
+                            .id(app.currentID)
+                        Spacer(minLength:2)
+                        voiceButton(compact:true)
+                        sendButton(empty:empty,compact:true)
+                    }.buttonStyle(.plain)
+                }
+            } else {
+                HStack(spacing:3) {
+                    AttachmentPicker(attachments:$app.attachments,settings:{ app.showControls = true })
+                        .id(app.currentID)
+                    ComposerModels()
+                        .frame(maxWidth:300,alignment:.leading)
+                        .layoutPriority(-1)
+                    Spacer(minLength:1)
+                    voiceButton(compact:false)
+                    sendButton(empty:empty,compact:false)
+                }.buttonStyle(.plain)
+            }
         }.padding(.horizontal,4).padding(.top,3).padding(.bottom,4)
             .background(Color.white,in:RoundedRectangle(cornerRadius:24,style:.continuous))
             .overlay(RoundedRectangle(cornerRadius:24,style:.continuous)
                 .stroke(Color.black.opacity(typing ? 0.19 : 0.105),lineWidth:1))
-            .padding(.horizontal,15).padding(.bottom,9).padding(.top,9)
+            .padding(.horizontal,compact ? 8 : 15).padding(.bottom,9).padding(.top,9)
+    }
+
+    private func voiceButton(compact: Bool) -> some View {
+        Button {
+            if voice.listening { voice.stop() }
+            else {
+                typing = false
+                let initial = app.draft
+                let thread = app.currentID
+                voice.start { result in
+                    guard app.currentID == thread else { return }
+                    app.draft = initial + result
+                }
+            }
+        } label: {
+            Image(systemName:voice.listening ? "waveform" : "mic")
+                .font(.system(size:compact ? 15 : 16,weight:.medium))
+                .foregroundStyle(voice.listening ? Color.red : Color(white:0.18))
+                .frame(width:compact ? 32 : 34,height:compact ? 32 : 34).background(surface,in:Circle())
+                .frame(width:compact ? 34 : 37,height:compact ? 40 : 42)
+        }.accessibilityLabel(voice.listening ? "结束听写" : "语音输入")
+    }
+
+    private func sendButton(empty: Bool, compact: Bool) -> some View {
+        Button {
+            voice.stop()
+            if app.busy { app.stop() }
+            else if app.folder == nil { app.tab = 1 }
+            else { typing = false; app.send() }
+        } label: {
+            Image(systemName:app.busy ? "stop.fill" : "arrow.up")
+                .font(.system(size:app.busy ? 12 : (compact ? 16 : 17),weight:.semibold))
+                .foregroundStyle(app.busy ? Color.black : empty ? muted : Color.white)
+                .frame(width:compact ? 32 : 34,height:compact ? 32 : 34)
+                .background(app.busy || empty ? surface : Color(white:0.09),in:Circle())
+                .frame(width:compact ? 36 : 39,height:compact ? 40 : 42)
+        }.accessibilityLabel(app.busy ? "停止" : "发送")
+            .disabled(!app.busy && empty)
+            .keyboardShortcut(typing ? KeyboardShortcut(.return,modifiers:.command) : nil)
+    }
+}
+
+private struct ChatWidthKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 { value = next }
     }
 }
 
 private struct ConversationControls: View {
     @EnvironmentObject var app: Session
     @Environment(\.dismiss) private var dismiss
-    @State private var profiles = false
+    @State private var activeSheet: ControlSheet?
+    @State private var clear = false
     @AppStorage("showSummary") private var showSummary = true
+
+    private enum ControlSheet: String, Identifiable {
+        case profiles, undo
+        var id: String { rawValue }
+    }
+
     var body: some View {
         NavigationStack {
             Form {
                 Section {
-                    Button { profiles = true } label: {
+                    Button { activeSheet = .profiles } label: {
                         LabeledContent("中转站与模型",value:app.activeModel.isEmpty ? "连接模型" : app.activeModel)
                     }.disabled(app.busy).accessibilityIdentifier("switch-relay")
                     if !app.model.isEmpty { ContextBar().buttonStyle(.borderless) }
@@ -288,21 +399,42 @@ private struct ConversationControls: View {
                         }
                     }
                 }
+                Section("会话操作") {
+                    Toggle("任务完成后自动复核（额外调用模型）",isOn:Binding(
+                        get:{ app.autoReview },set:{ app.setAutoReview($0) }))
+                        .disabled(app.busy || app.currentID == nil)
+                        .accessibilityIdentifier("auto-review-toggle")
+                    Button("撤销 AI 修改",systemImage:"arrow.uturn.backward") { activeSheet = .undo }
+                        .disabled(app.busy || app.currentID == nil)
+                        .accessibilityIdentifier("undo-ai-changes")
+                    Button("准备修复云构建",systemImage:"hammer") {
+                        app.draft = "检查当前项目 origin 和当前分支的 GitHub Actions 构建。核实失败运行的提交与本地 HEAD 一致，读取失败日志，修复并测试。只暂存与本任务有关的文件，核对差异后提交和推送，按新提交追踪构建。最多修复两次，结果不明时不要重复触发。成功后给出产物链接。"
+                        dismiss()
+                    }.disabled(app.busy || app.folder == nil || !app.draft.isEmpty || !app.attachments.isEmpty)
+                    Button("清空当前会话",systemImage:"trash",role:.destructive) { clear = true }
+                        .disabled(app.busy || app.entries.isEmpty)
+                        .accessibilityIdentifier("clear-chat")
+                }
                 Section {
-                    Toggle(isOn:$app.fullAccess) {
-                        Label("完全访问权限",systemImage:app.fullAccess ? "lock.open.fill" : "lock.fill")
-                    }.tint(.orange).disabled(app.folder == nil || !app.allowsFullAccess).accessibilityIdentifier("full-access")
+                    Label("完全访问 · 自动执行",systemImage:"lock.open.fill")
+                        .foregroundStyle(.orange).accessibilityIdentifier("automatic-approval-note")
                 } footer: {
-                    if app.fullAccess {
-                        Text("自动改删文件、执行命令、提交全部暂存内容，并将图片和工具结果发送给模型。")
-                            .accessibilityIdentifier("automatic-approval-note").foregroundStyle(.orange)
-                    }
+                    Text("所有会话和 Bot 均可自动改删文件、运行命令、跨项目派发任务和调用已启用的服务。项目内容可能发送给模型或外部服务，操作可能产生费用。")
                 }
             }.navigationTitle("会话设置").navigationBarTitleDisplayMode(.inline)
                 .toolbar { Button("完成") { dismiss() }.accessibilityIdentifier("controls-done") }
-                .sheet(isPresented:$profiles) { RelayProfileView(session:app) }
+                .sheet(item:$activeSheet) { sheet in
+                    switch sheet {
+                    case .profiles: RelayProfileView(session:app)
+                    case .undo: TurnUndoView(session:app)
+                    }
+                }
+                .alert("清空当前会话？",isPresented:$clear) {
+                    Button("取消",role:.cancel) {}
+                    Button("清空",role:.destructive) { app.clear(); dismiss() }
+                }
                 .onChange(of:app.tab) { _,_ in dismiss() }
-                .onChange(of:app.busy) { _,busy in if busy { dismiss() } }
+                .onChange(of:app.busy) { _,busy in if busy && activeSheet == nil { dismiss() } }
         }
     }
 }
