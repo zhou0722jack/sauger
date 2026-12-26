@@ -711,6 +711,7 @@ final class Session: ObservableObject {
                 })
                 let agent = Agent(connection:config,relay:relay,showSummary:UserDefaults.standard.object(forKey:"showSummary") as? Bool ?? true)
                 let runtime = try bot.map { try BotRuntime(bot:$0,agent:agent,root:folder) }
+                if let runtime, !runtime.policy.autoApprove { fullAccess = false }
                 tools.features = try TurnTools(agent:agent,tools:tools,autonomous:count == 4,botRuntime:runtime) {
                     try await MainActor.run {
                         guard try GitHubAccount.login() != nil else { return "" }
@@ -813,7 +814,7 @@ extension Session {
     private func botConnection(_ bot:BotIdentity) throws -> Connection {
         guard bot.enabled, try BotStore.shared.bots().contains(bot) else { throw Failure("Bot 未启用或配置过期") }
         let address = try Connection.resolve(endpoint)
-        let selected = bot.model.isEmpty ? model : bot.model
+        let selected = bot.model.isEmpty ? activeModel : bot.model
         var settings = ModelOptions.load(address,selected)
         if bot.effort != .automatic && settings.choices.contains(bot.effort) { settings.effort = bot.effort }
         return try Connection(endpoint,model:selected,key:Vault.read(address),customPatch:customPatch,options:settings)

@@ -133,6 +133,7 @@ struct LocalTools {
     func run(_ name: String, _ args: Object) async throws -> Any {
         if let runtime = features?.botRuntime {
             try runtime.validate()
+            guard runtime.permits(name) else { throw Failure("此 Bot 没有操作权限") }
             if name.hasPrefix("github_") || name.hasPrefix("actions_") || name.hasPrefix("mcp_") ||
                 name == "web_search" || name == "read_webpage" {
                 try BotConnectors.authorize(name,args,botID:runtime.bot.id,store:runtime.store)

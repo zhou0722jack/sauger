@@ -36,6 +36,16 @@ struct BotRuntime {
         }
     }
 
+    func permits(_ name:String) -> Bool {
+        if !policy.canDelegate && (AgentPool.names.contains(name) || (BotOrchestration.names.contains(name) && !BotOrchestration.readOnlyNames.contains(name))) { return false }
+        if !policy.canWrite {
+            return LocalTools.workerTools.contains(name) || BotOrchestration.readOnlyNames.contains(name)
+                || ["bot_directory","bot_inbox","bot_read_mail","gate_list","request_user_input",
+                    "send_message_to_user_async","environment_info","update_plan"].contains(name)
+        }
+        return true
+    }
+
     func filter(_ specs:[Object]) throws -> [Object] {
         try validate()
         var all = specs
@@ -43,13 +53,7 @@ struct BotRuntime {
         let filtered = try BotConnectors.filter(all,botID:bot.id,store:store)
         return filtered.filter { spec in
             guard let name = spec["name"] as? String else { return false }
-            if !policy.canDelegate && (AgentPool.names.contains(name) || (BotOrchestration.names.contains(name) && !BotOrchestration.readOnlyNames.contains(name))) { return false }
-            if !policy.canWrite {
-                return LocalTools.workerTools.contains(name) || BotOrchestration.readOnlyNames.contains(name)
-                    || ["bot_directory","bot_inbox","bot_read_mail","gate_list","request_user_input",
-                        "send_message_to_user_async","environment_info","update_plan"].contains(name)
-            }
-            return true
+            return permits(name)
         }
     }
 
@@ -76,8 +80,12 @@ struct BotRuntime {
 
     func worker(_ request:AgentPool.Request,parent:LocalTools) async throws -> [Object] {
         try validate()
-        guard policy.canDelegate, !request.writable || policy.child(requestedWrite:true).canWrite else {
+        guard parent.workspace.root.lastPathComponent == project, policy.canDelegate, !request.writable || policy.child(requestedWrite:true).canWrite else {
             throw Failure("当前 Bot 没有委托此任务的权限")
+        }
+        if let model = request.model, model != agent.connection.model {
+            let memory = try ProjectMemory(root:parent.workspace.root,endpoint:agent.connection.endpoint)
+            guard try memory.load().allowedModels.contains(model) else { throw Failure("子代理模型未授权") }
         }
         let record = try workers.begin(request,model:agent.connection.model)
         parent.emit(.agent(request.taskName,"running",request.message))
