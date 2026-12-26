@@ -89,7 +89,7 @@ extension Agent {
         let ws = try copy.map { try Workspace($0.root) } ?? parent.workspace
         let child = LocalTools(workspace:ws,shell:Shell(root:ws.root,enabled:request.writable),
             review:{ _ in nil },emit:{ event in
-                if case .tool(let name,_) = event { parent.emit(.agent(request.taskName,"running",name)) }
+                if case .tool(let name,_,_) = event { parent.emit(.agent(request.taskName,"running",name)) }
             },fullAccess:{ request.writable },readOnly:!request.writable,isolated:request.writable)
         let mode = request.writable
             ? "You have a fresh isolated text copy. Edit only assigned paths with apply_patch. Use simple local run/test commands. The lead reviews your diff before merge. Re-read current files on every follow-up."
@@ -109,7 +109,7 @@ extension Agent {
             try Task.checkCancellation()
             try copy.merge(plan)
             note = "已合并 " + plan.paths.joined(separator:"、")
-            parent.emit(.tool("合并 · " + request.taskName,note))
+            parent.emit(.activity(Entry("合并 · " + request.taskName,note,files:plan.summaries,kind:.activity)))
         }
         if var last = history.popLast() {
             var content = last["content"] as? [Object] ?? []

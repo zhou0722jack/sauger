@@ -87,8 +87,10 @@ struct Review: Identifiable {
 
 enum Activity {
     case thinking(Bool)
-    case summary(String,Int?)
-    case runningCommand(String)
+    case summaryPreview(String)
+    case summary(String,Int?,Int?)
+    case activity(Entry)
+    case runningTool(String,String?)
     case patchSummary([PatchSummary])
     case agent(String,String,String)
     case worker(WorkerUpdate)
@@ -97,7 +99,7 @@ enum Activity {
     case usage(TokenUsage)
     case delta(String)
     case message(String)
-    case tool(String, String)
+    case tool(String,String,failed:Bool)
     case plan(String)
 }
 
@@ -176,7 +178,6 @@ struct LocalTools {
             let relative = args["workdir"] as? String ?? "."
             let cwd = try workspace.url(relative)
             try await ask("运行内置命令 · \(relative)",str("cmd") + "\n\n程序可读当前目录文本，文件和 Git 操作可能修改项目。curl 和安装依赖会联网，工具输出将发往中转站。")
-            emit(.runningCommand(String(str("cmd").prefix(4096))))
             let result = try await shell.start(str("cmd"),cwd:cwd,tty:args["tty"] as? Bool ?? false,wait:wait) { diff in
                 await approve(diff.hasPrefix("程序写入") ? "将程序输出写入项目？" :
                               diff.hasPrefix("本地 Git 操作") ? "确认本地 Git 操作" : "确认提交全部已暂存更改",diff)

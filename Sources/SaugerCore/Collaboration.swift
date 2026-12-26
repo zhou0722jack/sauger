@@ -51,7 +51,7 @@ extension Agent {
                 group.addTask {
                     let worker = LocalTools(workspace:tools.workspace,shell:Shell(enabled:false),
                         review:{ _ in nil },emit:{ event in
-                            if case .tool(let name,_) = event {
+                            if case .tool(let name,_,_) = event {
                                 tools.emit(.worker(WorkerUpdate(role:role,phase:.running,text:"已调用 " + name)))
                             }
                         },readOnly:true)

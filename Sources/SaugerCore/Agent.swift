@@ -2,9 +2,15 @@ import Foundation
 
 extension Array where Element == Object {
     var reply: String {
-        filter { $0["type"] as? String != "reasoning" }
+        filter { ($0["type"] as? String ?? "message") == "message" }
             .flatMap { $0["content"] as? [Object] ?? [] }
-            .compactMap { $0["text"] as? String ?? $0["refusal"] as? String }
+            .compactMap { part -> String? in
+                switch part["type"] as? String {
+                case "output_text", "text": return part["text"] as? String
+                case "refusal": return part["refusal"] as? String
+                default: return nil
+                }
+            }
             .joined(separator: "\n")
     }
 }
@@ -117,6 +123,7 @@ struct Agent {
             let items = try ChatAttachment.requestItems(input,prompt:prompt,files:attachments)
             let summaries = showSummary && !tools.readOnly && !tools.isolated
             let trace = summaries ? ResponseSummary { tools.emit(.thinking($0)) } : nil
+            trace?.preview = { tools.emit(.summaryPreview($0)) }
             let req = try connection.request(input:items,tools:specs,context:runtimeContext,reasoningSummary:requestSummary)
             let output: [Object]
             do {
@@ -129,13 +136,18 @@ struct Agent {
                 try Task.checkCancellation()
                 requestSummary = false
                 let fallback = try connection.request(input:items,tools:specs,context:runtimeContext)
-                output = try await relay.send(fallback) { tools.emit(.delta($0)) }
+                output = try await ResponseSummary.$current.withValue(trace) {
+                    try await relay.send(fallback) { tools.emit(.delta($0)) }
+                }
             }
             try Task.checkCancellation()
-            if let summary = trace?.finish(output) { tools.emit(.summary(summary.text,summary.seconds)) }
+            if let summary = trace?.finish(output) {
+                tools.emit(.summary(summary.text,summary.seconds,summary.tokens))
+            }
             input += output
             let calls = output.filter { ["function_call","custom_tool_call"].contains($0["type"] as? String ?? "") }
             if calls.isEmpty, needsReports, let pool = advanced?.pool {
+                tools.emit(.runningTool("wait_agent",nil))
                 let reports = try await pool.run("wait_agent",["timeout_ms":120000])
                 needsReports = await pool.hasPending
                 // Record an actual host-initiated wait, pairing the result on all three protocols.
@@ -144,7 +156,7 @@ struct Agent {
                 input.append(["type":"function_call","name":"wait_agent","call_id":id,"arguments":"{\"timeout_ms\":120000}"])
                 input.append(["type":"function_call_output","call_id":id,"output":reports])
                 tools.emit(.checkpoint(input))
-                tools.emit(.tool("wait_agent",reports))
+                tools.emit(.tool("wait_agent",reports,failed:false))
                 continue
             }
             if !output.reply.isEmpty { tools.emit(.message(output.reply)) }
@@ -164,6 +176,8 @@ struct Agent {
                 let name = call["name"] as? String ?? ""
                 let custom = call["type"] as? String == "custom_tool_call"
                 var result: Any
+                var failed = false
+                var display: String?
                 do {
                     guard let spec = specs.first(where: { $0["name"] as? String == name }),
                           (spec["type"] as? String == "custom") == custom else { throw Failure("未知工具或格式不匹配") }
@@ -174,19 +188,23 @@ struct Agent {
                         args = try object(call["arguments"] as? String ?? "")
                         try Tools.validate(args, against:spec)
                     }
+                    tools.emit(.runningTool(name,name == "exec_command" ? args["cmd"] as? String : nil))
                     result = try await tools.run(name,args)
                     if ["spawn_agent","send_message","followup_task"].contains(name) { needsReports = true }
                     if name == "wait_agent",args["target"] == nil,let pool = advanced?.pool {
                         needsReports = await pool.hasPending
                     }
                     if let text = result as? String {
+                        // Read the status before the model's output budget can truncate it.
+                        failed = Entry.unsuccessfulResult(name,text)
+                        if name == "exec_command" || name == "write_stdin" { display = text }
                         let maxChars = min(10000, max(1, args["max_output_tokens"] as? Int ?? 8000)) * 3
                         result = text.count > maxChars ? String(text.prefix(maxChars)) + "\n[输出已截断]" : text
                     }
                 } catch is CancellationError { throw CancellationError() }
-                catch { result = "error: " + error.localizedDescription }
+                catch { failed = true; result = "error: " + error.localizedDescription }
                 try Task.checkCancellation()
-                tools.emit(.tool(name, result as? String ?? "已读取图片"))
+                tools.emit(.tool(name,display ?? result as? String ?? "已读取图片",failed:failed))
                 input.append(["type":custom ? "custom_tool_call_output" : "function_call_output",
                               "call_id":id,"output":result])
             }

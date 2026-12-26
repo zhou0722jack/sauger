@@ -94,7 +94,7 @@ final class Session: ObservableObject {
     @Published var workerCount = 0
     @Published var workers = [WorkerUpdate]()
     @Published private(set) var thinkingSince: Date?
-    @Published private(set) var runningCommand: String?
+    @Published private(set) var activityPreview: Entry?
     private var patchSummary = [PatchSummary]()
     @Published private(set) var otherConversations = [String:[Conversation]]()
     @Published private(set) var branches = [String:String]()
@@ -217,6 +217,11 @@ final class Session: ObservableObject {
         if openChat { tab = 0; shelf = false }
     }
 
+    func previewProject() throws -> URL {
+        guard let folder, let store else { throw Failure("请先选择项目") }
+        return try store.open(folder.lastPathComponent)
+    }
+
     private func activeProject() -> URL? {
         guard let folder, let store else { tab = 1; return nil }
         do {
@@ -243,7 +248,8 @@ final class Session: ObservableObject {
         recovery = state?.recovery
         agentStates.removeAll()
         attachments = []
-        runningCommand = nil
+        activityPreview = nil
+        thinkingSince = nil
         patchSummary = []
         workerCount = 0
         workers = []
@@ -515,13 +521,14 @@ final class Session: ObservableObject {
             let labels = ["running":"执行中","completed":"已完成","failed":"失败","queued":"排队中","interrupted":"已中断","stopped":"已关闭"]
             agentStates[name] = labels[status] ?? status
             if ["failed","completed","interrupted"].contains(status) {
-                append(Entry("子代理 · " + name,String(detail.prefix(1600))))
+                let report = (labels[status] ?? status) + "\n" + String(detail.prefix(1600))
+                append(Entry("子代理 · " + name,report,kind:.activity,failure:status == "failed"))
             }
         case .worker(let update):
             if let index = workers.firstIndex(where: { $0.role == update.role }) { workers[index] = update }
             else { workers.append(update) }
             if update.phase != .running {
-                append(Entry("协作 · " + update.role.title,update.text))
+                append(Entry("协作 · " + update.role.title,update.text,kind:.activity,failure:update.phase == .failed))
             }
         case .checkpoint(let complete):
             guard let currentID else { return }
@@ -537,16 +544,25 @@ final class Session: ObservableObject {
         case .message(let text): live = ""; append(Entry("Sauger",text))
         case .thinking(let active):
             thinkingSince = active ? (thinkingSince ?? Date()) : nil
-        case .summary(let text,let duration):
-            append(Entry("思考摘要",text,thinkingSeconds:duration))
-        case .runningCommand(let command): runningCommand = command
+            if active && activityPreview == nil { activityPreview = Entry("思考摘要","",kind:.thinking) }
+            if !active && activityPreview?.text.isEmpty == true { activityPreview = nil }
+        case .summaryPreview(let text):
+            activityPreview = Entry("思考摘要",text,kind:.thinking,id:activityPreview?.id ?? UUID())
+        case .summary(let text,let duration,let tokens):
+            let entry = Entry("思考摘要",text,thinkingSeconds:duration,reasoningTokens:tokens,
+                              kind:.thinking,id:activityPreview?.id ?? UUID())
+            activityPreview = nil
+            append(entry)
+        case .activity(let entry): append(entry)
+        case .runningTool(let name,let command):
+            activityPreview = Entry(name,"处理中…",command:command,kind:.tool)
         case .patchSummary(let files): patchSummary = files
-        case .tool(let name,let detail):
-            let cmd = name == "exec_command" ? runningCommand : nil
+        case .tool(let name,let detail,let failed):
+            let preview = activityPreview
+            activityPreview = nil
             let files = name == "apply_patch" ? patchSummary : []
-            if name == "exec_command" { runningCommand = nil }
             if name == "apply_patch" { patchSummary = [] }
-            append(Entry(name,detail,command:cmd,files:files))
+            append(Entry(name,detail,command:preview?.command,files:files,kind:.tool,failure:failed,id:preview?.id ?? UUID()))
         case .plan(let text): append(Entry("计划",text))
         }
     }
@@ -594,7 +610,7 @@ final class Session: ObservableObject {
         let shell = Shell(root:folder,author:author)
         activeShell = shell
         task = Task {
-            defer { live = ""; thinkingSince = nil; runningCommand = nil; patchSummary = []; task = nil; activeShell = nil }
+            defer { live = ""; thinkingSince = nil; activityPreview = nil; patchSummary = []; task = nil; activeShell = nil }
             if !consent {
                 let details = """
                 \(folder.lastPathComponent) → \(config.endpoint.absoluteString) · \(config.model)
@@ -651,7 +667,9 @@ final class Session: ObservableObject {
                     emit:{ event in events.continuation.yield(event) },
                     fullAccess:{ @MainActor in self.fullAccess && self.turnID == id && self.folder == folder })
                 let transport = Relay { usage in events.continuation.yield(.usage(usage)) }
-                let relay = RetryingTransport(transport,onRetry:{ text in events.continuation.yield(.tool("网络重试",text)) })
+                let relay = RetryingTransport(transport,onRetry:{ text in
+                    events.continuation.yield(.activity(Entry("网络重试",text,kind:.activity)))
+                })
                 let agent = Agent(connection:config,relay:relay,showSummary:UserDefaults.standard.object(forKey:"showSummary") as? Bool ?? true)
                 tools.features = try TurnTools(agent:agent,tools:tools,autonomous:count == 4) {
                     try await MainActor.run {

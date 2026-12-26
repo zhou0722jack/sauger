@@ -34,6 +34,61 @@ private func say(_ text: String) -> [Object] {
 }
 
 final class AgentTests: XCTestCase {
+    func testCommandStatusAndDisplaySurviveTinyModelBudget() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:dir) }
+        let command = "echo example && false"
+        let script = Script([{ _ in
+            [try call("exec_command","cmd",["cmd":command,"max_output_tokens":1])]
+        },{ input in
+            XCTAssertEqual(input.last?["output"] as? String,"exi\n[输出已截断]")
+            return say("结束")
+        }])
+        var entries = [Entry]()
+        var original: String?
+        let tools = LocalTools(workspace:try Workspace(dir),shell:Shell(root:dir),review:{ _ in "" },emit:{ event in
+            switch event {
+            case .runningTool(_,let cmd): original = cmd
+            case .tool(let name,let detail,let failed):
+                entries.append(Entry(name,detail,command:original,kind:.tool,failure:failed))
+            default: break
+            }
+        })
+        let config = try Connection("https://example.org",model:"test",key:"demo")
+        _ = try await Agent(connection:config,relay:script).turn("test",tools:tools)
+        XCTAssertEqual(entries.first?.command,command)
+        XCTAssertTrue(entries.first?.text.contains("example") == true)
+        XCTAssertEqual(entries.first?.failed,true)
+    }
+
+    func testSummaryFallbackAndDisabledDisplay() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true)
+        defer { try? FileManager.default.removeItem(at:dir) }
+        let config = try Connection("https://example.org",model:"test",key:"demo")
+        for enabled in [true,false] {
+            var events = [String]()
+            let script = Script([{ _ in
+                if enabled { throw UnsupportedSummary() }
+                return [["type":"reasoning","summary":[["type":"summary_text","text":"关闭"]]]] + say("完成")
+            },{ _ in
+                ResponseSummary.current?.consume(["type":"response.reasoning_summary_text.delta","delta":"核对"])
+                return say("完成")
+            }])
+            let tools = LocalTools(workspace:try Workspace(dir),shell:Shell(root:dir),review:{ _ in nil },emit:{ event in
+                switch event {
+                case .summaryPreview(let text): events.append("预览" + text)
+                case .summary(let text,_,_): events.append("摘要" + text)
+                case .message(let text): events.append(text)
+                default: break
+                }
+            })
+            _ = try await Agent(connection:config,relay:script,showSummary:enabled).turn("测试",tools:tools)
+            XCTAssertEqual(events,enabled ? ["预览核对","摘要核对","完成"] : ["完成"])
+        }
+    }
+
     func testEditorAttachmentAgentAndUndo() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at:directory) }

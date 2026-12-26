@@ -269,7 +269,7 @@ private struct ConversationControls: View {
                     if !app.model.isEmpty { ContextBar().buttonStyle(.borderless) }
                     Toggle("显示模型思考摘要",isOn:$showSummary).disabled(app.busy)
                         .accessibilityIdentifier("reasoning-summaries")
-                    Text("仅显示服务提供的公开摘要。如果中转站不支持摘要请求，可在这里关闭。")
+                    Text("仅显示服务返回的公开摘要。未提供摘要时，只显示已知的推理用量或计时。两者都没有时不显示思考记录。")
                         .font(.caption).foregroundStyle(muted)
                     TeamMenu().accessibilityIdentifier("composer-team")
                     if app.workerCount > 0 && app.workerCount < 4 {

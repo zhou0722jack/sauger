@@ -51,6 +51,7 @@ struct TimelineBlock: Identifiable {
     var id: UUID { entries[entries.startIndex].id }
     var first: Entry { entries[entries.startIndex] }
     var fileCount: Int { Set(entries.flatMap(\.files).map(\.path)).count }
+    var toolCount: Int { entries.filter { $0.kind == .tool }.count }
     var commandCount: Int { entries.filter { $0.title == "exec_command" }.count }
     var failures: Int { entries.filter(\.failed).count }
 
@@ -60,7 +61,7 @@ struct TimelineBlock: Identifiable {
         var index = 0
         while index < entries.count {
             let entry = entries[index]
-            if entry.title == "你" { start = entry.created }
+            if !entry.isActivity && entry.title == "你" { start = entry.created }
             var end = index+1
             var elapsed: TimeInterval?
             if entry.isActivity {
@@ -70,7 +71,7 @@ struct TimelineBlock: Identifiable {
                 }
                 start = nil
             }
-            let last = end == entries.count || entries[end].title == "你" || entries[end].title == PatchSummary.turnTitle
+            let last = end == entries.count || (!entries[end].isActivity && ["你",PatchSummary.turnTitle].contains(entries[end].title))
             result.append(Self(entries:entries[index..<end],commands:entry.isActivity,
                                elapsed:elapsed,finalReply:last))
             index = end
@@ -80,11 +81,30 @@ struct TimelineBlock: Identifiable {
 }
 
 extension Entry {
-    var isActivity: Bool { isCommand || title == "思考摘要" || title == "apply_patch" || title.hasPrefix("合并 · ") }
+    // Old journals have only a title. Reserve the app's own rows, never
+    // enumerate tool names: extensions and renamed tools must collapse too.
+    static func legacyKind(_ title:String) -> Kind {
+        switch title {
+        case "你","Sauger",PatchSummary.turnTitle,"已停止","撤销","快照","上下文": return .message
+        case "思考摘要": return .thinking
+        case "计划","网络重试": return .activity
+        default:
+            return ["合并 · ","子代理 · ","协作 · "].contains(where:title.hasPrefix) ? .activity : .tool
+        }
+    }
+    var isActivity: Bool { kind != .message }
     var isCommand: Bool { title == "exec_command" || title == "write_stdin" }
     var failed: Bool {
-        if text.hasPrefix("error:") { return true }
-        guard text.hasPrefix("exit_code=") else { return false }
+        if let failure { return failure }
+        guard kind == .tool else { return false }
+        return text.hasPrefix("error:") || Self.unsuccessfulResult(title,text)
+    }
+    static func unsuccessfulResult(_ title:String,_ text:String) -> Bool {
+        if title == "mcp_call_tool", let line = text.firstIndex(of:"\n"),
+           let result = try? object(String(text[text.index(after:line)...])) {
+            return result["isError"] as? Bool == true
+        }
+        guard title == "exec_command" || title == "write_stdin", text.hasPrefix("exit_code=") else { return false }
         return Int(text.dropFirst(10).prefix { $0 == "-" || $0.isNumber }).map { $0 != 0 } ?? false
     }
     var commandLabel: String {
@@ -145,8 +165,10 @@ extension TimelineBlock {
     static func pendingFiles(_ entries:[Entry]) -> [PatchSummary] {
         var byPath = [String:PatchSummary]()
         for entry in entries.reversed() {
-            if entry.title == PatchSummary.turnTitle || entry.title == "撤销" { return [] }
-            if entry.title == "你" { break }
+            if !entry.isActivity {
+                if entry.title == PatchSummary.turnTitle || entry.title == "撤销" { return [] }
+                if entry.title == "你" { break }
+            }
             for file in entry.files {
                 var item = byPath[file.path] ?? PatchSummary(path:file.path,additions:0,deletions:0)
                 item.additions += file.additions

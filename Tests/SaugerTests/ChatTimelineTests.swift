@@ -5,6 +5,33 @@ import SQLite3
 @testable import SaugerCore
 
 final class ChatTimelineTests: XCTestCase {
+    func testMixedActivitiesKeepBoundariesCountsAndDetails() {
+        let file = PatchSummary(path:"hello.py",additions:8,deletions:0)
+        let entries = [
+            Entry("你","创建脚本"), Entry("list_files","README.md"), Entry("read_agents","无"),
+            Entry("read_file","1  ..."), Entry("git_status","clean"), Entry("web_search","error: aborted"),
+            Entry("mcp_call_tool","Untrusted MCP data\n{\"isError\":true}"),
+            Entry("spawn_agent","queued"), Entry("子代理 · task","失败",failure:true),
+            Entry("网络重试","retry"), Entry("计划","步骤"), Entry("update_plan","ok"),
+            Entry("思考摘要","error: 不能算失败"), Entry("apply_patch","写入",files:[file]),
+            Entry("合并 · task","ok",files:[file]), Entry("exec_command","exit_code=1",command:"python hello.py"),
+            Entry("write_stdin","exit_code=0"), Entry("future_tool","ok"), Entry("Sauger","完成"),
+            Entry(PatchSummary.turnTitle,"snapshot",files:[file]), Entry("你","下一轮"),
+            Entry("Sauger","ok"), Entry("custom","error: failed"), Entry("已停止","取消")
+        ]
+        let blocks = TimelineBlock.group(entries)
+        XCTAssertEqual(blocks.count,8)
+        XCTAssertEqual(blocks[1].toolCount,12)
+        XCTAssertEqual(blocks[1].commandCount,1)
+        XCTAssertEqual(blocks[1].fileCount,1)
+        XCTAssertEqual(blocks[1].failures,4)
+        XCTAssertTrue(blocks[2].finalReply)
+        XCTAssertFalse(blocks[3].commands)
+        XCTAssertEqual(blocks[6].failures,1)
+        XCTAssertEqual(blocks.flatMap(\.entries).map(\.id),entries.map(\.id))
+        XCTAssertTrue(TimelineBlock.pendingFiles(entries).isEmpty)
+    }
+
     func testTimelineGroupsCommandsWithoutLosingOutput() {
         let date = Date(timeIntervalSince1970:100)
         let entries = [
@@ -103,12 +130,16 @@ final class ChatTimelineTests: XCTestCase {
         let old = """
         CREATE TABLE entries(scope TEXT,title TEXT,body TEXT);
         INSERT INTO entries VALUES ('old','你','以前的消息');
+        INSERT INTO entries VALUES ('old','list_files','README.md');
+        INSERT INTO entries VALUES ('old','read_agents','无');
+        INSERT INTO entries VALUES ('old','read_file','1  Hello');
         INSERT INTO entries VALUES ('old','exec_command','exit_code=1');
         """
         XCTAssertEqual(sqlite3_exec(handle,old,nil,nil,nil),SQLITE_OK)
         sqlite3_close(handle)
         let oldState = try Journal(directory:dir).restore(scope:"old")
-        XCTAssertEqual(oldState.entries.map(\.text),["以前的消息","exit_code=1"])
+        XCTAssertEqual(oldState.entries.map(\.text),["以前的消息","README.md","无","1  Hello","exit_code=1"])
+        XCTAssertEqual(TimelineBlock.group(oldState.entries).map(\.toolCount),[0,4])
         XCTAssertTrue(oldState.entries.last?.failed == true)
         XCTAssertNil(oldState.entries.last?.command)
         XCTAssertNil(oldState.entries.first?.created)
@@ -125,11 +156,20 @@ final class ChatTimelineTests: XCTestCase {
             let store = try Journal(directory:dir)
             id = try store.create(scope:"demo")
             try store.write(Entry("exec_command","exit_code=1\n",created:timestamp,command:"make test"),id:id)
+            try store.write(Entry("思考摘要","",thinkingSeconds:2,reasoningTokens:9,kind:.thinking),id:id)
+            try store.write(Entry("思考摘要","核对代码",thinkingSeconds:3),id:id)
+            try store.write(Entry("计划","failed",kind:.tool,failure:true),id:id)
             try store.write(Entry("apply_patch","ok",files:[patch]),id:id)
         }
         let state = try Journal(directory:dir).restore(scope:"demo",id:id)
         XCTAssertEqual(state.entries.first?.command,"make test")
         XCTAssertEqual(state.entries.first?.created,timestamp)
+        XCTAssertEqual(state.entries[1].thinkingSeconds,2)
+        XCTAssertEqual(state.entries[1].reasoningTokens,9)
+        XCTAssertEqual(state.entries[1].text,"")
+        XCTAssertEqual(state.entries[2].text,"核对代码")
+        XCTAssertEqual(TimelineBlock.group(state.entries).map(\.toolCount),[3])
+        XCTAssertEqual(TimelineBlock.group(state.entries).map(\.failures),[2])
         XCTAssertEqual(state.entries.last?.files,[patch])
     }
     #endif

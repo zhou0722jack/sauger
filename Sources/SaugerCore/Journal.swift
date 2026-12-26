@@ -1,14 +1,24 @@
 import Foundation
 
 struct Entry: Identifiable {
-    let id = Foundation.UUID()
+    enum Kind: String, Codable { case tool, activity, thinking, message }
+    let kind: Kind
+    let failure: Bool?
+    let reasoningTokens: Int?
+    let id: Foundation.UUID
     let title: String
     let text: String
     let created: Date?
     let command: String?
     let files: [PatchSummary]
     let thinkingSeconds: Int?
-    init(_ title: String, _ text: String, created: Date? = Date(), command: String? = nil, files: [PatchSummary] = [], thinkingSeconds: Int? = nil) {
+    init(_ title: String, _ text: String, created: Date? = Date(), command: String? = nil,
+         files: [PatchSummary] = [], thinkingSeconds: Int? = nil, reasoningTokens: Int? = nil,
+         kind: Kind? = nil, failure: Bool? = nil, id: Foundation.UUID = Foundation.UUID()) {
+        self.id = id
+        self.kind = kind ?? Self.legacyKind(title)
+        self.failure = failure
+        self.reasoningTokens = reasoningTokens
         self.title = title
         self.text = text
         self.created = created
@@ -122,6 +132,9 @@ final class Journal {
     }
 
     private struct Presentation: Codable {
+        let kind: Entry.Kind?
+        let failure: Bool?
+        let reasoningTokens: Int?
         let date: Date?
         let command: String?
         let files: [PatchSummary]
@@ -132,7 +145,9 @@ final class Journal {
         var items = [Entry]()
         try run("SELECT title,body,presentation FROM entries WHERE scope=? ORDER BY rowid",[id]) {
             let meta = try? JSONDecoder().decode(Presentation.self,from:Data(self.text($0,2).utf8))
-            items.append(Entry(self.text($0,0),self.text($0,1),created:meta?.date,command:meta?.command,files:meta?.files ?? [],thinkingSeconds:meta?.thinkingSeconds))
+            items.append(Entry(self.text($0,0),self.text($0,1),created:meta?.date,command:meta?.command,
+                               files:meta?.files ?? [],thinkingSeconds:meta?.thinkingSeconds,
+                               reasoningTokens:meta?.reasoningTokens,kind:meta?.kind,failure:meta?.failure))
         }
         return items
     }
@@ -209,7 +224,8 @@ final class Journal {
     }
 
     func write(_ entry: Entry, id: String) throws {
-        let data = try JSONEncoder().encode(Presentation(date:entry.created,command:entry.command,files:entry.files,thinkingSeconds:entry.thinkingSeconds))
+        let data = try JSONEncoder().encode(Presentation(kind:entry.kind,failure:entry.failure,reasoningTokens:entry.reasoningTokens,
+                                                        date:entry.created,command:entry.command,files:entry.files,thinkingSeconds:entry.thinkingSeconds))
         try run("INSERT INTO entries(scope,title,body,presentation) VALUES (?,?,?,?)",[id,entry.title,entry.text,String(decoding:data,as:UTF8.self)])
     }
 

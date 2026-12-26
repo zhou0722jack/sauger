@@ -11,6 +11,12 @@ final class ParallelWorkspace: Sendable {
         fileprivate let edits: [Workspace.Change]
         let summary: String
         var paths: [String] { edits.map(\.path) }
+        var summaries: [PatchSummary] {
+            edits.map { edit in
+                PatchSummary.from(.init(path:edit.path,before:edit.before.map { Data($0.utf8) },
+                                        after:edit.after.map { Data($0.utf8) },beforeMode:nil,afterMode:nil))
+            }
+        }
         var isEmpty: Bool { edits.isEmpty }
     }
 

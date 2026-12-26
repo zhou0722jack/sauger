@@ -197,6 +197,7 @@ enum ProtocolAdapter {
         guard mode != .responses, let body = try? JSONSerialization.jsonObject(with:data) as? Object,
               body["error"] == nil else { throw Failure("接口未返回有效的非流式 JSON 响应") }
         let counts = tokenCounts(body["usage"] as? Object,mode)
+        ResponseSummary.current?.acceptUsage(body["usage"] as? Object)
         usage(counts.0,counts.1)
         var output = [Object](), seen = Set<String>()
         func message(_ text: String) {
@@ -215,7 +216,7 @@ enum ProtocolAdapter {
                   let reply = choice["message"] as? Object, reply["role"] as? String == "assistant" else {
                 throw Failure("Chat Completions 响应不完整或已被截断，未执行工具")
             }
-            ResponseSummary.current?.acceptPublicSummary(reply["reasoning_summary"] as? String)
+            ResponseSummary.current?.acceptPublicSummary(reply["reasoning_summary"] ?? body["reasoning_summary"])
             if let content = reply["content"] as? String { message(content) }
             if let refusal = reply["refusal"] as? String { message(refusal) }
             let calls = reply["tool_calls"] as? [Object] ?? []
@@ -230,11 +231,13 @@ enum ProtocolAdapter {
                   let blocks = body["content"] as? [Object] else {
                 throw Failure("Anthropic 响应不完整或已被截断，未执行工具")
             }
-            ResponseSummary.current?.acceptPublicSummary(body["reasoning_summary"] as? String)
+            ResponseSummary.current?.acceptPublicSummary(body["reasoning_summary"])
             var texts = [String]()
             for block in blocks where block["type"] as? String != "tool_use" {
                 switch block["type"] as? String {
                 case "thinking","redacted_thinking": continue
+                case "reasoning_summary":
+                    ResponseSummary.current?.acceptPublicSummary(block["text"])
                 case "text":
                     guard let text = block["text"] as? String else { throw invalid }
                     texts.append(text)
