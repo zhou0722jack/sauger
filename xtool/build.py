@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 import zipfile
 import nyxian
+import liveprocess
 import local_sdk
 
 from verify import verify, asset_probes, commands, string_arg
@@ -93,7 +94,7 @@ def setup(sdk=None):
     return sdk, versions
 
 
-def snapshot(stage, head_only, native=False):
+def snapshot(stage, head_only, native=False, live_process=False):
     gitfile = ROOT / ".git"
     windows_tree = gitfile.is_file() and re.match(r"gitdir: [A-Za-z]:", gitfile.read_text())
     git = "git.exe" if windows_tree else "git"
@@ -107,14 +108,26 @@ def snapshot(stage, head_only, native=False):
              "ci/frontend.py", "ci/frontend-sfc.js"]
     if native:
         paths.append("xtool")
-    allowed = re.compile(r"(?:App/.+\.swift|App/NativeNode\.c|App/Assets\.xcassets/AppIcon\.appiconset/AppIcon\.png"
-                         r"|App/BotMascots/[A-Z][0-9]\.webp|App/BotMascots/Orca-Bot-Assets-LICENSE\.txt"
-                         r"|Sources/DeviceShell/.+\.(?:c|h)|Sources/SaugerCore/.+\.swift"
-                         r"|xtool/native/(?:NyxianBridge\.m|cmark\.txt)"
-                         r"|Engine/(?!assets/)(?:.+\.(?:go|js|mod|sum)|notices/.+\.txt)"
-                         r"|Info\.plist|Sauger\.xcconfig|ci/[^/]+\.(?:py|js))")
-    with tarfile.open(fileobj=io.BytesIO(read("archive", commit, *paths))) as tar:
-        stable = {m.name: tar.extractfile(m).read() for m in tar if m.isfile() and allowed.fullmatch(m.name)}
+    if live_process:
+        paths.extend(["LICENSE", "Notices/LiveContainer", "LiveProcess", "Sources/LiveContainerBridge"])
+    pattern = (r"(?:App/.+\.swift|App/NativeNode\.c|App/Assets\.xcassets/AppIcon\.appiconset/AppIcon\.png"
+               r"|App/BotMascots/[A-Z][0-9]\.webp|App/BotMascots/Orca-Bot-Assets-LICENSE\.txt"
+               r"|Sources/DeviceShell/.+\.(?:c|h)|Sources/SaugerCore/.+\.swift"
+               r"|xtool/native/(?:NyxianBridge\.m|cmark\.txt)"
+               r"|Engine/(?!assets/)(?:.+\.(?:go|js|mod|sum)|notices/.+\.txt)"
+               r"|Info\.plist|Sauger\.xcconfig|ci/[^/]+\.(?:py|js)")
+    if live_process:
+        pattern += (r"|LICENSE|Notices/LiveContainer/.+\.txt"
+                    r"|LiveProcess/(?:Info\.plist|LiveProcess\.entitlements|main\.m|Bootstrap/.+\.(?:h|c|m))"
+                    r"|Sources/LiveContainerBridge/(?:include/LiveContainerBridge\.h|GuestProcessHost\.m|GuestSceneHostViewController\.[hm])")
+    pattern += ")"
+    allowed = re.compile(pattern)
+    head_entries = [p for p in read("ls-tree", "-z", "--name-only", commit, "--", *paths).decode().split("\0") if p]
+    if head_entries:
+        with tarfile.open(fileobj=io.BytesIO(read("archive", commit, *head_entries))) as tar:
+            stable = {m.name: tar.extractfile(m).read() for m in tar if m.isfile() and allowed.fullmatch(m.name)}
+    else:
+        stable = {}
     if head_only:
         files = stable
     else:
@@ -171,13 +184,15 @@ def prepare(stage, sdk):
                 shutil.copyfile(src, target)
 
 
-def generate(stage, native=False, selected_sdk=None):
+def generate(stage, native=False, live_process=False, selected_sdk=None):
     cfg = dict(re.findall(r"^(\w+)\s*=\s*(\S+)", (stage / "Sauger.xcconfig").read_text(), re.M))
     yml = re.sub(r"^bundleID: .+$", "bundleID: " + cfg["PRODUCT_BUNDLE_IDENTIFIER"],
                  (HERE / "xtool.yml").read_text(), flags=re.M)
     (stage / "xtool.yml").write_text(yml)
     manifest = (HERE / "Package.swift.in").read_text().replace("@STAGE@", str(stage))
     manifest = manifest.replace("@NYXIAN_SWIFT@", '.define("SAUGER_NYXIAN"),' if native else "")
+    manifest = manifest.replace("@LIVEPROCESS_C@", '.define("SAUGER_LIVE_PROCESS", to: "1"),' if live_process else "")
+    manifest = manifest.replace("@LIVEPROCESS_SWIFT@", '.define("SAUGER_LIVE_PROCESS"),' if live_process else "")
     link = nyxian.linker_settings(stage) if native else ""
     if selected_sdk:
         # The Linux Swift driver passes --sysroot to clang. Darwin's Clang
@@ -186,12 +201,33 @@ def generate(stage, native=False, selected_sdk=None):
         local_root.symlink_to(selected_sdk, target_is_directory=True)
         link += f'.unsafeFlags(["-Xclang-linker", "-isysroot", "-Xclang-linker", "{local_root}"]),\n'
     manifest = manifest.replace("@NYXIAN_LINK@", link)
+    manifest = manifest.replace("@LIVEPROCESS_LINK@", liveprocess.linker_settings(stage) if live_process else "")
     (stage / "Package.swift").write_text(manifest.replace("@ENGINE@", str(stage / ".vendor/engine-iphoneos.a")))
     dest = stage / "XtoolSources"
     shutil.copytree(stage / "Sources/DeviceShell", dest / "DeviceShell")
     if native:
         with (dest / "DeviceShell/include/DeviceShell.h").open("a") as header:
             header.write("\nchar *sg_nyxian_step(const char *json);\n")
+    if live_process:
+        with (dest / "DeviceShell/include/DeviceShell.h").open("a") as header:
+            header.write(
+                "\n#ifndef SAUGER_LIVE_PROCESS\n#define SAUGER_LIVE_PROCESS 1\n#endif\n"
+                "#ifndef SG_LIVEPROCESS_BRIDGE_DECLS\n#define SG_LIVEPROCESS_BRIDGE_DECLS\n"
+                "typedef void (*sg_guest_exit_callback_t)(const char *session_id,\n"
+                "                                         int exit_code,\n"
+                "                                         const char *reason,\n"
+                "                                         void *context);\n"
+                "char *sg_liveprocess_probe_json(void);\n"
+                "char *sg_liveprocess_ping_json(void);\n"
+                "char *sg_guest_launch_json(const char *request_json,\n"
+                "                           sg_guest_exit_callback_t exit_cb,\n"
+                "                           void *exit_ctx);\n"
+                "void *sg_guest_copy_scene_view_controller(const char *session_id);\n"
+                "int sg_guest_set_foreground(const char *session_id, int foreground);\n"
+                "void sg_guest_terminate(const char *session_id);\n"
+                "int sg_guest_is_running(const char *session_id);\n"
+                "#endif\n"
+            )
     shutil.copyfile(stage / "App/NativeNode.c", dest / "DeviceShell/NativeNode.c")
     for folder in ("App", "Sources/SaugerCore"):
         for src in (stage / folder).rglob("*.swift"):
@@ -269,6 +305,9 @@ def package(stage, cfg, report):
             report["botMascots"] = mascot_hashes
     if "nyxian" in report:
         shutil.copytree(stage / "nyxian", app, dirs_exist_ok=True)
+    if "liveProcess" in report:
+        shutil.copytree(stage / "liveprocess", app, dirs_exist_ok=True)
+        (app / "PlugIns/LiveProcess.appex/LiveProcess").chmod(0o755)
     ipa = stage / IPA
     with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for path in sorted(app.rglob("*")):
@@ -281,7 +320,16 @@ def package(stage, cfg, report):
     verify(ipa, report)
     (stage / "build.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     (stage / (IPA + ".sha256")).write_text(report["sha256"] + "  " + IPA + "\n")
-    output = DIST / "mdk" if "nyxian" in report else DIST
+    has_nyxian = "nyxian" in report
+    has_live = "liveProcess" in report
+    if has_nyxian and has_live:
+        output = DIST / "mdk-liveprocess"
+    elif has_nyxian:
+        output = DIST / "mdk"
+    elif has_live:
+        output = DIST / "liveprocess"
+    else:
+        output = DIST
     if "selectedSDK" in report:
         output /= "iphoneos-" + report["selectedSDK"]["version"]
     output.mkdir(exist_ok=True, parents=True)
@@ -296,6 +344,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--head", action="store_true", help="Use committed source instead of workspace")
     parser.add_argument("--nyxian", action="store_true", help="Include the optional MDK compiler bundle")
+    parser.add_argument("--live-process", action="store_true", help="Include the optional AGPL-3.0 LiveProcess.appex shell")
     local_sdk.add_options(parser)
     args = parser.parse_args()
     try:
@@ -314,11 +363,17 @@ def main():
         with tempfile.TemporaryDirectory(dir=CACHE, prefix="release-") as tmp:
             stage = Path(tmp)
             env = local_sdk.isolated_env(stage, selected[1], sdk) if selected else None
-            report = snapshot(stage, args.head, args.nyxian)
+            report = snapshot(stage, args.head, args.nyxian, args.live_process)
             report.update(sdk=sdk.name, tools=versions, target="arm64-apple-ios17.0", configuration="Release")
-            cfg = generate(stage, args.nyxian, sdk if selected else None)
+            cfg = generate(stage, args.nyxian, args.live_process, sdk if selected else None)
             if args.nyxian:
                 report["nyxian"] = nyxian.prepare(stage, sdk, fetch)
+            if args.live_process:
+                report["liveProcess"] = liveprocess.prepare(
+                    stage, sdk, cfg,
+                    bundle=selected[1] if selected else None,
+                    remove_host_rpath=remove_host_rpath,
+                )
             prepare(stage, sdk)
             subprocess.run(["xtool", "dev", "build", "-c", "release", "--triple", report["target"]],
                            cwd=stage, env=env, check=True)

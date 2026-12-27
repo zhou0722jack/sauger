@@ -1,10 +1,18 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 @MainActor
 struct ToolchainView: View {
+    private struct PendingP12Import: Identifiable, Sendable {
+        let id = UUID()
+        let fileName: String
+        let payload: Data
+    }
+
     var focusSigningCertificate: Bool = false
     @Environment(\.dismiss) private var dismiss
+    @State private var didFocusSigningSection = false
 
     // WASI on-demand packs
     @State private var state = [Toolchains.Pack: Toolchains.State]()
@@ -26,7 +34,6 @@ struct ToolchainView: View {
     @State private var sdkError = ""
     @State private var sdkFailedLast = false
     @State private var confirmSDKRemove = false
-    @State private var showSDKImporter = false
     @State private var showSDKSourceNotes = false
 
     // Signing certificate (.p12 / .pfx) state
@@ -35,8 +42,6 @@ struct ToolchainView: View {
     @State private var certTask: Task<Void, Never>?
     @State private var certNotice = ""
     @State private var certError = ""
-    @State private var showCertImporter = false
-    @State private var pendingP12URL: URL?
     @State private var certPassword = ""
     @State private var confirmCertRemove = false
     @State private var showCertSecurityNotes = false
@@ -44,23 +49,32 @@ struct ToolchainView: View {
     // Provisioning profile (.mobileprovision) state
     private let profileStore = ProvisioningProfileStore.shared
     @State private var profiles: [ProvisioningProfileMetadata] = []
-    @State private var showProfileImporter = false
+    @State private var profileTask: Task<Void, Never>?
     @State private var profileNotice = ""
     @State private var profileError = ""
     @State private var removingProfile: ProvisioningProfileMetadata?
 
-    private var busy: Bool { task != nil || sdkTask != nil || certTask != nil }
+    // Single password sheet state; file pickers present directly via UIKit UIDocumentPickerViewController
+    // so SwiftUI never drops multi-fileImporter or nested-sheet presentations on iOS.
+    @State private var pendingP12: PendingP12Import?
+
+    private var busy: Bool { task != nil || sdkTask != nil || certTask != nil || profileTask != nil }
+
+    private static var sdkContentTypes: [UTType] {
+        [.folder, .zip, .item]
+    }
 
     private static var pkcs12ContentTypes: [UTType] {
-        var types: [UTType] = [.pkcs12]
-        if let p12 = UTType(filenameExtension: "p12"), !types.contains(p12) { types.append(p12) }
-        if let pfx = UTType(filenameExtension: "pfx"), !types.contains(pfx) { types.append(pfx) }
-        return types
+        // Use `.item` so iOS Files / iCloud / WeChat / QQ / Safari downloads
+        // never grey out `.p12` / `.pfx` files with generic MIME/UTI metadata;
+        // extension and PKCS#12 structure are strictly validated immediately after picking.
+        [.item]
     }
 
     private static var mobileProvisionContentTypes: [UTType] {
-        if let mp = UTType(filenameExtension: "mobileprovision") { return [mp, .data] }
-        return [.data]
+        // `.mobileprovision` has no built-in system UTType on iOS; `.item` prevents
+        // Files app from greying it out across all file providers.
+        [.item]
     }
 
     var body: some View {
@@ -111,7 +125,8 @@ struct ToolchainView: View {
             }
                 .settingsFormSurface()
                 .onAppear {
-                    if focusSigningCertificate {
+                    if focusSigningCertificate, !didFocusSigningSection {
+                        didFocusSigningSection = true
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
                             withAnimation(.easeInOut(duration: 0.25)) {
                                 scrollProxy.scrollTo("signing-certificate-section", anchor: .top)
@@ -163,39 +178,8 @@ struct ToolchainView: View {
             } message: { profile in
                 Text("将从 Sauger 私有配置中移除「\(profile.name)」，不影响任何项目文件。")
             }
-            .background {
-                Color.clear
-                    .fileImporter(
-                        isPresented: $showSDKImporter,
-                        allowedContentTypes: [.zip, .folder],
-                        allowsMultipleSelection: false
-                    ) { result in
-                        handleSDKImport(result)
-                    }
-                Color.clear
-                    .fileImporter(
-                        isPresented: $showCertImporter,
-                        allowedContentTypes: Self.pkcs12ContentTypes,
-                        allowsMultipleSelection: false
-                    ) { result in
-                        handleCertFilePicked(result)
-                    }
-                Color.clear
-                    .fileImporter(
-                        isPresented: $showProfileImporter,
-                        allowedContentTypes: Self.mobileProvisionContentTypes,
-                        allowsMultipleSelection: false
-                    ) { result in
-                        handleProfilePicked(result)
-                    }
-            }
-            .sheet(isPresented: Binding(
-                get: { pendingP12URL != nil },
-                set: { shown in
-                    if !shown { cancelPendingCertImport() }
-                }
-            )) {
-                p12PasswordSheet
+            .sheet(item: $pendingP12) { pending in
+                p12PasswordSheet(pending: pending)
             }
             .task {
                 loadSDKConfig()
@@ -255,18 +239,10 @@ struct ToolchainView: View {
                             .foregroundStyle(muted)
                     }
                 } else {
-                    ViewThatFits(in: .horizontal) {
-                        HStack(spacing: 10) {
-                            certImportButton
-                            if certStatus.record != nil {
-                                certRemoveButton
-                            }
-                        }
-                        VStack(spacing: 8) {
-                            certImportButton
-                            if certStatus.record != nil {
-                                certRemoveButton
-                            }
+                    HStack(spacing: 10) {
+                        certImportButton
+                        if certStatus.record != nil {
+                            certRemoveButton
                         }
                     }
                     .padding(.top, 2)
@@ -345,9 +321,7 @@ struct ToolchainView: View {
 
     private var certImportButton: some View {
         Button {
-            certNotice = ""
-            certError = ""
-            showCertImporter = true
+            presentCertFilePicker()
         } label: {
             Label(
                 certStatus.record == nil ? "导入 P12 / PFX 证书" : "替换签名证书",
@@ -355,6 +329,7 @@ struct ToolchainView: View {
             )
             .font(.subheadline.weight(.semibold))
             .frame(maxWidth: .infinity, minHeight: 34)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.borderedProminent)
         .tint(Color(white: 0.1))
@@ -370,25 +345,24 @@ struct ToolchainView: View {
             Label("移除证书", systemImage: "trash")
                 .font(.subheadline.weight(.medium))
                 .frame(maxWidth: .infinity, minHeight: 34)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.bordered)
         .disabled(busy)
         .accessibilityIdentifier("signing-cert-remove")
     }
 
-    private var p12PasswordSheet: some View {
+    private func p12PasswordSheet(pending: PendingP12Import) -> some View {
         NavigationStack {
             Form {
                 Section {
-                    if let file = pendingP12URL {
-                        LabeledContent("已选文件", value: file.lastPathComponent)
-                    }
+                    LabeledContent("已选文件", value: pending.fileName)
                     SecureField("输入 P12 / PFX 密码（无密码可留空）", text: $certPassword)
                         .textContentType(.password)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .submitLabel(.done)
-                        .onSubmit { commitPendingCertImport() }
+                        .onSubmit { commitPendingCertImport(pending) }
                         .accessibilityIdentifier("signing-cert-password")
                 } header: {
                     Text("验证并导入到本机钥匙串")
@@ -398,7 +372,7 @@ struct ToolchainView: View {
 
                 Section {
                     Button {
-                        commitPendingCertImport()
+                        commitPendingCertImport(pending)
                     } label: {
                         HStack {
                             Spacer()
@@ -652,11 +626,12 @@ struct ToolchainView: View {
 
     private var sdkImportButton: some View {
         Button {
-            showSDKImporter = true
+            presentSDKFilePicker()
         } label: {
             Label("手动导入", systemImage: "folder.badge.plus")
                 .font(.subheadline.weight(.medium))
                 .frame(maxWidth: .infinity, minHeight: 34)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.bordered)
         .disabled(busy)
@@ -840,35 +815,112 @@ struct ToolchainView: View {
         certStatus = status
     }
 
-    private func handleCertFilePicked(_ result: Result<[URL], Error>) {
+    private func handleCertFilePicked(_ result: Result<[URL], Error>, isTemporaryCopy: Bool) {
         guard !busy else { return }
         switch result {
         case .failure(let error):
             certError = "无法读取所选证书文件：\(error.localizedDescription)"
         case .success(let urls):
             guard let picked = urls.first else { return }
+            defer {
+                if isTemporaryCopy {
+                    try? FileManager.default.removeItem(at: picked)
+                }
+            }
             let ext = picked.pathExtension.lowercased()
             guard SigningCertificateManager.allowedExtensions.contains(ext) else {
-                certError = "仅支持选择 .p12 或 .pfx 格式的证书文件。"
+                certError = "仅支持选择 .p12 或 .pfx 格式的证书文件（当前选择：\(picked.lastPathComponent)）。"
                 return
             }
-            certNotice = ""
-            certError = ""
-            certPassword = ""
-            pendingP12URL = picked
+            let granted = picked.startAccessingSecurityScopedResource()
+            defer { if granted { picked.stopAccessingSecurityScopedResource() } }
+            do {
+                let attrs = try FileManager.default.attributesOfItem(atPath: picked.path)
+                let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
+                guard size > 0, size <= SigningCertificateManager.maxPKCS12Bytes else {
+                    certError = "证书文件为空或超过 4 MiB 上限。"
+                    return
+                }
+                let payload = try Data(contentsOf: picked)
+                certNotice = ""
+                certError = ""
+                certPassword = ""
+                let pending = PendingP12Import(fileName: picked.lastPathComponent, payload: payload)
+                presentPasswordSheetWhenReady(pending)
+            } catch {
+                certError = "无法读取所选证书文件：\(error.localizedDescription)"
+            }
         }
+    }
+
+    private func presentSDKFilePicker() {
+        guard !busy else { return }
+        sdkNotice = ""
+        sdkError = ""
+        ToolchainSystemFilePicker.present(
+            contentTypes: Self.sdkContentTypes,
+            asCopy: false,
+            onPick: { url in
+                handleSDKImport(.success([url]))
+            },
+            onError: { message in
+                sdkError = message
+            }
+        )
+    }
+
+    private func presentCertFilePicker() {
+        guard !busy else { return }
+        certNotice = ""
+        certError = ""
+        ToolchainSystemFilePicker.present(
+            contentTypes: Self.pkcs12ContentTypes,
+            asCopy: true,
+            onPick: { url in
+                handleCertFilePicked(.success([url]), isTemporaryCopy: true)
+            },
+            onError: { message in
+                certError = message
+            }
+        )
+    }
+
+    private func presentProfileFilePicker() {
+        guard !busy else { return }
+        profileNotice = ""
+        profileError = ""
+        ToolchainSystemFilePicker.present(
+            contentTypes: Self.mobileProvisionContentTypes,
+            asCopy: true,
+            onPick: { url in
+                handleProfilePicked(.success([url]), isTemporaryCopy: true)
+            },
+            onError: { message in
+                profileError = message
+            }
+        )
+    }
+
+    private func presentPasswordSheetWhenReady(_ pending: PendingP12Import, attemptsRemaining: Int = 12) {
+        if ToolchainSystemFilePicker.isModalTransitionInProgress(), attemptsRemaining > 0 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                presentPasswordSheetWhenReady(pending, attemptsRemaining: attemptsRemaining - 1)
+            }
+            return
+        }
+        pendingP12 = pending
     }
 
     private func cancelPendingCertImport() {
         certPassword = ""
-        pendingP12URL = nil
+        pendingP12 = nil
     }
 
-    private func commitPendingCertImport() {
-        guard !busy, let picked = pendingP12URL else { return }
+    private func commitPendingCertImport(_ pending: PendingP12Import) {
+        guard !busy else { return }
         let temporaryPassword = certPassword
         certPassword = ""
-        pendingP12URL = nil
+        pendingP12 = nil
         certNotice = ""
         certError = ""
         let manager = certManager
@@ -876,9 +928,7 @@ struct ToolchainView: View {
             defer { certTask = nil }
             do {
                 let record = try await Task.detached(priority: .userInitiated) {
-                    let granted = picked.startAccessingSecurityScopedResource()
-                    defer { if granted { picked.stopAccessingSecurityScopedResource() } }
-                    return try manager.importPKCS12File(at: picked, password: temporaryPassword)
+                    try manager.importPKCS12(data: pending.payload, password: temporaryPassword, fileName: pending.fileName)
                 }.value
                 certStatus = await Task.detached(priority: .userInitiated) {
                     manager.inspect()
@@ -945,20 +995,28 @@ struct ToolchainView: View {
                     }
                 }
 
-                Button {
-                    profileNotice = ""
-                    profileError = ""
-                    showProfileImporter = true
-                } label: {
-                    Label("导入 .mobileprovision 描述文件", systemImage: "doc.badge.plus")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(maxWidth: .infinity, minHeight: 34)
+                if profileTask != nil {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在核验并导入描述文件…")
+                            .font(.footnote)
+                            .foregroundStyle(muted)
+                    }
+                } else {
+                    Button {
+                        presentProfileFilePicker()
+                    } label: {
+                        Label("导入 .mobileprovision 描述文件", systemImage: "doc.badge.plus")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(maxWidth: .infinity, minHeight: 34)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(Color(white: 0.1))
+                    .foregroundStyle(.white)
+                    .disabled(busy)
+                    .accessibilityIdentifier("signing-profile-import")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color(white: 0.1))
-                .foregroundStyle(.white)
-                .disabled(busy)
-                .accessibilityIdentifier("signing-profile-import")
             }
             .buttonStyle(.borderless)
             .padding(.vertical, 4)
@@ -1014,22 +1072,47 @@ struct ToolchainView: View {
         profiles = profileStore.list()
     }
 
-    private func handleProfilePicked(_ result: Result<[URL], Error>) {
+    private func handleProfilePicked(_ result: Result<[URL], Error>, isTemporaryCopy: Bool) {
         guard !busy else { return }
         switch result {
         case .failure(let error):
             profileError = "无法读取所选描述文件：\(error.localizedDescription)"
         case .success(let urls):
             guard let picked = urls.first else { return }
+            defer {
+                if isTemporaryCopy {
+                    try? FileManager.default.removeItem(at: picked)
+                }
+            }
+            let ext = picked.pathExtension.lowercased()
+            guard ProvisioningProfileParser.allowedExtensions.contains(ext) else {
+                profileError = "仅支持选择 .mobileprovision 描述文件（当前选择：\(picked.lastPathComponent)）。"
+                return
+            }
+            let granted = picked.startAccessingSecurityScopedResource()
+            defer { if granted { picked.stopAccessingSecurityScopedResource() } }
+            let data: Data
+            do {
+                let attrs = try FileManager.default.attributesOfItem(atPath: picked.path)
+                let size = (attrs[.size] as? NSNumber)?.intValue ?? 0
+                guard size > 0, size <= ProvisioningProfileParser.maxProfileBytes else {
+                    profileError = "描述文件为空或超过 2 MiB 上限。"
+                    return
+                }
+                data = try Data(contentsOf: picked)
+            } catch {
+                profileError = "无法读取所选描述文件：\(error.localizedDescription)"
+                return
+            }
+            let fileName = picked.lastPathComponent
             profileNotice = ""
             profileError = ""
             let store = profileStore
-            Task {
+            profileTask = Task {
+                defer { profileTask = nil }
                 do {
                     let imported = try await Task.detached(priority: .userInitiated) {
-                        let granted = picked.startAccessingSecurityScopedResource()
-                        defer { if granted { picked.stopAccessingSecurityScopedResource() } }
-                        return try store.importProfile(from: picked)
+                        try store.importProfile(data: data, fileName: fileName)
                     }.value
                     profiles = store.list()
                     profileNotice = "已导入描述文件「\(imported.name)」（\(imported.profileKind.displayTitle)）。"
@@ -1090,5 +1173,143 @@ struct ToolchainView: View {
                 problem = "已取消下载"
             } catch { problem = error.localizedDescription }
         }
+    }
+}
+
+/// Presents `UIDocumentPickerViewController` directly on the topmost UIKit view controller.
+/// Avoids SwiftUI multi-`.fileImporter` presentation drops inside `.background {}` and
+/// avoids `DOCRemoteViewController` child-VC hosting glitches inside SwiftUI `.sheet`.
+@MainActor
+private final class ToolchainSystemFilePicker: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+    private static var activeSession: ToolchainSystemFilePicker?
+
+    private let onPick: (URL) -> Void
+    private let onCancel: () -> Void
+    private let onError: (String) -> Void
+    private var completed = false
+
+    private init(
+        onPick: @escaping (URL) -> Void,
+        onCancel: @escaping () -> Void,
+        onError: @escaping (String) -> Void
+    ) {
+        self.onPick = onPick
+        self.onCancel = onCancel
+        self.onError = onError
+    }
+
+    static func present(
+        contentTypes: [UTType],
+        asCopy: Bool,
+        onPick: @escaping (URL) -> Void,
+        onCancel: @escaping () -> Void = {},
+        onError: @escaping (String) -> Void
+    ) {
+        activeSession = nil
+        let session = ToolchainSystemFilePicker(onPick: onPick, onCancel: onCancel, onError: onError)
+        activeSession = session
+        session.presentWithRetry(contentTypes: contentTypes, asCopy: asCopy, attemptsRemaining: 5)
+    }
+
+    static func isModalTransitionInProgress() -> Bool {
+        guard let presenter = topViewController() else { return false }
+        if presenter is UIDocumentPickerViewController { return true }
+        if presenter.isBeingPresented || presenter.isBeingDismissed { return true }
+        if let presented = presenter.presentedViewController,
+           presented is UIDocumentPickerViewController || presented.isBeingPresented || presented.isBeingDismissed {
+            return true
+        }
+        return false
+    }
+
+    private func presentWithRetry(contentTypes: [UTType], asCopy: Bool, attemptsRemaining: Int) {
+        guard !completed else { return }
+        guard let presenter = Self.topViewController() else {
+            finishWithError("无法定位当前界面以打开系统文件选择器，请返回重试。")
+            return
+        }
+        if presenter.isBeingPresented || presenter.isBeingDismissed || presenter.presentedViewController != nil {
+            if attemptsRemaining > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
+                    self?.presentWithRetry(contentTypes: contentTypes, asCopy: asCopy, attemptsRemaining: attemptsRemaining - 1)
+                }
+                return
+            }
+            finishWithError("当前有其他弹窗正在切换，请稍后再点击一次。")
+            return
+        }
+
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: contentTypes, asCopy: asCopy)
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        picker.delegate = self
+        picker.presentationController?.delegate = self
+        presenter.present(picker, animated: true)
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard !completed else { return }
+        completed = true
+        Self.activeSession = nil
+        if let first = urls.first {
+            onPick(first)
+        } else {
+            onCancel()
+        }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        guard !completed else { return }
+        completed = true
+        Self.activeSession = nil
+        onCancel()
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        guard !completed else { return }
+        completed = true
+        Self.activeSession = nil
+        onCancel()
+    }
+
+    private func finishWithError(_ message: String) {
+        guard !completed else { return }
+        completed = true
+        Self.activeSession = nil
+        onError(message)
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .sorted { scenePriority($0.activationState) > scenePriority($1.activationState) }
+
+        for scene in scenes {
+            let windows = scene.windows.sorted { ($0.isKeyWindow ? 1 : 0) > ($1.isKeyWindow ? 1 : 0) }
+            for window in windows where !window.isHidden && window.alpha > 0 {
+                if let root = window.rootViewController {
+                    return deepestPresenter(from: root)
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func scenePriority(_ state: UIScene.ActivationState) -> Int {
+        switch state {
+        case .foregroundActive: return 3
+        case .foregroundInactive: return 2
+        case .background: return 1
+        case .unattached: return 0
+        @unknown default: return 0
+        }
+    }
+
+    private static func deepestPresenter(from root: UIViewController) -> UIViewController {
+        var current = root
+        while let presented = current.presentedViewController, !presented.isBeingDismissed {
+            current = presented
+        }
+        return current
     }
 }

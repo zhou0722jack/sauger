@@ -74,20 +74,21 @@ struct Agent {
         }
         let automatic = await tools.fullAccess()
         let execution = automatic ? "Execute requested operations directly within available tools. The app automatically authorizes tool calls. Never ask for approval or create a decision gate for permission. Ask only for missing task information that cannot be determined from context." : nil
-        let runtimeContext = [execution,advanced?.instructions,advanced?.profile.guidance,tools.projectActions?.guidance,tools.workerContext?.pool.instructions,tools.workerContext == nil ? nil : WorkerChannel.guidance].compactMap { $0 }.joined(separator:"\n")
         var extras = advanced.map { TurnTools.specs(autonomous:$0.pool != nil) } ?? []
         if !tools.readOnly && !tools.isolated { extras += tools.projectActions?.specs ?? [] }
-        var needsReports = false
-        var requestSummary = showSummary && !tools.readOnly && !tools.isolated
-        input.append(["role":"user","content":ChatAttachment.display(prompt,attachments)])
-        let attachmentCost = attachments.reduce(runtimeContext.utf8.count / 3) { $0 + $1.estimate }
-        var seen = Set(history.compactMap { $0["call_id"] as? String })
-        let options = connection.options
-        var lastAttempt = 0
-        var attempts = 0
+        let useDynamicToolsets = tools.dynamicToolLoading && !tools.readOnly && !tools.isolated
+        var deferredGuidance = advanced?.deferredGuidance ?? [:]
+        if let projectDeferred = tools.projectActions?.deferredGuidance {
+            for (group, text) in projectDeferred {
+                if let existing = deferredGuidance[group], !existing.isEmpty {
+                    deferredGuidance[group] = existing + "\n" + text
+                } else {
+                    deferredGuidance[group] = text
+                }
+            }
+        }
         let rounds = tools.workerContext != nil ? 16 : (tools.readOnly ? 4 : (advanced == nil ? 12 : 36))
-        for round in 1...rounds {
-            try Task.checkCancellation()
+        func fullSpecsForRound(_ round: Int) async throws -> [Object] {
             var specs = Tools.specs(customPatch:connection.customPatch,shellEnabled:tools.shell.enabled)
             if advanced != nil || tools.readOnly || tools.isolated { specs += ProjectSkills.specs() }
             specs += extras
@@ -102,6 +103,52 @@ struct Agent {
                 specs += await worker.pool.availableSpecs()
                 specs += WorkerChannel.specs + WorkerQuestions.childSpecs
             }
+            return specs
+        }
+        let initialFullSpecs = try await fullSpecsForRound(1)
+        let initialAvailableToolsets = useDynamicToolsets ? DynamicToolsets.availableToolsets(in: initialFullSpecs) : []
+        var activeToolsets: Set<DynamicToolsetID> = useDynamicToolsets
+            ? DynamicToolsets.previouslyActivated(in: input).intersection(Set(initialAvailableToolsets))
+            : []
+        let runtimeContext: String
+        if useDynamicToolsets {
+            var contextParts: [String?] = [
+                execution,
+                advanced?.coreInstructions,
+                advanced?.profile.guidance,
+                tools.projectActions?.coreGuidance,
+                tools.workerContext?.pool.instructions,
+                tools.workerContext == nil ? nil : WorkerChannel.guidance
+            ]
+            for group in DynamicToolsetID.allCases where activeToolsets.contains(group) {
+                if let guide = deferredGuidance[group], !guide.isEmpty {
+                    contextParts.append(guide)
+                }
+            }
+            let catalog = DynamicToolsets.catalogGuidance(available: initialAvailableToolsets, active: activeToolsets)
+            if !catalog.isEmpty { contextParts.append(catalog) }
+            runtimeContext = contextParts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator:"\n")
+        } else {
+            runtimeContext = [execution,advanced?.instructions,advanced?.profile.guidance,tools.projectActions?.guidance,tools.workerContext?.pool.instructions,tools.workerContext == nil ? nil : WorkerChannel.guidance].compactMap { $0 }.joined(separator:"\n")
+        }
+        var needsReports = false
+        var requestSummary = showSummary && !tools.readOnly && !tools.isolated
+        input.append(["role":"user","content":ChatAttachment.display(prompt,attachments)])
+        let attachmentCost = attachments.reduce(runtimeContext.utf8.count / 3) { $0 + $1.estimate }
+        var seen = Set(history.compactMap { $0["call_id"] as? String })
+        let options = connection.options
+        var lastAttempt = 0
+        var attempts = 0
+        for round in 1...rounds {
+            try Task.checkCancellation()
+            let fullSpecs = try await fullSpecsForRound(round)
+            let availableToolsets = useDynamicToolsets ? DynamicToolsets.availableToolsets(in: fullSpecs) : []
+            if useDynamicToolsets {
+                activeToolsets = activeToolsets.intersection(Set(availableToolsets))
+            }
+            let specs = useDynamicToolsets
+                ? DynamicToolsets.visibleSpecs(from: fullSpecs, active: activeToolsets)
+                : fullSpecs
             var cost = ContextWindow.cost(input,tools:specs) + attachmentCost
             if !tools.readOnly && options.autoCompact && cost >= options.limit * options.threshold / 100 &&
                attempts < 3 && (lastAttempt == 0 || cost > lastAttempt + options.limit/10) &&
@@ -192,7 +239,14 @@ struct Agent {
                 var display: String?
                 do {
                     guard let spec = specs.first(where: { $0["name"] as? String == name }),
-                          (spec["type"] as? String == "custom") == custom else { throw Failure("未知工具或格式不匹配") }
+                          (spec["type"] as? String == "custom") == custom else {
+                        if useDynamicToolsets,
+                           let deferredGroup = DynamicToolsets.toolset(forTool: name),
+                           availableToolsets.contains(deferredGroup) {
+                            throw Failure("工具 \(name) 属于尚未加载的扩展工具组 \(deferredGroup.rawValue)（\(deferredGroup.displayName)），请先调用 load_toolset(toolset: \"\(deferredGroup.rawValue)\") 再使用。")
+                        }
+                        throw Failure("未知工具或格式不匹配")
+                    }
                     let args: Object
                     if custom, let patch = call["input"] as? String {
                         args = ["patch":patch]
@@ -200,8 +254,18 @@ struct Agent {
                         args = try object(call["arguments"] as? String ?? "")
                         try Tools.validate(args, against:spec)
                     }
-                    tools.emit(.runningTool(name,name == "exec_command" ? args["cmd"] as? String : nil))
-                    result = try await tools.run(name,args,callID:id)
+                    tools.emit(.runningTool(name, Self.runningToolDetail(name: name, args: args)))
+                    if useDynamicToolsets && name == DynamicToolsets.toolName {
+                        result = try DynamicToolsets.activate(
+                            rawArgument: args["toolset"] as? String ?? "",
+                            available: availableToolsets,
+                            fullSpecs: fullSpecs,
+                            guidanceByToolset: deferredGuidance,
+                            active: &activeToolsets
+                        )
+                    } else {
+                        result = try await tools.run(name,args,callID:id)
+                    }
                     if ["spawn_agent","send_message","followup_task"].contains(name) { needsReports = true }
                     if name == "wait_agent",args["target"] == nil,let pool = advanced?.pool ?? tools.workerContext?.pool {
                         needsReports = await pool.hasPending
@@ -223,5 +287,46 @@ struct Agent {
             if !tools.readOnly { tools.emit(.checkpoint(input)) }
         }
         throw Failure("本轮已结束")
+    }
+
+    static func runningToolDetail(name: String, args: Object) -> String? {
+        switch name {
+        case "exec_command":
+            guard let cmd = args["cmd"] as? String, !cmd.isEmpty else { return nil }
+            if let wd = (args["workdir"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !wd.isEmpty, wd != "." {
+                return "[cwd: \(wd)]\n\(cmd)"
+            }
+            return cmd
+        case "write_stdin":
+            let sessionID = args["session_id"] as? Int
+            let chars = args["chars"] as? String ?? ""
+            if let sessionID {
+                return chars.isEmpty ? "session #\(sessionID)（轮询输出）" : "session #\(sessionID) ← \(chars)"
+            }
+            return chars.isEmpty ? nil : chars
+        case "native_build":
+            let action = (args["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !action.isEmpty else { return nil }
+            var parts = ["native_build", action]
+            if let path = args["path"] as? String, !path.isEmpty { parts.append(path) }
+            if let sdk = args["sdk"] as? String, !sdk.isEmpty { parts.append("sdk=\(sdk)") }
+            if let signing = args["signing"] as? String, !signing.isEmpty { parts.append("signing=\(signing)") }
+            return parts.joined(separator: " ")
+        case "read_skill":
+            return (args["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        case "list_skills":
+            return "技能目录"
+        case "read_agents":
+            let path = (args["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "."
+            return path.isEmpty ? "." : path
+        case OrchestrationGuide.toolName:
+            let ref = (args["reference"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (ref?.isEmpty == false) ? ref : "目录"
+        case DynamicToolsets.toolName:
+            return (args["toolset"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        default:
+            return nil
+        }
     }
 }

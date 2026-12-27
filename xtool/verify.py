@@ -73,6 +73,7 @@ def check_macho(data, main, native=False, library=None):
             check(not main and string_arg(raw) == "@rpath/" + (library or NODE[11:]), "install name")
     check(len(versions) == 1 and versions[0][0] == 2, "iPhoneOS platform")
     check(versions[0][1] == 17 << 16 if main else versions[0][1] <= 17 << 16, "minimum iOS")
+    check(not any("PrivateFrameworks" in dep for dep in deps), f"unexpected PrivateFrameworks link: {deps}")
     extra = [dep for dep in deps if not dep.startswith(("/System/Library/", "/usr/lib/"))]
     expected = {"@rpath/" + NODE[11:]} if main else set()
     if main and native:
@@ -180,6 +181,122 @@ def check_nyxian(z, info):
     return libs, expected
 
 
+def check_liveprocess_macho(data, selected_sdk=None):
+    magic, arch, _, kind = struct.unpack_from("<4I", data)
+    check((magic, arch, kind) == (0xfeedfacf, 0x100000c, 2), "LiveProcess arm64 MH_EXECUTE")
+    versions, deps, paths = [], [], []
+    for cmd, raw in commands(data):
+        check(cmd != 0x1d, "LiveProcess unexpected LC_CODE_SIGNATURE")
+        if cmd == 0x32:
+            versions.append(struct.unpack_from("<III", raw, 8))
+        elif cmd in (0xc, 0x80000018, 0x8000001f, 0x80000023):
+            deps.append(string_arg(raw))
+        elif cmd == 0x8000001c:
+            paths.append(string_arg(raw))
+    check(len(versions) == 1 and versions[0][0] == 2, "LiveProcess iPhoneOS platform")
+    check(versions[0][1] == 17 << 16, "LiveProcess minimum iOS 17.0")
+    if selected_sdk:
+        version = selected_sdk["version"]
+        expected_sdk = sum(int(n) << shift for n, shift in zip(version.split("."), (16, 8, 0)))
+        check(versions[0][2] == expected_sdk,
+              f"LiveProcess LC_BUILD_VERSION SDK expected {version}, found 0x{versions[0][2]:x}")
+    check(set(paths) == {"@executable_path/Frameworks", "@executable_path/../../Frameworks"},
+          f"LiveProcess rpaths {paths}")
+    check(all(dep.startswith(("/System/Library/Frameworks/", "/usr/lib/")) for dep in deps),
+          f"LiveProcess public system dependencies only: {deps}")
+    check(any(dep.endswith("/Foundation.framework/Foundation") for dep in deps), "LiveProcess Foundation link")
+    check(any(dep.endswith("/UIKit.framework/UIKit") for dep in deps), "LiveProcess UIKit link")
+    check(not any("PrivateFrameworks" in dep for dep in deps), f"LiveProcess PrivateFrameworks link: {deps}")
+    exports = set(symbol_names(data, False))
+    check(b"_NSExtensionMain" in exports, "LiveProcess exported _NSExtensionMain")
+    check(b"_SGBootstrapGuestExecutable" in exports, "LiveProcess exported _SGBootstrapGuestExecutable")
+    check(b"_NSExtensionMain" in data and b"SaugerLiveProcessHandler" in data and b"_SGBootstrapGuestExecutable" in data,
+          "LiveProcess entry, handler & bootstrap")
+    for marker in (b"EPSL", b"NXPhaseEngine", b"LindChain", b".tbd", b"dyld_cache_format",
+                   b"fixup-chains", b"CFRuntime.h", b"LiveShim", b"ksurface",
+                   b"CoreCompiler", b"MobileDevelopmentKit", b"PrivateFrameworks",
+                   b"KextLoader", b"ServiceKit", b"applicationmgmtd", b"ZSign", b"OpenSSL",
+                   b"sauger-local-xtool/release-"):
+        check(marker not in data, "LiveProcess excluded marker " + marker.decode())
+    return deps, paths
+
+
+def check_liveprocess_sources(repo_root):
+    scan_dirs = [Path(repo_root) / "LiveProcess", Path(repo_root) / "Sources/LiveContainerBridge"]
+    forbidden = (
+        "EPSL",
+        "NXPhaseEngine",
+        "LindChain",
+        "LiveShim",
+        "ksurface",
+        "KextLoader",
+        "ServiceKit",
+        "applicationmgmtd",
+        "ZSign",
+        "OpenSSL",
+        "dyld_cache_format",
+        "fixup-chains",
+        "CFRuntime.h",
+        ".tbd",
+    )
+    for root_dir in scan_dirs:
+        if not root_dir.is_dir():
+            continue
+        for src in sorted(root_dir.rglob("*")):
+            if src.is_file() and src.suffix in (".h", ".c", ".m"):
+                text = src.read_text(encoding="utf-8")
+                for marker in forbidden:
+                    check(marker not in text, f"LiveProcess source forbidden marker {marker!r} in {src}")
+
+
+def check_liveprocess(z, info, host_bundle, selected_sdk=None):
+    expected_ext_id = host_bundle + ".LiveProcess"
+    check(info.get("stage") in ("phase0_probe", "phase2_ready", "phase3_ready"), "LiveProcess stage")
+    check(info.get("extensionBundleIdentifier") == expected_ext_id, "LiveProcess metadata bundle ID")
+    check(info.get("extensionPointIdentifier") == "com.apple.ar.viewer", "LiveProcess extension point")
+    files = info.get("files", {})
+    required = {
+        "PlugIns/LiveProcess.appex/LiveProcess",
+        "PlugIns/LiveProcess.appex/Info.plist",
+        "Notices/AGPL-3.0.txt",
+        "Notices/LiveContainer/README.txt",
+    }
+    check(required <= set(files), "LiveProcess required files")
+    for rel, digest in sorted(files.items()):
+        raw = z.read(ROOT + rel)
+        check(raw and hashlib.sha256(raw).hexdigest() == digest, "LiveProcess file " + rel)
+    lp_info = z.getinfo(ROOT + "PlugIns/LiveProcess.appex/LiveProcess")
+    lp_mode = lp_info.external_attr >> 16
+    check(stat.S_ISREG(lp_mode) and (lp_mode & 0o111) == 0o111, "LiveProcess executable permissions")
+    lp_data = z.read(ROOT + "PlugIns/LiveProcess.appex/LiveProcess")
+    deps, paths = check_liveprocess_macho(lp_data, selected_sdk=selected_sdk)
+    plist_data = z.read(ROOT + "PlugIns/LiveProcess.appex/Info.plist")
+    ext_plist = plistlib.loads(plist_data)
+    check(not re.search(r"\$[(\{]", str(ext_plist)), "LiveProcess unexpanded plist variables")
+    check(ext_plist.get("CFBundlePackageType") == "XPC!", "LiveProcess CFBundlePackageType")
+    check(ext_plist.get("CFBundleIdentifier") == expected_ext_id, "LiveProcess CFBundleIdentifier")
+    check(ext_plist.get("CFBundleExecutable") == "LiveProcess", "LiveProcess CFBundleExecutable")
+    check(ext_plist.get("CFBundleSupportedPlatforms") == ["iPhoneOS"], "LiveProcess platform")
+    check(ext_plist.get("MinimumOSVersion") == "17.0", "LiveProcess MinimumOSVersion")
+    ns_ext = ext_plist.get("NSExtension", {})
+    check(ns_ext.get("NSExtensionPointIdentifier") == "com.apple.ar.viewer", "LiveProcess NSExtensionPointIdentifier")
+    check(ns_ext.get("NSExtensionPrincipalClass") == "SaugerLiveProcessHandler", "LiveProcess principal class")
+    check(ns_ext.get("NSExtensionContextClass") == "NSExtensionContext", "LiveProcess context class")
+    check(ns_ext.get("NSExtensionContextHostClass") == "NSExtensionContext", "LiveProcess context host class")
+    check(ns_ext.get("NSExtensionAttributes", {}).get("NSExtensionActivationRule") == "FALSEPREDICATE",
+          "LiveProcess activation rule")
+    xpc = ext_plist.get("XPCService", {})
+    check(xpc == {"ServiceType": "Application", "_MultipleInstances": True, "_ProcessType": "App"},
+          "LiveProcess XPCService")
+    agpl = z.read(ROOT + "Notices/AGPL-3.0.txt").decode("utf-8")
+    check("GNU AFFERO GENERAL PUBLIC LICENSE" in agpl, "AGPL-3.0 notice text")
+    readme = z.read(ROOT + "Notices/LiveContainer/README.txt").decode("utf-8")
+    check("0c61cfb57ee3d85d96a7102132db4268bcaa1db3" in readme, "LiveContainer provenance notice")
+    check("Lars Fröder" in readme and "MIT License" in readme, "litehook MIT license notice")
+    print(f"Verified LiveProcess.appex (arm64 iOS 17.0 MH_EXECUTE, stage={info.get('stage')}, {len(deps)} public system deps, rpaths={paths})")
+    return {"PlugIns/LiveProcess.appex/LiveProcess"}, set(files)
+
+
 def verify(ipa, report):
     with zipfile.ZipFile(ipa) as z:
         check(z.testzip() is None, "ZIP CRC")
@@ -188,7 +305,11 @@ def verify(ipa, report):
         check(all(n.startswith(ROOT) and ".." not in n.split("/") and "\\" not in n for n in names), "Payload")
         items = {n[len(ROOT):] for n in names}
         native = "nyxian" in report
+        live_process = "liveProcess" in report
         libs, extra = check_nyxian(z, report["nyxian"]) if native else (set(), set())
+        lp_bins, lp_extra = check_liveprocess(
+            z, report["liveProcess"], report["bundle"], selected_sdk=report.get("selectedSDK")
+        ) if live_process else (set(), set())
         mascots = set()
         if "botMascots" in report:
             expected_mascots = {f"BotMascots/{name}.webp" for name in BOT_MASCOTS}
@@ -201,7 +322,9 @@ def verify(ipa, report):
             mascots = expected_mascots
         check({n for n in items if not n.startswith("Notices/")} ==
               {"Sauger", "Info.plist", "AppIcon.png", NODE, "Frameworks/NodeMobile.framework/Info.plist"}
-              | {n for n in extra if not n.startswith("Notices/")} | mascots,
+              | {n for n in extra if not n.startswith("Notices/")}
+              | {n for n in lp_extra if not n.startswith("Notices/")}
+              | mascots,
               "app contents, signatures, frameworks")
         for name in ("libgit2/libgit2-COPYING.txt", "languages/node-mobile.txt", "languages/go.txt",
                      "languages/yaegi.txt", "languages/esbuild.txt", "languages/wazero.txt",
@@ -215,7 +338,7 @@ def verify(ipa, report):
                 if f.read(4) in (bytes.fromhex("cffaedfe"), bytes.fromhex("cafebabe")):
                     binaries.add(item.filename[len(ROOT):])
                     check(mode & 0o111 == 0o111, item.filename + " executable")
-        check(binaries == {"Sauger", NODE} | libs, "arm64 binaries")
+        check(binaries == {"Sauger", NODE} | libs | lp_bins, "arm64 binaries")
         info = plistlib.loads(z.read(ROOT + "Info.plist"))
         check(not re.search(r"\$[(\{]", str(info)), "unexpanded plist variables")
         expected = dict(CFBundleIdentifier=report["bundle"], CFBundleVersion=report["build"],
@@ -242,9 +365,24 @@ def verify(ipa, report):
         check(b"https://nyxian.app/bootstrap/iPhoneOS26.5.sdk.zip" in data, "manual SDK preset")
         check(b"357fa38f5985f838998e9897b48b14c4adcd0e40241e12b5ef41b50bf75e5bbb" in data, "SDK archive pin")
         check(len(mascots) == len(BOT_MASCOTS), "Bundled Bot mascots")
-        for marker in (b"NXPhaseEngine", b"NXProject", b"LDEFilesFinder", b"engineWithProject:error:", b"LindChain"):
-            check(marker not in data, "excluded IDE symbol " + marker.decode())
-        check(not any("EPSL" in n or "NXPhaseEngine" in n or ".sdk/" in n for n in names), "no IDE or SDK")
+        for marker in (b"NXPhaseEngine", b"NXProject", b"LDEFilesFinder", b"engineWithProject:error:",
+                       b"LindChain", b"dyld_cache_format", b"fixup-chains", b"LiveShim",
+                       b"KextLoader", b"ServiceKit", b"applicationmgmtd"):
+            check(marker not in data, "excluded IDE/restricted symbol " + marker.decode())
+        check(not any(any(bad in n for bad in ("EPSL", "NXPhaseEngine", "LindChain", ".tbd",
+                                               "dyld_cache_format", "fixup-chains", ".sdk/"))
+                      for n in names), "no IDE, EPSL, .tbd, APSL header or SDK")
+        if live_process:
+            for marker in (
+                b"_sg_liveprocess_probe_json",
+                b"_sg_liveprocess_ping_json",
+                b"_sg_guest_launch_json",
+                b"_sg_guest_copy_scene_view_controller",
+                b"_sg_guest_set_foreground",
+                b"_sg_guest_terminate",
+                b"_sg_guest_is_running",
+            ):
+                check(marker in data, "missing LiveProcess bridge symbol " + marker.decode())
         if "selectedSDK" in report:
             actual = struct.unpack_from("<I", dict(commands(data))[0x32], 16)[0]
             version = report["selectedSDK"]["version"]
@@ -278,20 +416,29 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument("--nyxian", action="store_true")
+    parser.add_argument("--live-process", action="store_true")
     parser.add_argument("--sdk-version", type=local_sdk.version_arg)
     args = parser.parse_args()
     native = args.nyxian
+    live_process = args.live_process
     dist = Path(__file__).resolve().parent / "dist"
-    if native:
+    if native and live_process:
+        dist /= "mdk-liveprocess"
+    elif native:
         dist /= "mdk"
+    elif live_process:
+        dist /= "liveprocess"
     if args.sdk_version:
         dist /= "iphoneos-" + args.sdk_version
     archive = dist / "Sauger-unsigned.ipa"
     metadata = json.loads((dist / "build.json").read_text())
-    check(native == ("nyxian" in metadata), "build variant")
+    check(native == ("nyxian" in metadata), "nyxian build variant")
+    check(live_process == ("liveProcess" in metadata), "live-process build variant")
     if args.sdk_version:
         check(metadata.get("selectedSDK", {}).get("version") == args.sdk_version and
               metadata.get("swiftBuildTasks") == ["Clang", "Swift", "link"], "selected SDK build evidence")
     verify(archive, metadata)
+    if live_process:
+        check_liveprocess_sources(Path(__file__).resolve().parent.parent)
     check((dist / (archive.name + ".sha256")).read_text().strip() ==
           metadata["sha256"] + "  " + archive.name, "checksum file")

@@ -21,3 +21,21 @@ int sg_worktree(const char *repo_path, const char *op, const char *name,
 int sg_runtime_input(unsigned long long id, const char *text);
 char *sg_runtime_poll(unsigned long long id);
 char *sg_package_unpack(const char *kind, const char *digest, const void *data, int length);
+#if defined(SAUGER_LIVE_PROCESS) && SAUGER_LIVE_PROCESS
+#ifndef SG_LIVEPROCESS_BRIDGE_DECLS
+#define SG_LIVEPROCESS_BRIDGE_DECLS
+typedef void (*sg_guest_exit_callback_t)(const char *session_id,
+                                         int exit_code,
+                                         const char *reason,
+                                         void *context);
+char *sg_liveprocess_probe_json(void);
+char *sg_liveprocess_ping_json(void);
+char *sg_guest_launch_json(const char *request_json,
+                           sg_guest_exit_callback_t exit_cb,
+                           void *exit_ctx);
+void *sg_guest_copy_scene_view_controller(const char *session_id);
+int sg_guest_set_foreground(const char *session_id, int foreground);
+void sg_guest_terminate(const char *session_id);
+int sg_guest_is_running(const char *session_id);
+#endif
+#endif

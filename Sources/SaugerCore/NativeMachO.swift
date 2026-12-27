@@ -7,14 +7,20 @@ struct NativeMachO {
     var frameworkPath = false
     var installName: String?
     var minimum = 0
+    private(set) var hasSignatureCommand = false
 
-    init(_ data: Data, kind: Kind) throws {
-        let invalid = Failure("需要完整、未签名的 iPhoneOS arm64 Mach-O (\(kind))")
+    /// For archive inspection, data contains a bounded prefix. The extractor
+    /// has already counted and CRC-checked every byte of the original file.
+    init(_ data: Data, kind: Kind, inspectedFileSize: Int? = nil) throws {
+        let forArchiveInspection = inspectedFileSize != nil
+        let fileSize = inspectedFileSize ?? data.count
+        let invalid = Failure(forArchiveInspection ? "需要完整的 iPhoneOS 单架构 arm64 应用主程序" : "需要完整、未签名的 iPhoneOS arm64 Mach-O (\(kind))")
         func word(_ pos: Int) -> UInt32 {
             data.withUnsafeBytes { UInt32(littleEndian:$0.loadUnaligned(fromByteOffset:pos,as:UInt32.self)) }
         }
-        guard data.count >= 32, word(0) == 0xfeedfacf, word(4) == 0x0100000c,
-              word(8) & 0x00ffffff == 0, word(12) == kind.rawValue,
+        guard fileSize >= data.count, data.count >= 32, word(0) == 0xfeedfacf, word(4) == 0x0100000c,
+              (forArchiveInspection ? [0, 1, 2].contains(word(8) & 0x00ffffff) : (word(8) & 0x00ffffff == 0)),
+              word(12) == kind.rawValue,
               word(16) > 0, word(16) <= 4096, word(20) <= data.count - 32 else { throw invalid }
         let end = 32 + Int(word(20))
         var offset = 32, entry = -1, text: Range<Int>?
@@ -37,7 +43,7 @@ struct NativeMachO {
                     let base = 72 + index*80
                     if try string(base,base+16) == "__text" {
                         let start = Int(word(offset+base+48)), length = Int(word(offset+base+40))
-                        guard word(offset+base+44) == 0, start >= end, length <= data.count-start else { throw invalid }
+                        guard word(offset+base+44) == 0, start >= end, length <= fileSize-start else { throw invalid }
                         text = start..<(start+length)
                     }
                 }
@@ -50,7 +56,12 @@ struct NativeMachO {
             case 0x80000028:
                 guard size >= 24, word(offset+12) == 0 else { throw invalid }
                 entry = Int(word(offset+8))
-            case 0x1d: throw Failure("检测到 LC_CODE_SIGNATURE，仅接受未签名输入")
+            case 0x1d:
+                guard forArchiveInspection else { throw Failure("检测到 LC_CODE_SIGNATURE，仅接受未签名输入") }
+                // Bounds only. Never infer validity, identity or permission to run from this command.
+                guard !hasSignatureCommand, size == 16, word(offset+8) >= end,
+                      word(offset+12) > 0, Int(word(offset+8)) + Int(word(offset+12)) <= fileSize else { throw invalid }
+                hasSignatureCommand = true
             case 0x2d where kind == .object: // LC_LINKER_OPTION from imported modules
                 guard size >= 16, word(offset+8) <= 16 else { throw invalid }
                 var pos = 12

@@ -1,4 +1,4 @@
-param([switch]$Head, [switch]$Verify, [switch]$Nyxian, [string]$Distro = 'Ubuntu-xtool',
+param([switch]$Head, [switch]$Verify, [switch]$Nyxian, [switch]$LiveProcess, [string]$Distro = 'Ubuntu-xtool',
       [string]$SDKPath, [ValidatePattern('^[0-9]{1,2}\.[0-9]{1,2}(\.[0-9]{1,2})?$')][string]$SDKVersion,
       [switch]$CheckSDK)
 $ErrorActionPreference = 'Stop'
@@ -12,6 +12,7 @@ try {
     if ($Head) { $command += ' --head' }
     if ($Verify) { $command = 'exec python3 -B verify.py' }
     if ($Nyxian) { $command += ' --nyxian' }
+    if ($LiveProcess) { $command += ' --live-process' }
     if ($CheckSDK) { $command += ' --check-sdk' }
     if ($SDKVersion) { $command += " --sdk-version $SDKVersion" }
     if ($SDKPath) {

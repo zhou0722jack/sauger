@@ -112,7 +112,23 @@ enum Activity {
 struct ProjectActions {
     let specs: [Object]
     let guidance: String
+    let coreGuidance: String
+    let deferredGuidance: [DynamicToolsetID: String]
     let invoke: @MainActor (String,Object,String) async throws -> String
+
+    init(
+        specs: [Object],
+        guidance: String,
+        coreGuidance: String? = nil,
+        deferredGuidance: [DynamicToolsetID: String] = [:],
+        invoke: @escaping @MainActor (String,Object,String) async throws -> String
+    ) {
+        self.specs = specs
+        self.guidance = guidance
+        self.coreGuidance = coreGuidance ?? guidance
+        self.deferredGuidance = deferredGuidance
+        self.invoke = invoke
+    }
 }
 
 struct LocalTools {
@@ -124,6 +140,7 @@ struct LocalTools {
     var fullAccess: () async -> Bool = { false }
     var readOnly = false
     var isolated = false
+    var dynamicToolLoading = false
     var features: TurnTools?
     var projectActions: ProjectActions?
     var workerContext: WorkerContext?

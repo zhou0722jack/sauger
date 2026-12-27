@@ -240,6 +240,15 @@ enum OrchestrationGuide {
         return sections.first { heading.hasSuffix("（\($0.id)）") }?.title ?? "编排指南"
     }
 
+    /// Resolves a reference argument (while running or persisted) to its exact Chinese title.
+    static func title(forReference reference: String?) -> String {
+        guard let raw = reference?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return "编排指南目录"
+        }
+        if raw == "目录" { return "编排指南目录" }
+        return sections.first { $0.id == raw }?.title ?? raw
+    }
+
     static let guidance = """
     Sauger 运行于单进程 iOS 17+（无桌面命令、无外部子进程、无 PTY、无跨机代理）。请区分三类协作工具：
     - 本轮临时子代理（自治主轮次）：list_agent_models、spawn_agent、list_agents、send_message、followup_task、wait_agent、interrupt_agent、stop_agent（默认只读；writable=true 使用隔离文本副本并自动合并无冲突改动）。

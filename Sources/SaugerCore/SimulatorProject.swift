@@ -353,6 +353,16 @@ struct SimulatorCapabilityReport: Equatable, Sendable {
         let compilerSummary = "当前默认包未链接内置原生编译器（交互预览仍可用；需使用 -Nyxian 构建包以启用原生 Swift/Clang 编译与打包）"
         #endif
 
+        #if SAUGER_LIVE_PROCESS
+        let liveProcessAllowed = true
+        let nativeBoundary = "当前构建已启用 AGPL-3.0 LiveProcess.appex 容器运行通道：在宿主与扩展具备 get-task-allow 且本机钥匙串 P12 证书与宿主 Team ID 一致时，可将源码编译打包或已导入 IPA 经隔离 Dylib 化与本机递归重签后，通过 LiveProcess.appex 与原生 FBScene 直接嵌进右侧分屏运行。仅当扩展进程真实拉起且场景激活后才标记为运行中，绝不伪造已启动。"
+        let nyxianNote = "本构建采用路线 1（AGPL-3.0）单应用分屏容器方案：源码编译链接沿用内置 CoreCompiler / MDK 0.11.4；Guest 签名使用 Sauger 纯 Swift Keychain 引擎（零 OpenSSL / 零 ZSign / 绝不导出私钥）；进程与原生界面嵌入通过纯运行期动态加载的 LiveProcess.appex + FBScene 实现（零 .tbd / 零 EPSL / 零 APSL 私有头）。"
+        #else
+        let liveProcessAllowed = false
+        let nativeBoundary = "本机开发签名与原生应用启动已解耦：Sauger 可使用系统钥匙串 SecIdentity / SecKeyCreateSignature 在纯本机完成 Sauger 自产包的开发签名与独立验签（不导出私钥）；但受 iOS / iPadOS 无纯离线本地安装公开 API、AMFI 沙盒保护与 ExtensionKit 仅支持静态预签名 .appex 限制，无法在应用内直接启动新编译或刚签名的原生 Mach-O App。Sauger 绝不绕过系统保护，也不将交互预览、预检、已签/未签 IPA 导出或外部跳转算作已启动。"
+        let nyxianNote = "Nyxian 0.11.4 的 NXBuilder 区分两条路径：export 路径在设备本机编译并打包未签名 IPA（对应 Sauger 的 NativePlan / NativeBuild / NativePackage，现已进一步扩展支持纯本机钥匙串开发签名导出与独立验签）；run 路径依赖 AGPL-3.0-or-later 许可的 LiveContainer / ZSign（依赖 OpenSSL 读取原始 P12 私钥）与 LiveProcess 扩展（声明 com.apple.ar.viewer 与私有 XPCService 键，通过 MH_EXECUTE 改写为 MH_DYLIB、FoundationPrivate.h、litehook、dyld 内部配置指针改写与 TPRO 内存补丁执行）。Sauger 默认构建不启用容器运行，将「交互预览」「原生编译」「手动未签名导出」「本机开发签名导出与验签」「本机启动平台阻塞」明确分离。"
+        #endif
+
         return SimulatorCapabilityReport(
             interactivePreviewSupported: true,
             interactivePreviewScope: "支持工作区内 SwiftUI（App / View / @State / @Binding / 常用容器、按钮、输入、开关、滑块、步进器、选择器、列表、导航与标签页）与 UIKit（UIViewController / UILabel / UIButton / UITextField / UISwitch / UISlider / UIStepper / UISegmentedControl / UIStackView / #selector 动作）的沙盒交互预览；遇不支持语法或系统框架会显式报错或提示，不伪造成功。",
@@ -360,9 +370,9 @@ struct SimulatorCapabilityReport: Equatable, Sendable {
             nativeCompilerSummary: compilerSummary,
             sdkState: sdkManager.inspectInstalled(),
             signingStatus: certificateManager.inspect(now: now),
-            inAppNativeBinaryRunAllowed: false,
-            inAppNativeBinaryBoundary: "本机开发签名与原生应用启动已解耦：Sauger 可使用系统钥匙串 SecIdentity / SecKeyCreateSignature 在纯本机完成 Sauger 自产包的开发签名与独立验签（不导出私钥）；但受 iOS / iPadOS 无纯离线本地安装公开 API、AMFI 沙盒保护与 ExtensionKit 仅支持静态预签名 .appex 限制，无法在应用内直接启动新编译或刚签名的原生 Mach-O App。Sauger 绝不绕过系统保护，也不将交互预览、预检、已签/未签 IPA 导出或外部跳转算作已启动。",
-            nyxianPathComparison: "Nyxian 0.11.4 的 NXBuilder 区分两条路径：export 路径在设备本机编译并打包未签名 IPA（对应 Sauger 的 NativePlan / NativeBuild / NativePackage，现已进一步扩展支持纯本机钥匙串开发签名导出与独立验签）；run 路径依赖 AGPL-3.0-or-later 许可的 LiveContainer / ZSign（依赖 OpenSSL 读取原始 P12 私钥）与 LiveProcess 扩展（声明 com.apple.ar.viewer 与私有 XPCService 键，通过 MH_EXECUTE 改写为 MH_DYLIB、FoundationPrivate.h、litehook、dyld 内部配置指针改写与 TPRO 内存补丁执行）。Sauger 不引入 AGPL/EPSL 或无许可依赖、不导出私钥，将「交互预览」「原生编译」「手动未签名导出」「本机开发签名导出与验签」「本机启动平台阻塞」明确分离。",
+            inAppNativeBinaryRunAllowed: liveProcessAllowed,
+            inAppNativeBinaryBoundary: nativeBoundary,
+            nyxianPathComparison: nyxianNote,
             checkedAt: now
         )
     }

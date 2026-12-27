@@ -5,6 +5,9 @@ import CoreFoundation
 #if canImport(CryptoKit)
 import CryptoKit
 #endif
+#if canImport(Darwin)
+import Darwin
+#endif
 
 // MARK: - Digests (SHA-256 & SHA-1 for Apple CodeResources Compatibility)
 
@@ -1085,6 +1088,41 @@ enum AppleMachOCodeSigner {
             requirementString: reqString
         )
     }
+
+    /// Re-signs an already-signed or unsigned 64-bit arm64 Mach-O (`MH_EXECUTE`, `MH_DYLIB`,
+    /// or `MH_BUNDLE`) by cleanly stripping any previous `LC_CODE_SIGNATURE` and writing a fresh
+    /// Keychain-backed v0x20400 signature (never `CS_ADHOC`).
+    /// For `MH_DYLIB` / `MH_BUNDLE` images, app entitlements are never embedded (`entitlementsDict`
+    /// is forced to `nil` and `execSegFlags` is `0`).
+    static func resignMachO(
+        _ machOData: Data,
+        identifier: String,
+        teamID: String,
+        infoPlistData: Data?,
+        codeResourcesData: Data?,
+        entitlementsDict: [String: Any]? = nil,
+        session: SigningCertificateManager.ActiveSigningSession,
+        signingTime: Date = Date()
+    ) throws -> SignedMachOResult {
+        let (unsignedData, _) = try GuestMachOPatcher.stripCodeSignature(machOData)
+        let layout = try inspectLayout(unsignedData)
+        guard layout.fileType == GuestMachOPatcher.mhExecute
+                || layout.fileType == GuestMachOPatcher.mhDylib
+                || layout.fileType == GuestMachOPatcher.mhBundle else {
+            throw Failure("不支持重签该 Mach-O 文件类型（filetype=\(layout.fileType)）。")
+        }
+        let effectiveEntitlements = (layout.fileType == GuestMachOPatcher.mhExecute) ? entitlementsDict : nil
+        return try signUnsignedMachO(
+            unsignedData,
+            identifier: identifier,
+            teamID: teamID,
+            infoPlistData: infoPlistData,
+            codeResourcesData: codeResourcesData,
+            entitlementsDict: effectiveEntitlements,
+            session: session,
+            signingTime: signingTime
+        )
+    }
 }
 
 // MARK: - Apple CodeResources v2 Plist Builder
@@ -1987,14 +2025,14 @@ enum AppleCodeSignatureVerifier {
         infoPlistData: Data?,
         codeResourcesData: Data?,
         expectMainExecutable: Bool,
-        profile: ProvisioningProfileMetadata,
+        profile: ProvisioningProfileMetadata?,
         context: VerifierContext
     ) throws -> VerifiedMachO {
         let layout = try AppleMachOCodeSigner.inspectLayout(data)
         if expectMainExecutable {
             guard layout.fileType == 2 else { throw Failure("主二进制不是 MH_EXECUTE") }
         } else {
-            guard layout.fileType == 6 else { throw Failure("嵌套二进制不是 MH_DYLIB") }
+            guard layout.fileType == 6 || layout.fileType == 8 else { throw Failure("嵌套二进制不是 MH_DYLIB") }
         }
         guard let sigOff = layout.existingCodeSigDataOff,
               let sigSize = layout.existingCodeSigDataSize,
@@ -2069,6 +2107,10 @@ enum AppleCodeSignatureVerifier {
         if expectMainExecutable {
             guard (execSegFlags & AppleCSMagic.execSegMainBinary) != 0 else {
                 throw Failure("主可执行文件缺少 CS_EXECSEG_MAIN_BINARY 标志。")
+            }
+        } else {
+            guard execSegFlags == 0 else {
+                throw Failure("动态库不应设置 CS_EXECSEG_MAIN_BINARY 标志。")
             }
         }
 
@@ -2171,10 +2213,18 @@ enum AppleCodeSignatureVerifier {
         }
 
         let leafSummary = try X509CertificateInspector.parse(parsedCMS.leafCertificateDER)
-        guard profile.developerCertificateFingerprints.contains(where: {
-            $0.caseInsensitiveCompare(leafSummary.sha256Fingerprint) == .orderedSame
-        }) else {
-            throw Failure("CMS 签名证书（\(leafSummary.commonName)）不在嵌入描述文件的 DeveloperCertificates 列表中。")
+        if let profile {
+            guard profile.developerCertificateFingerprints.contains(where: {
+                $0.caseInsensitiveCompare(leafSummary.sha256Fingerprint) == .orderedSame
+            }) else {
+                throw Failure("CMS 签名证书（\(leafSummary.commonName)）不在嵌入描述文件的 DeveloperCertificates 列表中。")
+            }
+        } else {
+            let leafTeam = LiveProcessProbe.normalizeTeamID(leafSummary.organizationalUnit)
+            let expectedNorm = LiveProcessProbe.normalizeTeamID(expectedTeamID)
+            guard let leafTeam, let expectedNorm, leafTeam == expectedNorm else {
+                throw Failure("CMS 签名证书 Team ID（\(leafSummary.organizationalUnit ?? "缺失")）与预期 Team ID（\(expectedTeamID)）不一致。")
+            }
         }
 
         // Independent cryptographic RSA/ECDSA signature verification over DER SET(signedAttrs)!
@@ -2197,6 +2247,916 @@ enum AppleCodeSignatureVerifier {
             entitlementsXML: parsedXML,
             entitlementsDER: parsedDER
         )
+    }
+
+    /// Independently verifies an unpacked, dylib-patched, recursively re-signed Guest `.app`
+    /// bundle on disk (main dylib page hashes, CMS signature, Team ID, CodeResources sealing,
+    /// and every nested `.framework` / `.dylib`). Does not require a `.mobileprovision`.
+    static func verifyResignedGuestBundle(
+        at appBundleURL: URL,
+        expectedTeamID: String? = nil,
+        context: VerifierContext,
+        now: Date = Date()
+    ) -> CodeSignatureVerificationReport {
+        var checks = [CodeSignatureVerificationCheck]()
+        var bundleID = ""
+        var teamID = ""
+        var signingIdentity = ""
+        var keyAlg = ""
+        var cdHashHex = ""
+        var verifiedFrameworks = [String]()
+        var chainEvaluated = false
+        var chainTrusted = false
+        var chainDetail = ""
+
+        func fail(_ id: String, _ title: String, _ reason: String) -> CodeSignatureVerificationReport {
+            checks.append(CodeSignatureVerificationCheck(id: id, title: title, passed: false, detail: reason))
+            return CodeSignatureVerificationReport(
+                verified: false,
+                bundleID: bundleID,
+                teamID: teamID,
+                signingIdentity: signingIdentity,
+                keyAlgorithm: keyAlg,
+                cdHashSHA256: cdHashHex,
+                frameworksVerified: verifiedFrameworks,
+                entitlementKeys: [],
+                chainTrustEvaluated: chainEvaluated,
+                chainTrustedBySystem: chainTrusted,
+                chainTrustDetail: chainDetail,
+                checks: checks,
+                error: reason
+            )
+        }
+
+        do {
+            let fm = FileManager.default
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: appBundleURL.path, isDirectory: &isDir), isDir.boolValue else {
+                return fail("bundle_dir", "Guest .app 目录", "找不到 Guest 应用目录：\(appBundleURL.lastPathComponent)。")
+            }
+
+            let infoURL = appBundleURL.appendingPathComponent("Info.plist")
+            guard fm.fileExists(atPath: infoURL.path),
+                  let infoData = try? Data(contentsOf: infoURL),
+                  let infoDict = try PropertyListSerialization.propertyList(from: infoData, format: nil) as? [String: Any],
+                  let execName = infoDict["CFBundleExecutable"] as? String,
+                  !execName.isEmpty, !execName.contains("/"), !execName.contains("\\"), !execName.contains(".."),
+                  let plistBundleID = infoDict["CFBundleIdentifier"] as? String, !plistBundleID.isEmpty else {
+                return fail("info_plist", "Guest Info.plist", "Guest 包缺少有效的 Info.plist / CFBundleExecutable / CFBundleIdentifier。")
+            }
+            bundleID = plistBundleID
+
+            let mainExecURL = appBundleURL.appendingPathComponent(execName)
+            guard fm.fileExists(atPath: mainExecURL.path) else {
+                return fail("main_exec", "Guest 主二进制", "找不到 Guest 主二进制：\(execName)。")
+            }
+            #if !os(Windows)
+            if let perms = (try? fm.attributesOfItem(atPath: mainExecURL.path)[.posixPermissions] as? NSNumber)?.uint16Value,
+               (perms & 0o111) == 0 {
+                return fail("exec_perm", "主二进制可执行权限", "Guest 主二进制 \(execName) 缺少 0755 可执行权限。")
+            }
+            #endif
+            let mainData = try Data(contentsOf: mainExecURL)
+
+            // Verify Guest Mach-O dylib patch invariants before full cryptographic verification.
+            try verifyGuestDylibHeaderInvariants(mainData)
+            checks.append(CodeSignatureVerificationCheck(
+                id: "guest_dylib_patch",
+                title: "Guest 主程序 Dylib 化补丁检查",
+                passed: true,
+                detail: "已确认主程序为 MH_DYLIB、清除 MH_PIE、置位 MH_NO_REEXPORTED_DYLIBS、含 LC_ID_DYLIB 且 __PAGEZERO 已收缩。"
+            ))
+
+            // Determine Team ID from expectedTeamID or main CodeDirectory.
+            let resolvedTeamID: String
+            if let expected = LiveProcessProbe.normalizeTeamID(expectedTeamID) {
+                resolvedTeamID = expected
+            } else {
+                resolvedTeamID = try extractCodeDirectoryTeamID(from: mainData)
+            }
+            teamID = resolvedTeamID
+
+            // Verify _CodeSignature/CodeResources exists.
+            let codeResURL = appBundleURL.appendingPathComponent("_CodeSignature/CodeResources")
+            guard fm.fileExists(atPath: codeResURL.path),
+                  let codeResData = try? Data(contentsOf: codeResURL) else {
+                return fail("code_resources", "Guest CodeResources", "缺少 _CodeSignature/CodeResources。")
+            }
+
+            // Recursively verify nested .framework and .dylib items under Frameworks/ and PlugIns/.
+            let nestedCDHashes = try verifyNestedGuestComponents(
+                in: appBundleURL,
+                expectedTeamID: resolvedTeamID,
+                context: context,
+                verifiedList: &verifiedFrameworks
+            )
+            if !verifiedFrameworks.isEmpty {
+                checks.append(CodeSignatureVerificationCheck(
+                    id: "nested_frameworks",
+                    title: "嵌套框架与动态库递归验签",
+                    passed: true,
+                    detail: "已独立验签 \(verifiedFrameworks.count) 项嵌套二进制：\(verifiedFrameworks.joined(separator: "、"))。"
+                ))
+            }
+
+            // Verify root CodeResources seals every regular resource file and nested code CDHash.
+            let verifiedResources = try verifyCodeResourcesDirectory(
+                at: appBundleURL,
+                codeResourcesData: codeResData,
+                mainExecutableName: execName,
+                nestedCDHashes: nestedCDHashes,
+                skipTopLevelContainers: ["Frameworks", "PlugIns", "Watch"]
+            )
+            checks.append(CodeSignatureVerificationCheck(
+                id: "code_resources",
+                title: "Guest CodeResources 资源与嵌套代码密封",
+                passed: true,
+                detail: "已核验 \(verifiedResources) 项资源及 \(nestedCDHashes.count) 项嵌套代码 CDHash，无遗漏或篡改。"
+            ))
+
+            // Verify main Guest dylib Mach-O code pages, special slots (-1/-2/-3), and CMS signature.
+            let mainResult = try verifyMachOBinary(
+                mainData,
+                expectedIdentifier: bundleID,
+                expectedTeamID: resolvedTeamID,
+                infoPlistData: infoData,
+                codeResourcesData: codeResData,
+                expectMainExecutable: false,
+                profile: nil,
+                context: context
+            )
+            guard mainResult.entitlementsXML == nil && mainResult.entitlementsDER == nil else {
+                return fail("guest_entitlements", "Guest Dylib 权限边界", "Guest 主程序已转为 MH_DYLIB，不应携带应用 Entitlements。")
+            }
+            cdHashHex = mainResult.cdHashSHA256.map { String(format: "%02x", $0) }.joined()
+            signingIdentity = mainResult.leafSummary.commonName
+            keyAlg = mainResult.algorithm.rawValue
+            checks.append(CodeSignatureVerificationCheck(
+                id: "macho_and_cms",
+                title: "Guest 主 Dylib 页哈希与 CMS 密码学验签",
+                passed: true,
+                detail: "全部 \(mainResult.codePagesVerified) 个 4KiB 代码页、特殊槽位及 RFC 5652 CMS（\(keyAlg)）密码学签名验证通过 · CDHash=\(cdHashHex.prefix(16))…"
+            ))
+
+            // Certificate chain trust evaluation.
+            let trust = context.evaluateTrust(mainResult.certificatesDER, now)
+            chainEvaluated = trust.evaluated
+            chainTrusted = trust.trusted
+            chainDetail = trust.detail
+            if trust.evaluated && !trust.trusted {
+                return fail("cert_chain_trust", "证书链信任评估", trust.detail)
+            }
+            checks.append(CodeSignatureVerificationCheck(
+                id: "cert_chain_trust",
+                title: "证书链信任评估",
+                passed: true,
+                detail: trust.detail
+            ))
+
+            return CodeSignatureVerificationReport(
+                verified: true,
+                bundleID: bundleID,
+                teamID: teamID,
+                signingIdentity: signingIdentity,
+                keyAlgorithm: keyAlg,
+                cdHashSHA256: cdHashHex,
+                frameworksVerified: verifiedFrameworks,
+                entitlementKeys: [],
+                chainTrustEvaluated: chainEvaluated,
+                chainTrustedBySystem: chainTrusted,
+                chainTrustDetail: chainDetail,
+                checks: checks,
+                error: nil
+            )
+        } catch {
+            return fail("guest_verification_error", "Guest 独立代码签名验签", error.localizedDescription)
+        }
+    }
+
+    private static func verifyGuestDylibHeaderInvariants(_ data: Data) throws {
+        let layout = try AppleMachOCodeSigner.inspectLayout(data)
+        guard layout.fileType == GuestMachOPatcher.mhDylib else {
+            throw Failure("Guest 主程序尚未转为 MH_DYLIB（filetype=\(layout.fileType)）。")
+        }
+        let flags = data.readLE32(at: 24)
+        guard (flags & GuestMachOPatcher.mhFlagPIE) == 0 else {
+            throw Failure("Guest 主程序仍残留 MH_PIE 标志。")
+        }
+        guard (flags & GuestMachOPatcher.mhFlagNoReexportedDylibs) != 0 else {
+            throw Failure("Guest 主程序缺少 MH_NO_REEXPORTED_DYLIBS 标志。")
+        }
+        var offset = 32
+        let cmdsEnd = 32 + Int(layout.sizeofcmds)
+        var hasIdDylib = false
+        for _ in 0..<layout.ncmds {
+            let cmd = data.readLE32(at: offset)
+            let cmdsize = Int(data.readLE32(at: offset + 4))
+            if cmd == GuestMachOPatcher.lcIdDylib {
+                hasIdDylib = true
+            } else if cmd == GuestMachOPatcher.lcSegment64 && cmdsize >= 72 {
+                let segNameBytes = data[(offset + 8)..<(offset + 24)].prefix { $0 != 0 }
+                if String(bytes: segNameBytes, encoding: .utf8) == "__PAGEZERO" {
+                    let vmaddr = data.readLE64(at: offset + 24)
+                    let vmsize = data.readLE64(at: offset + 32)
+                    guard vmaddr == GuestMachOPatcher.shrunkPagezeroVMAddr,
+                          vmsize == GuestMachOPatcher.shrunkPagezeroVMSize else {
+                        throw Failure("Guest 主程序 __PAGEZERO 未收缩至安全范围（0xFFFFC000 / 0x4000）。")
+                    }
+                }
+            }
+            offset += cmdsize
+        }
+        guard offset == cmdsEnd, hasIdDylib else {
+            throw Failure("Guest 主程序缺少 LC_ID_DYLIB 加载命令。")
+        }
+    }
+
+    private static func extractCodeDirectoryTeamID(from data: Data) throws -> String {
+        let layout = try AppleMachOCodeSigner.inspectLayout(data)
+        guard let sigOff = layout.existingCodeSigDataOff,
+              let sigSize = layout.existingCodeSigDataSize,
+              sigOff > 0, sigSize >= 32, sigOff + sigSize <= data.count else {
+            throw Failure("Guest 二进制缺少 LC_CODE_SIGNATURE。")
+        }
+        let sb = Data(data[sigOff..<(sigOff + sigSize)])
+        guard sb.readBE32(at: 0) == AppleCSMagic.embeddedSignature else {
+            throw Failure("Guest SuperBlob 魔数无效。")
+        }
+        let sbLen = Int(sb.readBE32(at: 4))
+        let sbCount = Int(sb.readBE32(at: 8))
+        guard sbLen <= sigSize, sbCount >= 1, sbCount <= 16, 12 + sbCount * 8 <= sbLen else {
+            throw Failure("Guest SuperBlob 结构无效。")
+        }
+        for i in 0..<sbCount {
+            if sb.readBE32(at: 12 + i * 8) == AppleCSMagic.slotCodeDirectory {
+                let off = Int(sb.readBE32(at: 16 + i * 8))
+                guard off + 88 <= sbLen else { break }
+                let cdLen = Int(sb.readBE32(at: off + 4))
+                guard cdLen >= 88, off + cdLen <= sbLen else { break }
+                let cd = Data(sb[off..<(off + cdLen)])
+                let teamOff = Int(cd.readBE32(at: 48))
+                guard teamOff >= 88, teamOff < cd.count else { break }
+                let slice = cd[teamOff...].prefix { $0 != 0 }
+                if let text = String(bytes: slice, encoding: .utf8), !text.isEmpty {
+                    return text
+                }
+            }
+        }
+        throw Failure("无法从 Guest CodeDirectory 读取 Team ID。")
+    }
+
+    private static func verifyNestedGuestComponents(
+        in containerURL: URL,
+        expectedTeamID: String,
+        context: VerifierContext,
+        verifiedList: inout [String]
+    ) throws -> [String: Data] {
+        let fm = FileManager.default
+        var nestedCDHashes = [String: Data]()
+        for subdirName in ["Frameworks", "PlugIns"] {
+            let subdirURL = containerURL.appendingPathComponent(subdirName, isDirectory: true)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: subdirURL.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            let items = try fm.contentsOfDirectory(atPath: subdirURL.path).sorted()
+            for item in items {
+                guard !item.hasPrefix(".") else { continue }
+                let itemURL = subdirURL.appendingPathComponent(item)
+                let relPath = "\(subdirName)/\(item)"
+                if item.hasSuffix(".appex") || item.hasSuffix(".app") {
+                    continue
+                }
+                if item.hasSuffix(".framework") {
+                    var fwIsDir: ObjCBool = false
+                    guard fm.fileExists(atPath: itemURL.path, isDirectory: &fwIsDir), fwIsDir.boolValue else { continue }
+                    let fwCDHash20 = try verifyResignedFramework(
+                        at: itemURL,
+                        relativeLabel: relPath,
+                        expectedTeamID: expectedTeamID,
+                        context: context,
+                        verifiedList: &verifiedList
+                    )
+                    nestedCDHashes[relPath] = fwCDHash20
+                } else if item.hasSuffix(".dylib") {
+                    let dylibData = try Data(contentsOf: itemURL)
+                    let dylibCheck = try verifyMachOBinary(
+                        dylibData,
+                        expectedIdentifier: item,
+                        expectedTeamID: expectedTeamID,
+                        infoPlistData: nil,
+                        codeResourcesData: nil,
+                        expectMainExecutable: false,
+                        profile: nil,
+                        context: context
+                    )
+                    guard dylibCheck.entitlementsXML == nil && dylibCheck.entitlementsDER == nil else {
+                        throw Failure("嵌套动态库 \(relPath) 不应携带应用 Entitlements。")
+                    }
+                    nestedCDHashes[relPath] = Data(dylibCheck.cdHashSHA256.prefix(20))
+                    verifiedList.append(relPath)
+                }
+            }
+        }
+        return nestedCDHashes
+    }
+
+    private static func verifyResignedFramework(
+        at fwURL: URL,
+        relativeLabel: String,
+        expectedTeamID: String,
+        context: VerifierContext,
+        verifiedList: inout [String]
+    ) throws -> Data {
+        let fm = FileManager.default
+        let fwFolderName = fwURL.lastPathComponent
+        let defaultName = String(fwFolderName.dropLast(".framework".count))
+
+        let infoURL = fwURL.appendingPathComponent("Info.plist")
+        let fwInfoData: Data? = fm.fileExists(atPath: infoURL.path) ? try Data(contentsOf: infoURL) : nil
+        let fwInfoDict: [String: Any]? = try fwInfoData.flatMap {
+            try PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any]
+        }
+        let execName = (fwInfoDict?["CFBundleExecutable"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultName
+        let fwIdent = (fwInfoDict?["CFBundleIdentifier"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? execName
+
+        // Verify nested Frameworks/ inside this framework first (inside-out).
+        let subNested = try verifyNestedGuestComponents(
+            in: fwURL,
+            expectedTeamID: expectedTeamID,
+            context: context,
+            verifiedList: &verifiedList
+        )
+
+        let codeResURL = fwURL.appendingPathComponent("_CodeSignature/CodeResources")
+        let fwCodeResData: Data? = fm.fileExists(atPath: codeResURL.path) ? try Data(contentsOf: codeResURL) : nil
+        let fwResources = try AppleGuestBundleResigner.collectRegularResourceFiles(
+            in: fwURL,
+            mainExecutableName: execName,
+            skipTopLevelContainers: ["Frameworks", "PlugIns", "Watch"]
+        )
+        if !fwResources.isEmpty || !subNested.isEmpty {
+            guard let fwCodeResData else {
+                throw Failure("嵌套框架 \(relativeLabel) 缺少 _CodeSignature/CodeResources。")
+            }
+            _ = try verifyCodeResourcesDirectory(
+                at: fwURL,
+                codeResourcesData: fwCodeResData,
+                mainExecutableName: execName,
+                nestedCDHashes: subNested,
+                skipTopLevelContainers: ["Frameworks", "PlugIns", "Watch"]
+            )
+        } else if let fwCodeResData {
+            _ = try verifyCodeResourcesDirectory(
+                at: fwURL,
+                codeResourcesData: fwCodeResData,
+                mainExecutableName: execName,
+                nestedCDHashes: subNested,
+                skipTopLevelContainers: ["Frameworks", "PlugIns", "Watch"]
+            )
+        }
+
+        let fwBinURL = fwURL.appendingPathComponent(execName)
+        guard fm.fileExists(atPath: fwBinURL.path) else {
+            throw Failure("嵌套框架 \(relativeLabel) 缺少主二进制 \(execName)。")
+        }
+        let fwBinData = try Data(contentsOf: fwBinURL)
+        let fwCheck = try verifyMachOBinary(
+            fwBinData,
+            expectedIdentifier: fwIdent,
+            expectedTeamID: expectedTeamID,
+            infoPlistData: fwInfoData,
+            codeResourcesData: fwCodeResData,
+            expectMainExecutable: false,
+            profile: nil,
+            context: context
+        )
+        guard fwCheck.entitlementsXML == nil && fwCheck.entitlementsDER == nil else {
+            throw Failure("嵌套框架 \(relativeLabel) 不应携带应用 Entitlements。")
+        }
+        verifiedList.append(relativeLabel)
+        return Data(fwCheck.cdHashSHA256.prefix(20))
+    }
+
+    private static func verifyCodeResourcesDirectory(
+        at bundleURL: URL,
+        codeResourcesData: Data,
+        mainExecutableName: String,
+        nestedCDHashes: [String: Data],
+        skipTopLevelContainers: Set<String>
+    ) throws -> Int {
+        guard let codeResDict = try PropertyListSerialization.propertyList(from: codeResourcesData, format: nil) as? [String: Any],
+              let files2 = codeResDict["files2"] as? [String: Any] else {
+            throw Failure("无法解析 _CodeSignature/CodeResources。")
+        }
+        let files1 = codeResDict["files"] as? [String: Data] ?? [:]
+
+        let actualResources = try AppleGuestBundleResigner.collectRegularResourceFiles(
+            in: bundleURL,
+            mainExecutableName: mainExecutableName,
+            skipTopLevelContainers: skipTopLevelContainers
+        )
+
+        var verifiedCount = 0
+        for (rel, data) in actualResources {
+            guard let f2 = files2[rel] as? [String: Any],
+                  let expectedSHA1 = f2["hash"] as? Data,
+                  let expectedSHA256 = f2["hash2"] as? Data else {
+                throw Failure("发现未受 CodeResources 密封的资源文件：\(rel)。")
+            }
+            let actualSHA1 = AppleCodeSigningDigest.sha1(data)
+            let actualSHA256 = AppleCodeSigningDigest.sha256(data)
+            guard actualSHA1 == expectedSHA1, actualSHA256 == expectedSHA256 else {
+                throw Failure("资源文件 \(rel) 哈希与 CodeResources 不一致（疑似已被篡改）。")
+            }
+            if let f1 = files1[rel], f1 != actualSHA1 {
+                throw Failure("资源文件 \(rel) 与 CodeResources files SHA-1 不一致。")
+            }
+            verifiedCount += 1
+        }
+
+        for (sealedKey, rawMeta) in files2 {
+            if let expectedNestedCD = nestedCDHashes[sealedKey] {
+                guard let meta = rawMeta as? [String: Any],
+                      let recorded = meta["cdhash"] as? Data,
+                      recorded == expectedNestedCD else {
+                    throw Failure("CodeResources 中 \(sealedKey) 的 cdhash 与实际签名不一致。")
+                }
+            } else {
+                guard actualResources[sealedKey] != nil else {
+                    throw Failure("CodeResources 声明的资源文件缺失：\(sealedKey)。")
+                }
+            }
+        }
+        for nestedPath in nestedCDHashes.keys {
+            guard files2[nestedPath] != nil else {
+                throw Failure("嵌套组件 \(nestedPath) 未记录在 CodeResources 中。")
+            }
+        }
+        return verifiedCount
+    }
+}
+
+// MARK: - Kernel Library Validation Verifier (F_ADDFILESIGS_RETURN + F_CHECK_LV)
+
+struct GuestKernelLVResult: Codable, Equatable, Sendable {
+    let evaluated: Bool
+    let passed: Bool
+    let detail: String
+    let errnoValue: Int32?
+}
+
+enum AppleGuestKernelVerifier {
+    /// On iOS and macOS, attaches the Mach-O's embedded code signature to the vnode via
+    /// `F_ADDFILESIGS_RETURN` and runs `F_CHECK_LV` to verify kernel Library Validation
+    /// allows mapping this binary into the calling process.
+    /// On non-Apple platforms (Windows/Linux), honestly returns `evaluated: false`.
+    static func verifyLibraryValidation(at executableURL: URL) -> GuestKernelLVResult {
+        #if os(iOS) || os(macOS)
+        do {
+            let data = try Data(contentsOf: executableURL, options: .mappedIfSafe)
+            let layout = try AppleMachOCodeSigner.inspectLayout(data)
+            guard let sigOff = layout.existingCodeSigDataOff,
+                  let sigSize = layout.existingCodeSigDataSize,
+                  sigOff > 0, sigSize > 0 else {
+                return GuestKernelLVResult(
+                    evaluated: true,
+                    passed: false,
+                    detail: "内核 F_CHECK_LV 检查失败：二进制缺少有效 LC_CODE_SIGNATURE。",
+                    errnoValue: nil
+                )
+            }
+
+            let fd = open(executableURL.path, O_RDONLY | O_CLOEXEC)
+            guard fd >= 0 else {
+                let err = errno
+                return GuestKernelLVResult(
+                    evaluated: true,
+                    passed: false,
+                    detail: "内核 F_CHECK_LV 无法打开二进制（errno=\(err)）。",
+                    errnoValue: err
+                )
+            }
+            defer { close(fd) }
+
+            var siginfo = fsignatures_t()
+            siginfo.fs_file_start = 0
+            siginfo.fs_blob_start = UnsafeMutableRawPointer(bitPattern: sigOff)
+            siginfo.fs_blob_size = sigSize
+            let addRet = fcntl(fd, F_ADDFILESIGS_RETURN, &siginfo)
+            if addRet != 0 {
+                let err = errno
+                let msg = String(cString: strerror(err))
+                return GuestKernelLVResult(
+                    evaluated: true,
+                    passed: false,
+                    detail: "F_ADDFILESIGS_RETURN 未通过（errno=\(err)：\(msg)）。",
+                    errnoValue: err
+                )
+            }
+
+            var errorBuffer = [CChar](repeating: 0, count: 1024)
+            let lvRet: Int32 = errorBuffer.withUnsafeMutableBytes { rawBuf in
+                var checkInfo = fchecklv_t()
+                checkInfo.lv_file_start = 0
+                checkInfo.lv_error_message_size = rawBuf.count
+                checkInfo.lv_error_message = rawBuf.baseAddress
+                return fcntl(fd, F_CHECK_LV, &checkInfo)
+            }
+            if lvRet == 0 {
+                return GuestKernelLVResult(
+                    evaluated: true,
+                    passed: true,
+                    detail: "内核 F_ADDFILESIGS_RETURN 与 F_CHECK_LV 验证通过，允许本进程 dlopen 加载。",
+                    errnoValue: nil
+                )
+            }
+            let err = errno
+            let kernelMsg = String(cString: errorBuffer)
+            let sysMsg = String(cString: strerror(err))
+            let combined = kernelMsg.isEmpty ? sysMsg : kernelMsg
+            return GuestKernelLVResult(
+                evaluated: true,
+                passed: false,
+                detail: "内核 F_CHECK_LV 拒绝加载（errno=\(err)：\(combined)）。",
+                errnoValue: err
+            )
+        } catch {
+            return GuestKernelLVResult(
+                evaluated: true,
+                passed: false,
+                detail: "内核 F_CHECK_LV 准备失败：\(error.localizedDescription)",
+                errnoValue: nil
+            )
+        }
+        #else
+        return GuestKernelLVResult(
+            evaluated: false,
+            passed: false,
+            detail: "非 Apple 平台未评估内核 F_CHECK_LV（仅在 iOS / macOS 真机运行）。",
+            errnoValue: nil
+        )
+        #endif
+    }
+}
+
+// MARK: - On-Device Guest Bundle Recursive Dylib Patcher & Keychain Resigner
+
+struct GuestBundleResignOutcome: Sendable {
+    let bundleID: String
+    let executableName: String
+    let teamID: String
+    let cdHashSHA256: String
+    let mainPatchReport: GuestMachOPatchReport
+    let nestedBinariesSigned: [String]
+    let skippedItems: [String]
+    let verification: CodeSignatureVerificationReport
+    let kernelLV: GuestKernelLVResult
+}
+
+enum AppleGuestBundleResigner {
+    /// Performs inside-out recursive Mach-O patching and Keychain-backed re-signing on an
+    /// unpacked Guest `.app` directory (e.g. `Runtime/Bundle/<App>.app`).
+    /// Does NOT require a per-Guest `.mobileprovision`: iOS `F_CHECK_LV` checks certificate trust,
+    /// Team ID equality with the host process, and valid CodeDirectory/CMS signatures.
+    static func resignGuestAppBundle(
+        at appBundleURL: URL,
+        session: SigningCertificateManager.ActiveSigningSession,
+        expectedHostTeamID: String?,
+        signingTime: Date = Date()
+    ) throws -> GuestBundleResignOutcome {
+        let fm = FileManager.default
+        guard let certTeamID = LiveProcessProbe.normalizeTeamID(session.context.record.organizationalUnit),
+              !certTeamID.isEmpty else {
+            throw Failure("本机钥匙串 P12 证书缺少 Team ID（OU 字段），无法为 Guest 容器执行重签。")
+        }
+        if let hostTeam = LiveProcessProbe.normalizeTeamID(expectedHostTeamID) {
+            guard certTeamID == hostTeam else {
+                throw Failure("Team ID 不匹配：宿主 Team ID（\(hostTeam)）与本机 P12 证书 Team ID（\(certTeamID)）不一致，已阻断容器重签（真机 F_CHECK_LV 要求两者一致）。")
+            }
+        }
+
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: appBundleURL.path, isDirectory: &isDir), isDir.boolValue else {
+            throw Failure("找不到待重签的 Guest .app 目录。")
+        }
+
+        let infoURL = appBundleURL.appendingPathComponent("Info.plist")
+        let infoData = try Data(contentsOf: infoURL)
+        guard let infoDict = try PropertyListSerialization.propertyList(from: infoData, format: nil) as? [String: Any],
+              let execName = infoDict["CFBundleExecutable"] as? String,
+              !execName.isEmpty, !execName.contains("/"), !execName.contains("\\"), !execName.contains(".."),
+              let bundleID = infoDict["CFBundleIdentifier"] as? String, !bundleID.isEmpty else {
+            throw Failure("Guest Info.plist 缺少有效的 CFBundleExecutable 或 CFBundleIdentifier。")
+        }
+
+        let mainExecURL = appBundleURL.appendingPathComponent(execName)
+        guard fm.fileExists(atPath: mainExecURL.path) else {
+            throw Failure("Guest 目录缺少主程序：\(execName)。")
+        }
+
+        var signedNestedNames = [String]()
+        var skippedItems = [String]()
+
+        // 1. Recursively patch & re-sign nested .framework and .dylib components inside-out.
+        let nestedSealed = try resignNestedComponents(
+            in: appBundleURL,
+            teamID: certTeamID,
+            session: session,
+            signingTime: signingTime,
+            signedList: &signedNestedNames,
+            skippedList: &skippedItems
+        )
+
+        // 2. Collect all regular resource files (excluding _CodeSignature/, Info.plist, main binary, Frameworks/, PlugIns/, Watch/).
+        let resources = try collectRegularResourceFiles(
+            in: appBundleURL,
+            mainExecutableName: execName,
+            skipTopLevelContainers: ["Frameworks", "PlugIns", "Watch"]
+        )
+        let codeResourcesData = try AppleCodeResourcesBuilder.build(
+            resourceFiles: resources,
+            nestedCode: nestedSealed
+        )
+
+        let codeSigDir = appBundleURL.appendingPathComponent("_CodeSignature", isDirectory: true)
+        if fm.fileExists(atPath: codeSigDir.path) {
+            try fm.removeItem(at: codeSigDir)
+        }
+        try fm.createDirectory(at: codeSigDir, withIntermediateDirectories: true)
+        try codeResourcesData.write(to: codeSigDir.appendingPathComponent("CodeResources"), options: .atomic)
+
+        // 3. Patch main executable to MH_DYLIB and re-sign via Keychain (no app entitlements).
+        let rawMainData = try Data(contentsOf: mainExecURL)
+        let (patchedMainData, patchReport) = try GuestMachOPatcher.patchExecutableToDylib(
+            rawMainData,
+            installName: "@rpath/\(execName)"
+        )
+        let signedMain = try AppleMachOCodeSigner.resignMachO(
+            patchedMainData,
+            identifier: bundleID,
+            teamID: certTeamID,
+            infoPlistData: infoData,
+            codeResourcesData: codeResourcesData,
+            entitlementsDict: nil,
+            session: session,
+            signingTime: signingTime
+        )
+        try signedMain.signedData.write(to: mainExecURL, options: .atomic)
+        #if !os(Windows)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mainExecURL.path)
+        #endif
+
+        // 4. Mandatory independent cryptographic verification (fail-closed!).
+        let verifyCtx = AppleCodeSignatureVerifier.VerifierContext(
+            verifySignature: { cert, attrs, sig, alg in
+                try session.verifyCodeDirectoryCMSSignature(
+                    certificateDER: cert,
+                    derSignedAttrsSet: attrs,
+                    signature: sig,
+                    algorithm: alg
+                )
+            },
+            verifyCMSSignature: { cert, msg, sig, alg in
+                try session.verifyCMSSignature(
+                    certificateDER: cert,
+                    message: msg,
+                    signature: sig,
+                    algorithm: alg
+                )
+            },
+            evaluateTrust: { certs, date in
+                session.evaluateCertificateChainTrust(certs, now: date)
+            }
+        )
+        let verification = AppleCodeSignatureVerifier.verifyResignedGuestBundle(
+            at: appBundleURL,
+            expectedTeamID: certTeamID,
+            context: verifyCtx,
+            now: signingTime
+        )
+        guard verification.verified else {
+            throw Failure("Guest 容器重签后独立验签未通过：\(verification.error ?? "未知验签错误")")
+        }
+
+        // 5. Kernel F_CHECK_LV check (evaluated on iOS/macOS; honest non-evaluated result on Windows/Linux).
+        let kernelLV = AppleGuestKernelVerifier.verifyLibraryValidation(at: mainExecURL)
+
+        return GuestBundleResignOutcome(
+            bundleID: bundleID,
+            executableName: execName,
+            teamID: certTeamID,
+            cdHashSHA256: verification.cdHashSHA256,
+            mainPatchReport: patchReport,
+            nestedBinariesSigned: signedNestedNames,
+            skippedItems: skippedItems,
+            verification: verification,
+            kernelLV: kernelLV
+        )
+    }
+
+    private static func resignNestedComponents(
+        in containerURL: URL,
+        teamID: String,
+        session: SigningCertificateManager.ActiveSigningSession,
+        signingTime: Date,
+        signedList: inout [String],
+        skippedList: inout [String]
+    ) throws -> [AppleCodeResourcesBuilder.NestedSealedCode] {
+        let fm = FileManager.default
+        var sealed = [AppleCodeResourcesBuilder.NestedSealedCode]()
+
+        // Explicitly record Watch/ bundles as skipped (not loadable via dlopen).
+        let watchURL = containerURL.appendingPathComponent("Watch", isDirectory: true)
+        var watchIsDir: ObjCBool = false
+        if fm.fileExists(atPath: watchURL.path, isDirectory: &watchIsDir), watchIsDir.boolValue {
+            for item in (try? fm.contentsOfDirectory(atPath: watchURL.path).sorted()) ?? [] where !item.hasPrefix(".") {
+                skippedList.append("Watch/\(item)")
+            }
+        }
+
+        for subdirName in ["Frameworks", "PlugIns"] {
+            let subdirURL = containerURL.appendingPathComponent(subdirName, isDirectory: true)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: subdirURL.path, isDirectory: &isDir), isDir.boolValue else { continue }
+            let items = try fm.contentsOfDirectory(atPath: subdirURL.path).sorted()
+            for item in items {
+                try Task.checkCancellation()
+                guard !item.hasPrefix(".") else { continue }
+                let itemURL = subdirURL.appendingPathComponent(item)
+                let relPath = "\(subdirName)/\(item)"
+
+                if item.hasSuffix(".appex") || item.hasSuffix(".app") {
+                    skippedList.append(relPath)
+                    continue
+                }
+
+                if item.hasSuffix(".framework") {
+                    var fwIsDir: ObjCBool = false
+                    guard fm.fileExists(atPath: itemURL.path, isDirectory: &fwIsDir), fwIsDir.boolValue else {
+                        skippedList.append(relPath)
+                        continue
+                    }
+                    let nestedCode = try resignFramework(
+                        at: itemURL,
+                        relativePath: relPath,
+                        teamID: teamID,
+                        session: session,
+                        signingTime: signingTime,
+                        signedList: &signedList,
+                        skippedList: &skippedList
+                    )
+                    sealed.append(nestedCode)
+                } else if item.hasSuffix(".dylib") {
+                    let rawData = try Data(contentsOf: itemURL)
+                    let (prepped, _) = try GuestMachOPatcher.prepareNestedLibrary(rawData)
+                    let signed = try AppleMachOCodeSigner.resignMachO(
+                        prepped,
+                        identifier: item,
+                        teamID: teamID,
+                        infoPlistData: nil,
+                        codeResourcesData: nil,
+                        entitlementsDict: nil,
+                        session: session,
+                        signingTime: signingTime
+                    )
+                    try signed.signedData.write(to: itemURL, options: .atomic)
+                    #if !os(Windows)
+                    try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: itemURL.path)
+                    #endif
+                    sealed.append(AppleCodeResourcesBuilder.NestedSealedCode(
+                        relativePath: relPath,
+                        cdHash20: Data(signed.cdHashSHA256.prefix(20)),
+                        requirement: signed.requirementString
+                    ))
+                    signedList.append(relPath)
+                }
+            }
+        }
+        return sealed
+    }
+
+    private static func resignFramework(
+        at fwURL: URL,
+        relativePath: String,
+        teamID: String,
+        session: SigningCertificateManager.ActiveSigningSession,
+        signingTime: Date,
+        signedList: inout [String],
+        skippedList: inout [String]
+    ) throws -> AppleCodeResourcesBuilder.NestedSealedCode {
+        let fm = FileManager.default
+        let fwFolderName = fwURL.lastPathComponent
+        let defaultName = String(fwFolderName.dropLast(".framework".count))
+
+        let infoURL = fwURL.appendingPathComponent("Info.plist")
+        let fwInfoData: Data? = fm.fileExists(atPath: infoURL.path) ? try Data(contentsOf: infoURL) : nil
+        let fwInfoDict: [String: Any]? = try fwInfoData.flatMap {
+            try PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any]
+        }
+        let execName = (fwInfoDict?["CFBundleExecutable"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? defaultName
+        let fwIdent = (fwInfoDict?["CFBundleIdentifier"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? execName
+
+        // Inside-out: sign any frameworks/dylibs nested inside this framework first.
+        let subNested = try resignNestedComponents(
+            in: fwURL,
+            teamID: teamID,
+            session: session,
+            signingTime: signingTime,
+            signedList: &signedList,
+            skippedList: &skippedList
+        )
+
+        let fwResources = try collectRegularResourceFiles(
+            in: fwURL,
+            mainExecutableName: execName,
+            skipTopLevelContainers: ["Frameworks", "PlugIns", "Watch"]
+        )
+        let fwCodeSigDir = fwURL.appendingPathComponent("_CodeSignature", isDirectory: true)
+        if fm.fileExists(atPath: fwCodeSigDir.path) {
+            try fm.removeItem(at: fwCodeSigDir)
+        }
+
+        let fwCodeResData: Data?
+        if !fwResources.isEmpty || !subNested.isEmpty {
+            let built = try AppleCodeResourcesBuilder.build(resourceFiles: fwResources, nestedCode: subNested)
+            try fm.createDirectory(at: fwCodeSigDir, withIntermediateDirectories: true)
+            try built.write(to: fwCodeSigDir.appendingPathComponent("CodeResources"), options: .atomic)
+            fwCodeResData = built
+        } else {
+            fwCodeResData = nil
+        }
+
+        let fwBinURL = fwURL.appendingPathComponent(execName)
+        guard fm.fileExists(atPath: fwBinURL.path) else {
+            throw Failure("嵌套框架 \(relativePath) 缺少主二进制 \(execName)。")
+        }
+        let rawBin = try Data(contentsOf: fwBinURL)
+        let (prepped, _) = try GuestMachOPatcher.prepareNestedLibrary(rawBin)
+        let signed = try AppleMachOCodeSigner.resignMachO(
+            prepped,
+            identifier: fwIdent,
+            teamID: teamID,
+            infoPlistData: fwInfoData,
+            codeResourcesData: fwCodeResData,
+            entitlementsDict: nil,
+            session: session,
+            signingTime: signingTime
+        )
+        try signed.signedData.write(to: fwBinURL, options: .atomic)
+        #if !os(Windows)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: fwBinURL.path)
+        #endif
+
+        signedList.append(relativePath)
+        return AppleCodeResourcesBuilder.NestedSealedCode(
+            relativePath: relativePath,
+            cdHash20: Data(signed.cdHashSHA256.prefix(20)),
+            requirement: signed.requirementString
+        )
+    }
+
+    static func collectRegularResourceFiles(
+        in bundleURL: URL,
+        mainExecutableName: String,
+        skipTopLevelContainers: Set<String>
+    ) throws -> [String: Data] {
+        let fm = FileManager.default
+        let rootResolved = bundleURL.resolvingSymlinksInPath()
+        let rootComponents = rootResolved.pathComponents
+        var resources = [String: Data]()
+
+        func walk(_ dirURL: URL, relPrefix: String) throws {
+            let entries = try fm.contentsOfDirectory(atPath: dirURL.path).sorted()
+            for name in entries {
+                if name == ".DS_Store" || name.hasPrefix("._") { continue }
+                let rel = relPrefix.isEmpty ? name : "\(relPrefix)/\(name)"
+                if relPrefix.isEmpty {
+                    if name == "_CodeSignature" || name == "Info.plist" || name == mainExecutableName {
+                        continue
+                    }
+                    if skipTopLevelContainers.contains(name) {
+                        continue
+                    }
+                }
+                let childURL = dirURL.appendingPathComponent(name)
+                let attrs = try fm.attributesOfItem(atPath: childURL.path)
+                let fileType = attrs[.type] as? FileAttributeType
+                if fileType == .typeSymbolicLink {
+                    throw Failure("Guest 容器内不允许存在符号链接：\(rel)")
+                }
+                let resolved = childURL.resolvingSymlinksInPath()
+                guard resolved.pathComponents.starts(with: rootComponents) else {
+                    throw Failure("检测到超出 Guest 容器边界的路径：\(rel)")
+                }
+                if fileType == .typeDirectory {
+                    try walk(childURL, relPrefix: rel)
+                } else if fileType == .typeRegular {
+                    resources[rel] = try Data(contentsOf: childURL)
+                }
+            }
+        }
+
+        try walk(bundleURL, relPrefix: "")
+        return resources
     }
 }
 

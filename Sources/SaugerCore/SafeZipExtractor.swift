@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(zlib)
+import zlib
+#endif
 #if canImport(Compression)
 import Compression
 #endif
@@ -321,7 +324,239 @@ enum SafeZipExtractor {
         return lo | (hi << 32)
     }
 
-    private static func parseCentralDirectory(data: Data, limits: Limits) throws -> [CentralEntry] {
+    /// Inspect a private, immutable staging file. Never materialize entry paths on
+    /// disk. Validate all output but keep at most a small caller-selected prefix.
+    static func inspectFiles(_ archive: URL, limits: Limits,
+                             prefixLimit: (String) -> Int,
+                             visit: (String, Data?, Int) throws -> Void) throws {
+        let file = try FileHandle(forReadingFrom: archive)
+        defer { try? file.close() }
+        let length = try file.seekToEnd()
+        guard length >= 22, length <= limits.maxArchiveBytes else { throw Failure("IPA 为空或超过大小上限") }
+        let tailSize = min(Int(length), 65_557)
+        let tail = try read(file, offset: Int(length) - tailSize, count: tailSize)
+        let eocd = try endOfDirectory(tail)
+        let count = Int(try readU16(tail, at: eocd + 10))
+        let size = Int(try readU32(tail, at: eocd + 12))
+        let offset = Int(try readU32(tail, at: eocd + 16))
+        guard count > 0, count <= limits.maxEntries,
+              try readU32(tail, at: eocd + 4) == 0, try readU16(tail, at: eocd + 8) == count,
+              size <= 8 << 20, offset + size == Int(length) - tailSize + eocd else {
+            throw Failure("IPA 需要单卷 ZIP32 格式和完整的中央目录，且条目数不能超过上限")
+        }
+        let directory = try read(file, offset: offset, count: size)
+        let entries = try parseEntries(directory, start: 0, end: size, count: count, strict: true)
+        var paths = Set<String>(), files = Set<String>()
+        var remaining = limits.maxTotalBytes
+        for entry in entries {
+            try Task.checkCancellation()
+            let path = try sanitizeEntryPath(entry.name).lowercased()
+            guard path.split(separator: "/").count <= 32, paths.insert(path).inserted,
+                  [0, 0o040000, 0o100000].contains(entry.fileType),
+                  entry.isDirectory == entry.name.hasSuffix("/"),
+                  !(entry.isDirectory && entry.fileType == 0o100000),
+                  !entry.isDirectory || entry.uncompressedSize == 0,
+                  entry.uncompressedSize <= min(limits.maxFileBytes, remaining) else {
+                throw Failure("IPA 含重复路径、链接、特殊文件或超过解包上限")
+            }
+            remaining -= Int64(entry.uncompressedSize)
+            if !entry.isDirectory { files.insert(path) }
+        }
+        for path in paths {
+            for slash in path.indices where path[slash] == "/" {
+                guard !files.contains(String(path[..<slash])) else { throw Failure("IPA 中的文件和目录冲突") }
+            }
+        }
+        let offsets = try checkLocalHeaders(entries, file: file, end: offset)
+        // Process plists first even when an executable precedes Info.plist.
+        for plist in [true, false] {
+            for entry in entries where entry.name.hasSuffix("/Info.plist") == plist {
+                try Task.checkCancellation()
+                guard let start = offsets[entry.name] else { throw Failure("找不到 IPA 数据") }
+                let limit = min(1 << 20, max(0, prefixLimit(entry.name)))
+                let prefix = try inspectPayload(entry, file: file, start: start, captureStart: 0, limit: limit)
+                try visit(entry.name, entry.isDirectory ? nil : prefix, Int(entry.uncompressedSize))
+            }
+        }
+    }
+
+    /// Reads a bounded byte window `[offset ..< offset + length)` from a single verified entry
+    /// in an archive without materializing the full entry in memory (e.g. for arm64 slices
+    /// located beyond the initial 1 MiB prefix of a Fat universal binary).
+    static func readEntryRange(
+        _ archive: URL,
+        entryPath: String,
+        offset sliceOffset: Int,
+        length sliceLength: Int,
+        limits: Limits
+    ) throws -> Data {
+        guard sliceOffset >= 0, sliceLength > 0 else { return Data() }
+        let cappedLength = min(sliceLength, 1 << 20)
+        let file = try FileHandle(forReadingFrom: archive)
+        defer { try? file.close() }
+        let fileLen = try file.seekToEnd()
+        guard fileLen >= 22, fileLen <= limits.maxArchiveBytes else { throw Failure("IPA 为空或超过大小上限") }
+        let tailSize = min(Int(fileLen), 65_557)
+        let tail = try read(file, offset: Int(fileLen) - tailSize, count: tailSize)
+        let eocd = try endOfDirectory(tail)
+        let count = Int(try readU16(tail, at: eocd + 10))
+        let size = Int(try readU32(tail, at: eocd + 12))
+        let cdOffset = Int(try readU32(tail, at: eocd + 16))
+        guard count > 0, count <= limits.maxEntries,
+              size <= 8 << 20, cdOffset + size == Int(fileLen) - tailSize + eocd else {
+            throw Failure("IPA 中央目录结构无效")
+        }
+        let directory = try read(file, offset: cdOffset, count: size)
+        let entries = try parseEntries(directory, start: 0, end: size, count: count, strict: true)
+        guard let target = entries.first(where: { $0.name == entryPath }) else {
+            throw Failure("找不到目标 IPA 条目：\(entryPath)")
+        }
+        guard UInt64(sliceOffset) < target.uncompressedSize else {
+            throw Failure("请求读取范围超出 IPA 条目边界")
+        }
+        let local = Int(target.localHeaderOffset)
+        guard local >= 0, local + 30 <= cdOffset else { throw Failure("IPA 本地文件头越界") }
+        let header = try read(file, offset: local, count: 30)
+        guard try readU32(header, at: 0) == 0x04034b50 else { throw Failure("IPA 本地文件头损坏") }
+        let start = local + 30 + Int(try readU16(header, at: 26)) + Int(try readU16(header, at: 28))
+        guard start <= cdOffset, target.compressedSize <= UInt64(cdOffset - start) else {
+            throw Failure("IPA 条目压缩数据越界")
+        }
+        return try inspectPayload(target, file: file, start: start, captureStart: sliceOffset, limit: cappedLength)
+    }
+
+    private static func read(_ file: FileHandle, offset: Int, count: Int) throws -> Data {
+        try file.seek(toOffset: UInt64(offset))
+        guard let data = try file.read(upToCount: count), data.count == count else {
+            throw Failure("IPA 数据截断")
+        }
+        return data
+    }
+
+    private static func checkLocalHeaders(_ entries: [CentralEntry], file: FileHandle, end: Int) throws -> [String: Int] {
+        let invalid = Failure("IPA 本地文件头、数据范围或校验值与中央目录不符")
+        var cursor = 0, offsets = [String: Int]()
+        for entry in entries.sorted(by: { $0.localHeaderOffset < $1.localHeaderOffset }) {
+            try Task.checkCancellation()
+            guard entry.localHeaderOffset == UInt64(cursor), cursor + 30 <= end else { throw invalid }
+            let header = try read(file, offset: cursor, count: 30)
+            guard try readU32(header, at: 0) == 0x04034b50,
+                  entry.generalPurposeFlag & ~0x080e == 0,
+                  try readU16(header, at: 6) == entry.generalPurposeFlag,
+                  try readU16(header, at: 8) == entry.compressionMethod else { throw invalid }
+            let nameLength = Int(try readU16(header, at: 26))
+            let start = cursor + 30 + nameLength + Int(try readU16(header, at: 28))
+            guard start <= end, nameLength == entry.name.utf8.count,
+                  try read(file, offset: cursor + 30, count: nameLength).elementsEqual(entry.name.utf8),
+                  entry.compressedSize <= end - start else { throw invalid }
+            offsets[entry.name] = start
+            cursor = start + Int(entry.compressedSize)
+            let descriptor = entry.generalPurposeFlag & 8 != 0
+            let fields = descriptor ? try read(file, offset: cursor, count: 16) : header
+            let base = descriptor ? (try readU32(fields, at: 0) == 0x08074b50 ? 4 : 0) : 14
+            guard try readU32(fields, at: base) == entry.crc32,
+                  try readU32(fields, at: base + 4) == entry.compressedSize,
+                  try readU32(fields, at: base + 8) == entry.uncompressedSize else { throw invalid }
+            if descriptor { cursor += base + 12 }
+        }
+        guard cursor == end else { throw invalid }
+        return offsets
+    }
+
+    private static func inspectPayload(_ entry: CentralEntry, file: FileHandle, start: Int, captureStart: Int = 0, limit: Int) throws -> Data {
+        try file.seek(toOffset: UInt64(start))
+        var remaining = Int(entry.compressedSize)
+        let expected = Int(entry.uncompressedSize)
+        var produced = 0
+        var prefix = Data()
+        var crc: UInt32 = 0
+        func input() throws -> Data {
+            try Task.checkCancellation()
+            if remaining == 0 { return Data() }
+            let count = min(64 << 10, remaining)
+            guard let block = try file.read(upToCount: count), block.count == count else { throw Failure("IPA 数据截断") }
+            remaining -= count
+            return block
+        }
+        func output(_ bytes: Data) throws {
+            try Task.checkCancellation()
+            guard bytes.count <= expected - produced else { throw Failure("IPA 实际解包量超过声明") }
+            let chunkStart = produced
+            let chunkEnd = produced + bytes.count
+            produced = chunkEnd
+            if limit > 0 && prefix.count < limit {
+                let captureEnd = captureStart + limit
+                let overlapStart = max(chunkStart, captureStart)
+                let overlapEnd = min(chunkEnd, captureEnd)
+                if overlapStart < overlapEnd {
+                    let localStart = overlapStart - chunkStart
+                    let localEnd = overlapEnd - chunkStart
+                    prefix.append(bytes[localStart..<localEnd])
+                }
+            }
+            #if canImport(zlib)
+            crc = bytes.withUnsafeBytes { raw in
+                UInt32(zlib.crc32(uLong(crc), raw.bindMemory(to: UInt8.self).baseAddress, uInt(raw.count)))
+            }
+            #else
+            crc = ~bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+                raw.reduce(~crc) { ($0 >> 8) ^ crcTable[Int(UInt8(truncatingIfNeeded: $0) ^ $1)] }
+            }
+            #endif
+        }
+        switch entry.compressionMethod {
+        case 0:
+            guard entry.compressedSize == entry.uncompressedSize else { throw Failure("IPA 未压缩文件长度不符") }
+            while remaining > 0 { try output(input()) }
+        case 8:
+            #if canImport(zlib)
+            try streamDeflate(input: input, output: output)
+            #else
+            try PureDeflateInflater.stream(input: input, maxOutputBytes: expected, output: output)
+            #endif
+        default: throw Failure("不支持的 IPA 压缩算法")
+        }
+        guard remaining == 0, produced == expected, crc == entry.crc32 else { throw Failure("IPA 文件长度或 CRC32 校验失败") }
+        return prefix
+    }
+
+    #if canImport(zlib)
+    private static func streamDeflate(input: () throws -> Data, output: (Data) throws -> Void) throws {
+        var stream = z_stream()
+        guard inflateInit2_(&stream, -MAX_WBITS, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK
+        else { throw Failure("无法初始化 IPA 解压流") }
+        defer { inflateEnd(&stream) }
+        let capacity = 64 << 10
+        let buffer = UnsafeMutablePointer<UInt8>.allocate(capacity: capacity)
+        defer { buffer.deallocate() }
+        while true {
+            let chunk = try input()
+            let finished = try chunk.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Bool in
+                stream.next_in = UnsafeMutablePointer(mutating: raw.bindMemory(to: UInt8.self).baseAddress)
+                stream.avail_in = uInt(raw.count)
+                repeat {
+                    stream.next_out = buffer
+                    stream.avail_out = uInt(capacity)
+                    let before = stream.avail_in
+                    let result = inflate(&stream, Z_NO_FLUSH)
+                    let count = capacity - Int(stream.avail_out)
+                    if count > 0 { try output(Data(bytes: buffer, count: count)) }
+                    if result == Z_STREAM_END {
+                        guard stream.avail_in == 0 else { throw Failure("IPA 压缩流尾部含额外数据") }
+                        return true
+                    }
+                    guard result == Z_OK, count > 0 || before != stream.avail_in else {
+                        throw Failure("IPA Deflate 压缩流损坏或截断")
+                    }
+                } while stream.avail_in > 0
+                return false
+            }
+            if finished { return }
+        }
+    }
+    #endif
+
+    private static func endOfDirectory(_ data: Data) throws -> Int {
         let maxScan = min(data.count, 65_557)
         let startScan = data.count - maxScan
         var eocdOffset: Int?
@@ -339,7 +574,11 @@ enum SafeZipExtractor {
         guard let eocd = eocdOffset else {
             throw Failure("无效的 ZIP 文件（缺少中央目录结束标记）")
         }
+        return eocd
+    }
 
+    private static func parseCentralDirectory(data: Data, limits: Limits) throws -> [CentralEntry] {
+        let eocd = try endOfDirectory(data)
         var entryCount = UInt64(try readU16(data, at: eocd + 10))
         var cdSize = UInt64(try readU32(data, at: eocd + 12))
         var cdOffset = UInt64(try readU32(data, at: eocd + 16))
@@ -347,7 +586,7 @@ enum SafeZipExtractor {
         // Check ZIP64 EOCD Locator immediately preceding EOCD.
         if eocd >= 20, try readU32(data, at: eocd - 20) == 0x07064b50 {
             let zip64Offset = try readU64(data, at: eocd - 12)
-            guard zip64Offset <= UInt64(data.count - 56),
+            guard data.count >= 56, zip64Offset <= UInt64(data.count - 56),
                   try readU32(data, at: Int(zip64Offset)) == 0x06064b50 else {
                 throw Failure("无效的 ZIP64 中央目录")
             }
@@ -364,12 +603,15 @@ enum SafeZipExtractor {
             throw Failure("ZIP 中央目录范围无效")
         }
 
-        var cursor = Int(cdOffset)
-        let end = cursor + Int(cdSize)
-        var entries = [CentralEntry]()
-        entries.reserveCapacity(Int(min(entryCount, 4096)))
+        return try parseEntries(data, start: Int(cdOffset), end: Int(cdOffset + cdSize), count: Int(entryCount), strict: false)
+    }
 
-        for _ in 0..<Int(entryCount) {
+    private static func parseEntries(_ data: Data, start: Int, end: Int, count: Int, strict: Bool) throws -> [CentralEntry] {
+        var cursor = start
+        var entries = [CentralEntry]()
+        entries.reserveCapacity(min(count, 4096))
+
+        for _ in 0..<count {
             guard cursor + 46 <= end,
                   try readU32(data, at: cursor) == 0x02014b50 else {
                 throw Failure("ZIP 中央目录记录损坏")
@@ -381,6 +623,11 @@ enum SafeZipExtractor {
             var compSize = UInt64(try readU32(data, at: cursor + 20))
             var uncompSize = UInt64(try readU32(data, at: cursor + 24))
             let nameLen = Int(try readU16(data, at: cursor + 28))
+            if strict {
+                guard nameLen <= 1024, try readU16(data, at: cursor + 34) == 0 else {
+                    throw Failure("IPA 路径过长或包含分卷")
+                }
+            }
             let extraLen = Int(try readU16(data, at: cursor + 30))
             let commentLen = Int(try readU16(data, at: cursor + 32))
             let extAttr = try readU32(data, at: cursor + 38)
@@ -400,6 +647,7 @@ enum SafeZipExtractor {
 
             // Parse ZIP64 extra field if any size/offset sentinel is present.
             if uncompSize == 0xFFFFFFFF || compSize == 0xFFFFFFFF || localOffset == 0xFFFFFFFF {
+                guard !strict else { throw Failure("IPA 仅支持 ZIP32") }
                 var ePos = extraStart
                 let eEnd = extraStart + extraLen
                 while ePos + 4 <= eEnd {
@@ -438,6 +686,7 @@ enum SafeZipExtractor {
             cursor = nextRecord
         }
 
+        if strict, cursor != end { throw Failure("IPA 中央目录条目数不符") }
         return entries
     }
 
@@ -445,7 +694,7 @@ enum SafeZipExtractor {
         guard entry.uncompressedSize <= UInt64(max(0, maxOutputBytes)) else {
             throw Failure("单文件或总解压大小超过安全上限：\(entry.name)")
         }
-        guard entry.localHeaderOffset <= UInt64(data.count - 30) else {
+        guard data.count >= 30, entry.localHeaderOffset <= UInt64(data.count - 30) else {
             throw Failure("ZIP 本地文件头偏移无效：\(entry.name)")
         }
         let local = Int(entry.localHeaderOffset)
@@ -455,7 +704,7 @@ enum SafeZipExtractor {
         let localNameLen = Int(try readU16(data, at: local + 26))
         let localExtraLen = Int(try readU16(data, at: local + 28))
         let payloadStart = local + 30 + localNameLen + localExtraLen
-        guard entry.compressedSize <= UInt64(data.count - payloadStart) else {
+        guard payloadStart <= data.count, entry.compressedSize <= UInt64(data.count - payloadStart) else {
             throw Failure("ZIP 压缩数据范围越界：\(entry.name)")
         }
         let compressed = data[payloadStart..<(payloadStart + Int(entry.compressedSize))]
@@ -544,7 +793,8 @@ enum SafeZipExtractor {
 #if !canImport(Compression)
 /// Spec-compliant RFC 1951 raw DEFLATE decoder for non-Apple host test platforms (Windows/Linux).
 private struct PureDeflateInflater {
-    private let bytes: [UInt8]
+    private var bytes = [UInt8]()
+    private let input: () throws -> Data
     private var bytePos = 0
     private var bitBuf: UInt32 = 0
     private var bitCount = 0
@@ -599,10 +849,24 @@ private struct PureDeflateInflater {
     ]
 
     static func inflate(_ data: Data, maxOutputBytes: Int) throws -> Data {
-        var decoder = PureDeflateInflater(bytes: Array(data))
+        var result = Data()
+        var sent = false
+        try stream(input: {
+            if sent { return Data() }
+            sent = true
+            return data
+        }, maxOutputBytes: maxOutputBytes, strict: false) { result.append($0) }
+        return result
+    }
+
+    static func stream(input: @escaping () throws -> Data, maxOutputBytes: Int,
+                       strict: Bool = true, output: (Data) throws -> Void) throws {
+        var decoder = PureDeflateInflater(input: input)
+        var remaining = maxOutputBytes
         var out = [UInt8]()
         var isFinal = false
         while !isFinal {
+            try flush(&out, remaining: &remaining, output: output)
             isFinal = try decoder.readBits(1) == 1
             let btype = try decoder.readBits(2)
             switch btype {
@@ -611,10 +875,15 @@ private struct PureDeflateInflater {
                 let len = try decoder.readU16Aligned()
                 let nlen = try decoder.readU16Aligned()
                 guard (len ^ 0xFFFF) == nlen else { throw Failure("Deflate 未压缩块校验失败") }
-                guard decoder.bytePos + Int(len) <= decoder.bytes.count else { throw Failure("Deflate 数据截断") }
-                guard out.count + Int(len) <= maxOutputBytes else { throw Failure("解压数据超出安全上限") }
-                out.append(contentsOf: decoder.bytes[decoder.bytePos..<(decoder.bytePos + Int(len))])
-                decoder.bytePos += Int(len)
+                guard out.count + Int(len) <= remaining else { throw Failure("解压数据超出安全上限") }
+                var needed = Int(len)
+                while needed > 0 {
+                    try decoder.refill()
+                    let n = min(needed, decoder.bytes.count - decoder.bytePos)
+                    out.append(contentsOf: decoder.bytes[decoder.bytePos..<(decoder.bytePos + n)])
+                    decoder.bytePos += n
+                    needed -= n
+                }
             case 1:
                 var litLengths = Array(repeating: 0, count: 288)
                 for i in 0...143 { litLengths[i] = 8 }
@@ -626,7 +895,7 @@ private struct PureDeflateInflater {
                     litTree: try Huffman(lengths: litLengths),
                     distTree: try Huffman(lengths: distLengths),
                     out: &out,
-                    maxOutputBytes: maxOutputBytes
+                    maxOutputBytes: &remaining, output: output
                 )
             case 2:
                 let hlit = try decoder.readBits(5) + 257
@@ -661,18 +930,37 @@ private struct PureDeflateInflater {
                 guard lengths.count == hlit + hdist else { throw Failure("Deflate 码长表越界") }
                 let litTree = try Huffman(lengths: Array(lengths[0..<hlit]))
                 let distTree = try Huffman(lengths: Array(lengths[hlit..<(hlit + hdist)]))
-                try decoder.decodeBlock(litTree: litTree, distTree: distTree, out: &out, maxOutputBytes: maxOutputBytes)
+                try decoder.decodeBlock(litTree: litTree, distTree: distTree, out: &out,
+                                        maxOutputBytes: &remaining, output: output)
             default:
                 throw Failure("Deflate 块类型无效")
             }
         }
-        return Data(out)
+        guard !strict || decoder.bytePos == decoder.bytes.count else { throw Failure("Deflate 流尾部含额外数据") }
+        if !out.isEmpty { try output(Data(out)) }
+    }
+
+    // Keep 32 KiB of DEFLATE history for references across flush boundaries.
+    private static func flush(_ out: inout [UInt8], remaining: inout Int, output: (Data) throws -> Void) throws {
+        guard out.count >= 96 << 10 else { return }
+        let count = out.count - (32 << 10)
+        try output(Data(out.prefix(count)))
+        out.removeFirst(count)
+        remaining -= count
+    }
+
+    private mutating func refill() throws {
+        if bytePos == bytes.count {
+            bytes = Array(try input())
+            bytePos = 0
+            guard !bytes.isEmpty else { throw Failure("Deflate 比特流提前结束") }
+        }
     }
 
     private mutating func readBits(_ count: Int) throws -> Int {
         if count == 0 { return 0 }
         while bitCount < count {
-            guard bytePos < bytes.count else { throw Failure("Deflate 比特流提前结束") }
+            try refill()
             bitBuf |= UInt32(bytes[bytePos]) << bitCount
             bytePos += 1
             bitCount += 8
@@ -697,6 +985,7 @@ private struct PureDeflateInflater {
     }
 
     private mutating func decodeSymbol(_ tree: Huffman) throws -> Int {
+        guard tree.maxBits > 0 else { throw Failure("Deflate 缺少 Huffman 编码") }
         var code = 0
         var first = 0
         var index = 0
@@ -717,9 +1006,11 @@ private struct PureDeflateInflater {
         litTree: Huffman,
         distTree: Huffman,
         out: inout [UInt8],
-        maxOutputBytes: Int
+        maxOutputBytes: inout Int,
+        output: (Data) throws -> Void
     ) throws {
         while true {
+            if out.count >= 96 << 10 { try Self.flush(&out, remaining: &maxOutputBytes, output: output) }
             let sym = try decodeSymbol(litTree)
             if sym < 256 {
                 guard out.count < maxOutputBytes else { throw Failure("解压数据超出安全上限") }

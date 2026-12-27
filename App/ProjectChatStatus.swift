@@ -642,7 +642,11 @@ extension ProjectChatStatus {
             let title = Self.sanitizeNonEmpty(entry.title, maxBytes: Self.maxActivityBytes) ?? "状态已更新"
             let label = entry.failure == true ? "\(title) · 失败" : title
             return update(chatID: chatID, project: project, activity: label, runID: runID, at: now)
-        case .runningTool(let name, _):
+        case .runningTool(let name, let detail):
+            if let skill = SaugerSkillActivity(tool: name, output: "处理中…", target: detail) {
+                let label = Self.sanitizeNonEmpty(skill.label, maxBytes: Self.maxActivityBytes) ?? skill.label
+                return update(chatID: chatID, project: project, activity: label, runID: runID, at: now)
+            }
             let tool = Self.sanitizeNonEmpty(name, maxBytes: 80) ?? "工具"
             return update(chatID: chatID, project: project, activity: "正在调用 \(tool)", runID: runID, at: now)
         case .patchSummary(let files):

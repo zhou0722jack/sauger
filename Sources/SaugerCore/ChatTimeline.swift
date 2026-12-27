@@ -94,6 +94,11 @@ extension Entry {
     }
     var isActivity: Bool { kind != .message }
     var isCommand: Bool { title == "exec_command" || title == "write_stdin" }
+    /// Whether tapping this entry opens the side-by-side command (left) + output (right) viewer.
+    var hasSplitCommandView: Bool { isCommand || title == "native_build" }
+    var commandExecution: CommandExecutionSummary {
+        CommandExecutionSummary(entry: self)
+    }
     var failed: Bool {
         if let failure { return failure }
         guard kind == .tool else { return false }
@@ -111,6 +116,43 @@ extension Entry {
         if let command, !command.isEmpty { return command }
         if title == "write_stdin" { return "终端输入与输出" }
         return "终端命令 · " + String(text.prefix(96).prefix { !$0.isNewline })
+    }
+}
+
+/// Structured command + output view model used by the split command inspector
+/// (left pane: executed command, right pane: command output).
+struct CommandExecutionSummary: Equatable, Sendable {
+    let commandText: String?
+    let outputText: String
+    let exitCode: Int?
+    let isRunningSession: Bool
+    let isFailure: Bool
+
+    init(entry: Entry) {
+        let trimmedCmd = entry.command?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let trimmedCmd, !trimmedCmd.isEmpty {
+            commandText = trimmedCmd
+        } else {
+            commandText = nil
+        }
+        outputText = entry.text
+        if entry.text.hasPrefix("exit_code=") {
+            let digits = entry.text.dropFirst("exit_code=".count).prefix { $0 == "-" || $0.isNumber }
+            exitCode = Int(digits)
+        } else {
+            exitCode = nil
+        }
+        isRunningSession = (exitCode == nil) && (entry.text == "处理中…" || entry.text.contains("session_id="))
+        isFailure = entry.failed
+    }
+
+    var statusLabel: String {
+        if let exitCode {
+            return exitCode == 0 ? "exit 0" : "失败 · exit \(exitCode)"
+        }
+        if isFailure { return "失败" }
+        if isRunningSession { return "运行中" }
+        return "已完成"
     }
 }
 

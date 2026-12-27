@@ -1,0 +1,817 @@
+import Foundation
+#if SAUGER_LIVE_PROCESS && os(iOS)
+import DeviceShell
+#endif
+
+// MARK: - Guest Launch Stage & Preflight Models
+
+enum GuestLaunchStage: Equatable, Sendable {
+    case idle
+    case compiling
+    case packaging
+    case preparingRuntime
+    case spawningExtension
+    case activatingScene
+    case running
+    case exited(code: Int32)
+    case failed(String)
+
+    var displayTitle: String {
+        switch self {
+        case .idle: return "空闲"
+        case .compiling: return "源码编译中"
+        case .packaging: return "打包 IPA 中"
+        case .preparingRuntime: return "Dylib 化与本机重签中"
+        case .spawningExtension: return "拉起 LiveProcess 中"
+        case .activatingScene: return "激活原生画面中"
+        case .running: return "原生运行中"
+        case .exited(let code): return "已退出（退出码 \(code)）"
+        case .failed: return "运行失败"
+        }
+    }
+
+    /// 1-based step index for the 4-step pipeline progress bar in the Simulator UI:
+    /// 1 = 源码编译打包, 2 = Dylib 化与本机重签, 3 = 拉起 LiveProcess, 4 = 激活原生画面 / 运行中.
+    var pipelineStepIndex: Int {
+        switch self {
+        case .idle: return 0
+        case .compiling, .packaging: return 1
+        case .preparingRuntime: return 2
+        case .spawningExtension: return 3
+        case .activatingScene, .running: return 4
+        case .exited, .failed: return 0
+        }
+    }
+
+    var isBusy: Bool {
+        switch self {
+        case .compiling, .packaging, .preparingRuntime, .spawningExtension, .activatingScene:
+            return true
+        case .idle, .running, .exited, .failed:
+            return false
+        }
+    }
+
+    var isRunning: Bool {
+        if case .running = self { return true }
+        return false
+    }
+}
+
+struct GuestRuntimePreflight: Equatable, Sendable {
+    let probe: LiveProcessProbeReport
+    let certificateStatus: SigningCertificateStatus
+    let teamComparison: LiveProcessTeamIDComparison
+    let blockingReasons: [String]
+    let checkedAt: Date
+
+    var allPassed: Bool { blockingReasons.isEmpty }
+    var hostTeamID: String? { probe.hostTeamID }
+
+    var summary: String {
+        if allPassed {
+            let team = hostTeamID ?? "未知"
+            return "LiveProcess 容器运行环境就绪（Team ID \(team) · get-task-allow 已启用）"
+        }
+        return blockingReasons.joined(separator: "；")
+    }
+
+    static func evaluate(
+        probe: LiveProcessProbeReport,
+        certificateStatus: SigningCertificateStatus,
+        now: Date = Date()
+    ) -> GuestRuntimePreflight {
+        var reasons = [String]()
+        if !probe.compiledWithLiveProcess {
+            reasons.append("当前构建未启用 SAUGER_LIVE_PROCESS（请使用 -LiveProcess 构建侧载版本）")
+        } else {
+            if !probe.isExtensionPresent {
+                reasons.append("应用包内缺少完整的 PlugIns/LiveProcess.appex 扩展")
+            }
+            if !probe.extensionResolved {
+                let extra = probe.extensionResolveError.map { "：\($0)" } ?? ""
+                reasons.append("NSExtension 未能解析到 LiveProcess.appex\(extra)")
+            }
+            if probe.hostGetTaskAllow != true {
+                if probe.hostGetTaskAllow == false {
+                    reasons.append("宿主权限 get-task-allow 为 false，无法加载重签后的 Guest Dylib")
+                } else {
+                    reasons.append("未能确认宿主 get-task-allow 权限为 true（侧载安装需使用启用 get-task-allow 的开发签名）")
+                }
+            }
+            if probe.extensionGetTaskAllow == false {
+                reasons.append("LiveProcess.appex 的 get-task-allow 权限为 false")
+            }
+        }
+
+        if !certificateStatus.isIdentityReady {
+            reasons.append("本机钥匙串缺少有效的 P12 签名证书（请前往「设置 → 开发工具链」导入）")
+        }
+
+        let teamComp = LiveProcessProbe.compareTeamID(hostTeamID: probe.hostTeamID, certificateStatus: certificateStatus)
+        if probe.compiledWithLiveProcess && certificateStatus.isIdentityReady && !teamComp.isMatched {
+            reasons.append(teamComp.summary)
+        }
+
+        return GuestRuntimePreflight(
+            probe: probe,
+            certificateStatus: certificateStatus,
+            teamComparison: teamComp,
+            blockingReasons: reasons,
+            checkedAt: now
+        )
+    }
+}
+
+// MARK: - Launch Request, Result & Active Session
+
+struct GuestLaunchRequest: Equatable, Sendable {
+    let appName: String
+    let bundleID: String
+    let executablePath: String
+    let bundlePath: String
+    let dataContainerPath: String
+    let logFilePath: String
+    let environment: [String: String]
+    let arguments: [String]
+}
+
+struct GuestLaunchResult: Equatable, Sendable {
+    let ok: Bool
+    let sessionID: String
+    let pid: Int32
+    let sceneActivated: Bool
+    let iosBranch: String
+    let error: String?
+}
+
+struct GuestActiveSession: Equatable, Sendable {
+    enum OriginSource: Equatable, Sendable {
+        case workspaceSource(entryPath: String, sdk: String)
+        case ipaContainer(containerID: UUID)
+    }
+
+    let sessionID: String
+    let containerID: UUID
+    let appName: String
+    let bundleID: String
+    let pid: Int32
+    let sceneActivated: Bool
+    let iosBranch: String
+    let logFilePath: String
+    let cdHashSHA256: String?
+    let resignedTeamID: String?
+    let source: OriginSource
+    let startedAt: Date
+}
+
+struct GuestLaunchOutcome: Equatable, Sendable {
+    let session: GuestActiveSession
+    let container: IPAContainer
+    let prepared: PreparedGuestRuntime
+    let artifactPath: String?
+    let artifactSHA256: String?
+    let buildLog: String
+}
+
+enum GuestRunnerEvent: Equatable, Sendable {
+    case stageChanged(GuestLaunchStage)
+    case logAppended(String)
+    case sessionStarted(GuestActiveSession)
+    case sessionExited(sessionID: String, exitCode: Int32, reason: String)
+}
+
+// MARK: - GuestLaunchBackend Protocol & LiveProcessBridgeBackend
+
+protocol GuestLaunchBackend: Sendable {
+    func probeRuntime(now: Date) -> LiveProcessProbeReport
+    func launch(
+        request: GuestLaunchRequest,
+        onExit: @escaping @Sendable (_ sessionID: String, _ exitCode: Int32, _ reason: String) -> Void
+    ) async throws -> GuestLaunchResult
+    func setForeground(sessionID: String, foreground: Bool)
+    func terminate(sessionID: String)
+    func isRunning(sessionID: String) -> Bool
+}
+
+#if SAUGER_LIVE_PROCESS && os(iOS)
+private final class GuestExitCallbackBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable (String, Int32, String) -> Void)?
+
+    func set(_ handler: (@Sendable (String, Int32, String) -> Void)?) {
+        lock.lock()
+        self.handler = handler
+        lock.unlock()
+    }
+
+    func fire(sessionID: String, code: Int32, reason: String) {
+        lock.lock()
+        let fn = handler
+        lock.unlock()
+        fn?(sessionID, code, reason)
+    }
+}
+
+private let sgGuestExitBox = GuestExitCallbackBox()
+
+private func sgGuestExitTrampoline(
+    _ sessionID: UnsafePointer<CChar>?,
+    _ exitCode: Int32,
+    _ reason: UnsafePointer<CChar>?,
+    _ context: UnsafeMutableRawPointer?
+) {
+    _ = context
+    let sid = sessionID.map { String(cString: $0) } ?? ""
+    let msg = reason.map { String(cString: $0) } ?? ""
+    sgGuestExitBox.fire(sessionID: sid, code: exitCode, reason: msg)
+}
+#endif
+
+final class LiveProcessBridgeBackend: GuestLaunchBackend, @unchecked Sendable {
+    static let shared = LiveProcessBridgeBackend()
+
+    func probeRuntime(now: Date = Date()) -> LiveProcessProbeReport {
+        LiveProcessProbe.probe(now: now)
+    }
+
+    func launch(
+        request: GuestLaunchRequest,
+        onExit: @escaping @Sendable (_ sessionID: String, _ exitCode: Int32, _ reason: String) -> Void
+    ) async throws -> GuestLaunchResult {
+        #if SAUGER_LIVE_PROCESS && os(iOS)
+        let payloadObj: [String: Any] = [
+            "executablePath": request.executablePath,
+            "bundlePath": request.bundlePath,
+            "dataContainerPath": request.dataContainerPath,
+            "logFilePath": request.logFilePath,
+            "environment": request.environment,
+            "arguments": request.arguments
+        ]
+        let reqData = try JSONSerialization.data(withJSONObject: payloadObj, options: [])
+        guard let reqJSON = String(data: reqData, encoding: .utf8) else {
+            throw Failure("无法编码 Guest 启动请求 JSON。")
+        }
+
+        sgGuestExitBox.set(onExit)
+
+        let rawReply: String = try await Task.detached(priority: .userInitiated) {
+            guard let ptr = reqJSON.withCString({ cStr in
+                sg_guest_launch_json(cStr, sgGuestExitTrampoline, nil)
+            }) else {
+                throw Failure("宿主桥接 sg_guest_launch_json 返回空指针。")
+            }
+            defer { free(ptr) }
+            return String(cString: ptr)
+        }.value
+
+        guard let replyData = rawReply.data(using: .utf8),
+              let dict = try JSONSerialization.jsonObject(with: replyData, options: []) as? [String: Any] else {
+            throw Failure("无法解析 sg_guest_launch_json 响应。")
+        }
+
+        let ok = (dict["ok"] as? Bool) ?? ((dict["ok"] as? NSNumber)?.boolValue ?? false)
+        let sid = (dict["session_id"] as? String) ?? ""
+        let pidVal = (dict["pid"] as? Int32) ?? (dict["pid"] as? NSNumber)?.int32Value ?? 0
+        let activated = (dict["scene_activated"] as? Bool) ?? ((dict["scene_activated"] as? NSNumber)?.boolValue ?? false)
+        let iosBranch = (dict["ios_branch"] as? String) ?? "unknown"
+        let errMsg = (dict["error"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+
+        return GuestLaunchResult(
+            ok: ok && pidVal > 0 && activated,
+            sessionID: sid,
+            pid: pidVal,
+            sceneActivated: activated,
+            iosBranch: iosBranch,
+            error: errMsg
+        )
+        #else
+        _ = request
+        _ = onExit
+        return GuestLaunchResult(
+            ok: false,
+            sessionID: "",
+            pid: 0,
+            sceneActivated: false,
+            iosBranch: "disabled",
+            error: "当前构建未启用 SAUGER_LIVE_PROCESS（仅在 iOS -LiveProcess 侧载构建中支持原生容器运行）。"
+        )
+        #endif
+    }
+
+    func setForeground(sessionID: String, foreground: Bool) {
+        #if SAUGER_LIVE_PROCESS && os(iOS)
+        sessionID.withCString { _ = sg_guest_set_foreground($0, foreground ? 1 : 0) }
+        #else
+        _ = sessionID
+        _ = foreground
+        #endif
+    }
+
+    func terminate(sessionID: String) {
+        #if SAUGER_LIVE_PROCESS && os(iOS)
+        if sessionID.isEmpty {
+            sg_guest_terminate(nil)
+        } else {
+            sessionID.withCString { sg_guest_terminate($0) }
+        }
+        #else
+        _ = sessionID
+        #endif
+    }
+
+    func isRunning(sessionID: String) -> Bool {
+        #if SAUGER_LIVE_PROCESS && os(iOS)
+        return sessionID.withCString { sg_guest_is_running($0) != 0 }
+        #else
+        _ = sessionID
+        return false
+        #endif
+    }
+
+    /// Returns a +1 retained opaque pointer to `SGGuestSceneHostViewController` (as `UIViewController`)
+    /// on iOS `-LiveProcess` builds. Caller must balance with `Unmanaged<UIViewController>.fromOpaque(ptr).takeRetainedValue()`.
+    static func copySceneViewControllerOpaque(sessionID: String) -> UnsafeMutableRawPointer? {
+        #if SAUGER_LIVE_PROCESS && os(iOS)
+        return sessionID.withCString { sg_guest_copy_scene_view_controller($0) }
+        #else
+        _ = sessionID
+        return nil
+        #endif
+    }
+}
+
+// MARK: - Incremental Log Reader
+
+/// Non-blocking incremental UTF-8 file tailer for `<uuid>/Runtime/Data/tmp/guest-stdout.log`.
+final class GuestLogTailer: @unchecked Sendable {
+    let fileURL: URL
+    let workspaceRoot: URL?
+    private let lock = NSLock()
+    private var offset: UInt64 = 0
+    private let maxChunkBytes = 32_768
+
+    init(fileURL: URL, workspaceRoot: URL? = nil) {
+        self.fileURL = fileURL
+        self.workspaceRoot = workspaceRoot
+    }
+
+    /// Reads newly appended bytes since the previous call without blocking.
+    func readNewText() -> String? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return nil
+        }
+        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
+            return nil
+        }
+        defer { try? handle.close() }
+        do {
+            let endPos = try handle.seekToEnd()
+            if endPos < offset {
+                // File was truncated or recreated.
+                offset = 0
+            }
+            guard endPos > offset else {
+                return nil
+            }
+            try handle.seek(toOffset: offset)
+            let toRead = Int(min(UInt64(maxChunkBytes), endPos - offset))
+            guard let data = try handle.read(upToCount: toRead), !data.isEmpty else {
+                return nil
+            }
+            offset += UInt64(data.count)
+            let raw = String(decoding: data, as: UTF8.self)
+            return NativeRunRedactor.redact(raw, workspaceRoot: workspaceRoot)
+        } catch {
+            return nil
+        }
+    }
+}
+
+// MARK: - GuestNativeRunner Orchestrator
+
+/// Cross-platform testable orchestrator for:
+/// - Entry A: Running any imported IPA container (auto Dylib patch + Keychain resign if needed -> LiveProcess + FBScene).
+/// - Entry B: One-click "源码编译 → 打包 → Dylib 化与本机重签 → 直接在分屏拉起" pipeline.
+actor GuestNativeRunner {
+    let backend: any GuestLaunchBackend
+    let containerStore: IPAContainerStore
+    let certificateManager: SigningCertificateManager
+    let nativeExecutor: LocalAppRuntimeService.NativeBuildExecutor
+    let logPollIntervalNanoseconds: UInt64
+
+    private(set) var stage: GuestLaunchStage = .idle
+    private(set) var activeSession: GuestActiveSession?
+    private var logTailerTask: Task<Void, Never>?
+    private var activeLogTailer: GuestLogTailer?
+    private var eventSink: (@Sendable (GuestRunnerEvent) -> Void)?
+
+    init(
+        backend: any GuestLaunchBackend = LiveProcessBridgeBackend.shared,
+        containerStore: IPAContainerStore = .shared,
+        certificateManager: SigningCertificateManager = .makeDefault(),
+        nativeExecutor: LocalAppRuntimeService.NativeBuildExecutor? = nil,
+        logPollIntervalNanoseconds: UInt64 = 200_000_000
+    ) {
+        self.backend = backend
+        self.containerStore = containerStore
+        self.certificateManager = certificateManager
+        self.nativeExecutor = nativeExecutor ?? { args, workspace in
+            try await NativeBuild.run(args, workspace: workspace)
+        }
+        self.logPollIntervalNanoseconds = max(10_000_000, logPollIntervalNanoseconds)
+    }
+
+    func setEventSink(_ sink: (@Sendable (GuestRunnerEvent) -> Void)?) {
+        self.eventSink = sink
+    }
+
+    func preflight(now: Date = Date()) -> GuestRuntimePreflight {
+        let probe = backend.probeRuntime(now: now)
+        let certStatus = certificateManager.inspect(now: now)
+        return GuestRuntimePreflight.evaluate(probe: probe, certificateStatus: certStatus, now: now)
+    }
+
+    /// Entry B: One-click "源码编译 → 打包未签名 IPA → 导入容器 → Dylib 化与本机重签 → 拉起 LiveProcess & 激活原生画面".
+    func compilePackageAndLaunch(
+        workspace: Workspace,
+        targetPath: String,
+        sdk: String = "iphoneos",
+        now: Date = Date()
+    ) async throws -> GuestLaunchOutcome {
+        // Reject external IPA paths in the source pipeline.
+        if targetPath.lowercased().hasSuffix(".ipa") {
+            let msg = "一键源码编译运行仅接受工作区源码入口，不接受外部 IPA 文件路径。"
+            setStage(.failed(msg))
+            throw Failure(msg)
+        }
+
+        // 1. Pre-compile prerequisite check (fail fast before spending time compiling).
+        let check = preflight(now: now)
+        guard check.allPassed else {
+            let msg = "原生运行前置校验未通过：\(check.summary)"
+            emitLog("[前置校验阻断] \(msg)")
+            setStage(.failed(msg))
+            throw Failure(msg)
+        }
+        emitLog("[1/4 · 源码编译与打包] 前置校验通过（Team ID \(check.hostTeamID ?? "未知")），开始编译打包 \(targetPath)（SDK=\(sdk)）…")
+
+        // Stop any existing Guest session before starting a new build/run cycle.
+        await stopActiveSession(quiet: true)
+
+        // 2. Compile & package unsigned IPA via NativeBuild (container mode immediately patches & re-signs).
+        setStage(.compiling)
+        try Task.checkCancellation()
+        setStage(.packaging)
+
+        let buildArgs: Object = [
+            "action": "package",
+            "path": targetPath,
+            "sdk": sdk,
+            "signing": "unsigned"
+        ]
+        let rawBuildOutput: String
+        do {
+            rawBuildOutput = try await nativeExecutor(buildArgs, workspace)
+        } catch is CancellationError {
+            setStage(.idle)
+            throw CancellationError()
+        } catch {
+            let msg = "源码编译打包失败：\(error.localizedDescription)"
+            emitLog("[编译失败] \(msg)")
+            setStage(.failed(msg))
+            throw Failure(msg)
+        }
+
+        let redactedBuildLog = NativeRunRedactor.redact(rawBuildOutput, workspaceRoot: workspace.root)
+        emitLog(redactedBuildLog)
+
+        let parsed = Self.parseBuildOutput(rawBuildOutput)
+        guard parsed.succeeded, let artifactPath = parsed.artifactPath,
+              artifactPath.lowercased().hasSuffix(".ipa") else {
+            let msg = "源码编译或未签名 IPA 打包未通过，未产出有效 .ipa 产物。"
+            emitLog("[打包失败] \(msg)")
+            setStage(.failed(msg))
+            throw Failure(msg)
+        }
+
+        try Task.checkCancellation()
+
+        // 3. Import fresh project IPA into IPAContainerStore and run Dylib patch + Keychain recursive resign.
+        setStage(.preparingRuntime)
+        emitLog("[2/4 · Dylib 化与本机重签] 正在导入 \(artifactPath) 并准备隔离运行容器…")
+
+        let container: IPAContainer
+        let prepared: PreparedGuestRuntime
+        do {
+            container = try await containerStore.importProjectArtifact(
+                relativePath: artifactPath,
+                expectedDigest: parsed.artifactSHA256,
+                in: workspace
+            )
+            prepared = try await containerStore.prepareForRuntime(
+                container,
+                in: workspace,
+                expectedHostTeamID: check.hostTeamID,
+                certificateManager: certificateManager,
+                now: now
+            )
+        } catch is CancellationError {
+            setStage(.idle)
+            throw CancellationError()
+        } catch {
+            let msg = "容器解包、Dylib 化或本机重签失败：\(error.localizedDescription)"
+            emitLog("[重签失败] \(msg)")
+            setStage(.failed(msg))
+            throw Failure(msg)
+        }
+
+        let cdShort = prepared.runtimeState.resignedCDHashSHA256.map { String($0.prefix(16)) + "…" } ?? "未知"
+        emitLog("[2/4 完成] Dylib 化与本机重签通过 · Team=\(prepared.runtimeState.resignedTeamID ?? "未知") · CDHash=\(cdShort) · 嵌套重签 \(prepared.runtimeState.nestedBinariesSigned) 项")
+
+        // 4. Spawn LiveProcess.appex & activate native FBScene.
+        let session = try await launchPrepared(
+            container: container,
+            prepared: prepared,
+            source: .workspaceSource(entryPath: targetPath, sdk: sdk),
+            workspace: workspace,
+            now: now
+        )
+
+        var updatedContainer = container
+        updatedContainer.runtime = prepared.runtimeState
+        return GuestLaunchOutcome(
+            session: session,
+            container: updatedContainer,
+            prepared: prepared,
+            artifactPath: artifactPath,
+            artifactSHA256: parsed.artifactSHA256,
+            buildLog: redactedBuildLog
+        )
+    }
+
+    /// Entry A: Runs any imported IPA container (auto-prepares if unprepared or if Team ID changed).
+    func launchContainer(
+        _ record: IPAContainer,
+        in workspace: Workspace,
+        forceReprepare: Bool = false,
+        now: Date = Date()
+    ) async throws -> GuestLaunchOutcome {
+        let check = preflight(now: now)
+        guard check.allPassed else {
+            let msg = "原生运行前置校验未通过：\(check.summary)"
+            emitLog("[前置校验阻断] \(msg)")
+            setStage(.failed(msg))
+            throw Failure(msg)
+        }
+
+        await stopActiveSession(quiet: true)
+
+        var prepared: PreparedGuestRuntime? = forceReprepare
+            ? nil
+            : (try await containerStore.preparedRuntime(for: record, in: workspace))
+
+        let needsPrepare: Bool = {
+            guard let existing = prepared else { return true }
+            if !existing.runtimeState.patchedToDylib { return true }
+            let existingTeam = LiveProcessProbe.normalizeTeamID(existing.runtimeState.resignedTeamID)
+            if let hostTeam = check.hostTeamID, existingTeam != hostTeam { return true }
+            return false
+        }()
+
+        if needsPrepare {
+            setStage(.preparingRuntime)
+            emitLog("[准备容器] 正在对 \(record.name) 执行解包、Dylib 化与本机 Keychain 重签…")
+            do {
+                prepared = try await containerStore.prepareForRuntime(
+                    record,
+                    in: workspace,
+                    expectedHostTeamID: check.hostTeamID,
+                    certificateManager: certificateManager,
+                    now: now
+                )
+            } catch is CancellationError {
+                setStage(.idle)
+                throw CancellationError()
+            } catch {
+                let msg = "准备 IPA 运行容器失败：\(error.localizedDescription)"
+                emitLog("[准备失败] \(msg)")
+                setStage(.failed(msg))
+                throw Failure(msg)
+            }
+            if let rt = prepared?.runtimeState {
+                let cdShort = rt.resignedCDHashSHA256.map { String($0.prefix(16)) + "…" } ?? "未知"
+                emitLog("[准备完成] Dylib 化与重签通过 · Team=\(rt.resignedTeamID ?? "未知") · CDHash=\(cdShort)")
+            }
+        } else {
+            emitLog("[复用容器] \(record.name) 已完成 Dylib 化与同 Team ID（\(check.hostTeamID ?? "未知")）重签，直接拉起。")
+        }
+
+        guard let ready = prepared else {
+            let msg = "未能获取就绪的 Guest 运行容器。"
+            setStage(.failed(msg))
+            throw Failure(msg)
+        }
+
+        let session = try await launchPrepared(
+            container: record,
+            prepared: ready,
+            source: .ipaContainer(containerID: record.id),
+            workspace: workspace,
+            now: now
+        )
+
+        var updatedRecord = record
+        updatedRecord.runtime = ready.runtimeState
+        return GuestLaunchOutcome(
+            session: session,
+            container: updatedRecord,
+            prepared: ready,
+            artifactPath: nil,
+            artifactSHA256: record.sha256,
+            buildLog: ""
+        )
+    }
+
+    func setForeground(_ foreground: Bool) {
+        guard let session = activeSession else { return }
+        backend.setForeground(sessionID: session.sessionID, foreground: foreground)
+    }
+
+    func stopActiveSession(quiet: Bool = false) async {
+        logTailerTask?.cancel()
+        logTailerTask = nil
+        if let tailer = activeLogTailer, let finalChunk = tailer.readNewText(), !finalChunk.isEmpty {
+            emitLog(finalChunk)
+        }
+        activeLogTailer = nil
+
+        if let session = activeSession {
+            activeSession = nil
+            backend.terminate(sessionID: session.sessionID)
+            if !quiet {
+                emitLog("[已停止] Guest 原生进程已终止（\(session.appName) · PID \(session.pid)）。")
+                setStage(.idle)
+            }
+        } else if !quiet {
+            setStage(.idle)
+        }
+    }
+
+    private func launchPrepared(
+        container: IPAContainer,
+        prepared: PreparedGuestRuntime,
+        source: GuestActiveSession.OriginSource,
+        workspace: Workspace,
+        now: Date
+    ) async throws -> GuestActiveSession {
+        try Task.checkCancellation()
+
+        // Ensure tmp directory & fresh real-time stdout/stderr log file exist.
+        let tmpDir = prepared.dataRootURL.appendingPathComponent("tmp", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        let logFileURL = tmpDir.appendingPathComponent("guest-stdout.log")
+        try Data().write(to: logFileURL, options: .atomic)
+
+        setStage(.spawningExtension)
+        emitLog("[3/4 · 拉起 LiveProcess] 正在启动 \(container.name)（\(prepared.bundleID)）…")
+
+        let request = GuestLaunchRequest(
+            appName: container.name,
+            bundleID: prepared.bundleID,
+            executablePath: prepared.executableURL.path,
+            bundlePath: prepared.appBundleURL.path,
+            dataContainerPath: prepared.dataRootURL.path,
+            logFilePath: logFileURL.path,
+            environment: [
+                "SAUGER_GUEST_BUNDLE_ID": prepared.bundleID,
+                "SAUGER_GUEST_NAME": container.name
+            ],
+            arguments: [prepared.executableURL.path]
+        )
+
+        setStage(.activatingScene)
+        let result: GuestLaunchResult
+        do {
+            result = try await backend.launch(request: request) { [weak self] sid, code, reason in
+                Task {
+                    await self?.handleBackendExit(sessionID: sid, exitCode: code, reason: reason)
+                }
+            }
+        } catch is CancellationError {
+            setStage(.idle)
+            throw CancellationError()
+        } catch {
+            let msg = "拉起 LiveProcess 扩展失败：\(error.localizedDescription)"
+            emitLog("[启动失败] \(msg)")
+            setStage(.failed(msg))
+            throw Failure(msg)
+        }
+
+        // Strict honesty invariant: must have ok == true, valid PID, AND activated scene.
+        guard result.ok, result.pid > 0, result.sceneActivated else {
+            if !result.sessionID.isEmpty {
+                backend.terminate(sessionID: result.sessionID)
+            }
+            let msg = result.error ?? "LiveProcess 进程拉起或原生 FBScene 激活未成功（pid=\(result.pid), sceneActivated=\(result.sceneActivated)）。"
+            emitLog("[激活失败] \(msg)")
+            setStage(.failed(msg))
+            throw Failure(msg)
+        }
+
+        let session = GuestActiveSession(
+            sessionID: result.sessionID,
+            containerID: container.id,
+            appName: container.name,
+            bundleID: prepared.bundleID,
+            pid: result.pid,
+            sceneActivated: true,
+            iosBranch: result.iosBranch,
+            logFilePath: logFileURL.path,
+            cdHashSHA256: prepared.runtimeState.resignedCDHashSHA256,
+            resignedTeamID: prepared.runtimeState.resignedTeamID,
+            source: source,
+            startedAt: now
+        )
+
+        activeSession = session
+        setStage(.running)
+        emitLog("[4/4 · 原生运行中] \(session.appName) 已激活原生场景（PID \(session.pid) · 分支 \(session.iosBranch)）。")
+        eventSink?(.sessionStarted(session))
+
+        startLogTailer(fileURL: logFileURL, workspaceRoot: workspace.root)
+        return session
+    }
+
+    private func startLogTailer(fileURL: URL, workspaceRoot: URL) {
+        logTailerTask?.cancel()
+        let tailer = GuestLogTailer(fileURL: fileURL, workspaceRoot: workspaceRoot)
+        activeLogTailer = tailer
+        let interval = logPollIntervalNanoseconds
+        logTailerTask = Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                if let chunk = tailer.readNewText(), !chunk.isEmpty {
+                    await self?.emitLog(chunk)
+                }
+                try? await Task.sleep(nanoseconds: interval)
+            }
+        }
+    }
+
+    private func handleBackendExit(sessionID: String, exitCode: Int32, reason: String) {
+        guard let current = activeSession,
+              sessionID.isEmpty || current.sessionID == sessionID else {
+            return
+        }
+        logTailerTask?.cancel()
+        logTailerTask = nil
+        if let tailer = activeLogTailer, let finalChunk = tailer.readNewText(), !finalChunk.isEmpty {
+            emitLog(finalChunk)
+        }
+        activeLogTailer = nil
+        activeSession = nil
+
+        let note = reason.isEmpty
+            ? "[进程退出] \(current.appName)（PID \(current.pid)）已退出，退出码 \(exitCode)。"
+            : "[进程退出] \(current.appName)（PID \(current.pid)）退出码 \(exitCode)：\(reason)"
+        emitLog(note)
+        setStage(.exited(code: exitCode))
+        eventSink?(.sessionExited(sessionID: current.sessionID, exitCode: exitCode, reason: reason))
+    }
+
+    private func setStage(_ next: GuestLaunchStage) {
+        stage = next
+        eventSink?(.stageChanged(next))
+    }
+
+    private func emitLog(_ text: String) {
+        guard !text.isEmpty else { return }
+        eventSink?(.logAppended(text))
+    }
+
+    private struct ParsedBuild {
+        let succeeded: Bool
+        let artifactPath: String?
+        let artifactSHA256: String?
+    }
+
+    private static func parseBuildOutput(_ raw: String) -> ParsedBuild {
+        let succeeded = raw.hasPrefix("exit_code=0")
+        var artifactPath: String?
+        var artifactSHA: String?
+        for line in raw.split(separator: "\n") {
+            if line.hasPrefix("artifact=") && artifactPath == nil {
+                for token in line.split(separator: " ") {
+                    if token.hasPrefix("artifact=") {
+                        artifactPath = String(token.dropFirst("artifact=".count))
+                    } else if token.hasPrefix("SHA256=") {
+                        artifactSHA = String(token.dropFirst("SHA256=".count))
+                    }
+                }
+            }
+        }
+        return ParsedBuild(succeeded: succeeded, artifactPath: artifactPath, artifactSHA256: artifactSHA)
+    }
+}

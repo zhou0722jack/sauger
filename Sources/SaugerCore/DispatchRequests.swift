@@ -952,7 +952,7 @@ struct DispatchRequests: Sendable {
 }
 
 #if !canImport(CryptoKit)
-enum PureSHA256 {
+struct PureSHA256 {
     private static let initial: [UInt32] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
@@ -974,8 +974,27 @@ enum PureSHA256 {
     }
 
     static func hex(_ data: Data) -> String {
-        var bytes = [UInt8](data)
-        let bitLength = UInt64(bytes.count) &* 8
+        var digest = Self()
+        digest.update(data: data)
+        return digest.finalizeHex()
+    }
+
+    private var state = initial
+    private var tail = [UInt8]()
+    private var count: UInt64 = 0
+
+    mutating func update(data: Data) {
+        count &+= UInt64(data.count)
+        var bytes = tail
+        bytes.append(contentsOf: data)
+        let end = bytes.count - bytes.count % 64
+        tail = Array(bytes[end...])
+        Self.compress(bytes, end: end, hash: &state)
+    }
+
+    func finalizeHex() -> String {
+        var bytes = tail
+        let bitLength = count &* 8
         bytes.append(0x80)
         while (bytes.count % 64) != 56 {
             bytes.append(0)
@@ -983,10 +1002,15 @@ enum PureSHA256 {
         var lengthBE = bitLength.bigEndian
         withUnsafeBytes(of: &lengthBE) { bytes.append(contentsOf: $0) }
 
-        var hash = initial
+        var hash = state
+        Self.compress(bytes, end: bytes.count, hash: &hash)
+        return hash.map { String(format: "%08x", $0) }.joined()
+    }
+
+    private static func compress(_ bytes: [UInt8], end: Int, hash: inout [UInt32]) {
         var w = [UInt32](repeating: 0, count: 64)
         var offset = 0
-        while offset < bytes.count {
+        while offset < end {
             for t in 0..<16 {
                 let i = offset + t * 4
                 w[t] = (UInt32(bytes[i]) << 24) |
@@ -1030,7 +1054,6 @@ enum PureSHA256 {
             offset += 64
         }
 
-        return hash.map { String(format: "%08x", $0) }.joined()
     }
 }
 #endif

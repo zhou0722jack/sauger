@@ -193,7 +193,7 @@ private struct ActivityGroup: View {
                             let skill = item.skillActivity
                             Button { inspect(item) } label: {
                                 HStack(spacing:9) {
-                                    Image(systemName:item.failed ? "exclamationmark.circle" : skill?.icon ?? (item.isCommand ? "terminal" : item.files.isEmpty ? "wrench.and.screwdriver" : "pencil"))
+                                    Image(systemName:item.failed ? "exclamationmark.circle" : skill?.icon ?? (item.hasSplitCommandView ? "terminal" : item.files.isEmpty ? "wrench.and.screwdriver" : "pencil"))
                                         .font(.system(size:11.5)).foregroundStyle(item.failed ? .red : muted)
                                     if let skill {
                                         Text(verbatim:skill.label)
@@ -201,11 +201,14 @@ private struct ActivityGroup: View {
                                             .foregroundStyle(Color(white:0.345))
                                             .padding(.vertical,5)
                                     } else {
-                                        Text(verbatim:item.isCommand ? item.commandLabel : item.title + " · " + String(item.text.prefix(180)))
+                                        Text(verbatim:item.hasSplitCommandView ? item.commandLabel : item.title + " · " + String(item.text.prefix(180)))
                                             .lineLimit(1).foregroundStyle(Color(white:0.345))
                                     }
                                     Spacer(minLength:0)
                                     if item.failed { Text("失败").foregroundStyle(.red).fixedSize() }
+                                    if item.hasSplitCommandView && item.id != previewID {
+                                        Image(systemName:"sidebar.left").font(.system(size:10.5)).foregroundStyle(muted.opacity(0.7))
+                                    }
                                 }.frame(maxWidth:.infinity,minHeight:29,alignment:.leading)
                                     .contentShape(Rectangle())
                             }.disabled(item.id == previewID)
@@ -229,10 +232,26 @@ private struct ActivityGroup: View {
     }
 
     private var summary: String {
+        if let active = block.entries.last(where: { $0.id == previewID }) {
+            if let skill = active.skillActivity {
+                return block.toolCount <= 1 ? skill.label : "\(skill.label) · 工具 \(block.toolCount) 次"
+            }
+            if active.isCommand {
+                let cmd = String(active.commandLabel.prefix(48))
+                return block.toolCount <= 1 ? "执行命令 · \(cmd)" : "执行命令 · \(cmd) · 工具 \(block.toolCount) 次"
+            }
+        }
+        if block.entries.count == 1, let skill = block.first.skillActivity {
+            return skill.label
+        }
         var labels = [String]()
         if block.toolCount > 0 { labels.append("调用 \(block.toolCount) 次工具") }
         if block.commandCount > 0 { labels.append("命令 \(block.commandCount) 条") }
         if block.fileCount > 0 { labels.append("编辑 \(block.fileCount) 个文件") }
+        let readSkillNames = namedSkillsRead
+        if !readSkillNames.isEmpty {
+            labels.append("技能：\(readSkillNames.joined(separator: "、"))")
+        }
         let thinking = block.entries.filter { $0.kind == .thinking }
         if !thinking.isEmpty {
             if block.entries.count == 1 { return reasoningTitle(block.first) }
@@ -241,10 +260,33 @@ private struct ActivityGroup: View {
         return labels.isEmpty ? "活动 \(block.entries.count) 项" : labels.joined(separator:" · ")
     }
 
+    private var namedSkillsRead: [String] {
+        let skillTools: Set<String> = [DynamicToolsets.toolName, OrchestrationGuide.toolName, "read_skill", "list_skills", "read_agents"]
+        var names = [String]()
+        for item in block.entries where skillTools.contains(item.title) {
+            if let detail = item.skillActivity?.detail, !detail.isEmpty, !names.contains(detail) {
+                names.append(detail)
+                if names.count >= 2 { break }
+            }
+        }
+        return names
+    }
+
     private var compactSummary: String {
+        if let active = block.entries.last(where: { $0.id == previewID }),
+           let skill = active.skillActivity {
+            return skill.label
+        }
+        if block.entries.count == 1, let skill = block.first.skillActivity {
+            return skill.label
+        }
         guard block.toolCount > 0 else { return summary }
         var labels = ["工具 \(block.toolCount) 次"]
         if block.fileCount > 0 { labels.append("文件 \(block.fileCount) 个") }
+        let readSkillNames = namedSkillsRead
+        if !readSkillNames.isEmpty {
+            labels.append("技能：\(readSkillNames.joined(separator: "、"))")
+        }
         if block.entries.contains(where:{ $0.kind == .thinking }) { labels.append("思考") }
         return labels.joined(separator:" · ")
     }
@@ -255,33 +297,194 @@ private struct ToolOutput: View {
     @Environment(\.dismiss) private var dismiss
     var body: some View {
         NavigationStack {
-            ScrollView {
-                VStack(alignment:.leading,spacing:14) {
-                    if let skill = item.skillActivity {
-                        Label(skill.label,systemImage:skill.icon).font(.callout.weight(.medium))
-                        Divider()
-                    }
-                    if let command = item.command {
-                        Text(verbatim:"$ " + command).fontWeight(.medium)
-                        Button("复制命令",systemImage:"doc.on.doc") { UIPasteboard.general.string = command }
-                        Divider()
-                    } else if item.title == "exec_command" {
-                        Text("此记录未保存命令原文。").foregroundStyle(muted)
-                        Divider()
-                    }
-                    ForEach(item.files) { file in
-                        Text(verbatim:file.path + (file.uncounted == true ? "" : "  +\(file.additions) −\(file.deletions)"))
-                    }
-                    Text(verbatim:item.text)
-                }.frame(maxWidth:.infinity,alignment:.leading).font(.callout.monospaced())
-                    .textSelection(.enabled).padding()
-            }.navigationTitle(item.title).navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement:.cancellationAction) { Button("关闭") { dismiss() } }
-                    ToolbarItem(placement:.primaryAction) {
-                        Button("复制",systemImage:"doc.on.doc") { UIPasteboard.general.string = item.text }
+            Group {
+                if item.hasSplitCommandView {
+                    CommandSplitOutputView(item: item)
+                } else {
+                    standardDetailView
+                }
+            }
+            .navigationTitle(navigationTitle)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement:.cancellationAction) { Button("关闭") { dismiss() } }
+                ToolbarItem(placement:.primaryAction) {
+                    Button(item.hasSplitCommandView ? "复制输出" : "复制", systemImage:"doc.on.doc") {
+                        UIPasteboard.general.string = item.text
                     }
                 }
+            }
+        }
+    }
+
+    private var navigationTitle: String {
+        if item.hasSplitCommandView {
+            switch item.title {
+            case "native_build": return "原生构建命令"
+            case "write_stdin": return "终端输入与输出"
+            default: return "命令执行详情"
+            }
+        }
+        return item.skillActivity?.label ?? item.title
+    }
+
+    private var standardDetailView: some View {
+        ScrollView {
+            VStack(alignment:.leading,spacing:14) {
+                if let skill = item.skillActivity {
+                    Label(skill.label,systemImage:skill.icon).font(.callout.weight(.medium))
+                    Divider()
+                }
+                ForEach(item.files) { file in
+                    Text(verbatim:file.path + (file.uncounted == true ? "" : "  +\(file.additions) −\(file.deletions)"))
+                }
+                Text(verbatim:item.text)
+            }.frame(maxWidth:.infinity,alignment:.leading).font(.callout.monospaced())
+                .textSelection(.enabled).padding()
+        }
+    }
+}
+
+/// Side-by-side command inspector: left pane shows the executed command,
+/// right pane shows the command output (both independently scrollable & copyable).
+private struct CommandSplitOutputView: View {
+    let item: Entry
+    @State private var copiedCommand = false
+    @State private var copiedOutput = false
+
+    private var summary: CommandExecutionSummary { item.commandExecution }
+
+    var body: some View {
+        GeometryReader { geo in
+            let totalWidth = max(geo.size.width, 280)
+            let leftWidth = max(136, min(totalWidth * 0.40, 360))
+            HStack(spacing: 0) {
+                commandPane
+                    .frame(width: leftWidth)
+                    .frame(maxHeight: .infinity)
+                    .background(Color(white: 0.965))
+
+                Rectangle()
+                    .fill(Color.black.opacity(0.10))
+                    .frame(width: 1)
+                    .frame(maxHeight: .infinity)
+
+                outputPane
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.white)
+            }
+        }
+    }
+
+    private var statusBadgeColor: Color {
+        if summary.isFailure { return .red }
+        if summary.isRunningSession { return .orange }
+        return .green
+    }
+
+    private var commandPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "terminal")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(muted)
+                Text("执行命令")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if let cmd = summary.commandText {
+                    Button {
+                        UIPasteboard.general.string = cmd
+                        copiedCommand = true
+                    } label: {
+                        Image(systemName: copiedCommand ? "checkmark" : "doc.on.doc")
+                            .font(.caption)
+                            .foregroundStyle(copiedCommand ? .green : muted)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("复制命令")
+                    .task(id: copiedCommand) {
+                        guard copiedCommand else { return }
+                        do { try await Task.sleep(for: .seconds(1.5)); copiedCommand = false } catch {}
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color(white: 0.94))
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(verbatim: summary.statusLabel)
+                        .font(.caption2.weight(.semibold).monospacedDigit())
+                        .foregroundStyle(statusBadgeColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(statusBadgeColor.opacity(0.12), in: Capsule())
+
+                    if let cmd = summary.commandText {
+                        Text(verbatim: "$ " + cmd)
+                            .font(.footnote.monospaced())
+                            .foregroundStyle(.primary)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        Text("此记录未保存命令原文。")
+                            .font(.footnote)
+                            .foregroundStyle(muted)
+                    }
+                }
+                .padding(12)
+            }
+        }
+    }
+
+    private var outputPane: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 6) {
+                Image(systemName: "doc.plaintext")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(muted)
+                Text("输出结果")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    UIPasteboard.general.string = summary.outputText
+                    copiedOutput = true
+                } label: {
+                    Image(systemName: copiedOutput ? "checkmark" : "doc.on.doc")
+                        .font(.caption)
+                        .foregroundStyle(copiedOutput ? .green : muted)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("复制输出")
+                .task(id: copiedOutput) {
+                    guard copiedOutput else { return }
+                    do { try await Task.sleep(for: .seconds(1.5)); copiedOutput = false } catch {}
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .background(Color(white: 0.975))
+
+            Divider()
+
+            ScrollView {
+                let text = summary.outputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? "（无输出）"
+                    : summary.outputText
+                Text(verbatim: text)
+                    .font(.footnote.monospaced())
+                    .foregroundStyle(summary.outputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? muted : .primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(12)
+            }
         }
     }
 }

@@ -723,6 +723,18 @@ final class AppleCodeSigningTests: XCTestCase {
             let signedArtifact = try XCTUnwrap(extractArtifactRelPath(signedOut))
             let signedURL = try ws.url(signedArtifact)
             let signedEntries = try NativeZipReader.readStoredEntries(from: signedURL)
+            // Exercise both actual NativeBuild packaging paths using only this ephemeral test backend.
+            let countBeforeImport = backend.signCallCount
+            let library = IPAContainerStore(base: base.appendingPathComponent("Library"))
+            let products = try await library.products(in: ws)
+            for path in [unsignedArtifact, signedArtifact] {
+                let product = try XCTUnwrap(products.first { $0.id == path })
+                let item = try await library.add(product, in: ws)
+                XCTAssertEqual(item.hasSignatureCommand, path == signedArtifact)
+                let exported = try await library.export(item, in: ws)
+                XCTAssertEqual(try Data(contentsOf: exported.url), try Data(contentsOf: ws.url(path)))
+            }
+            XCTAssertEqual(backend.signCallCount, countBeforeImport)
             XCTAssertNotNil(signedEntries["Payload/Demo.app/embedded.mobileprovision"])
             XCTAssertNotNil(signedEntries["Payload/Demo.app/_CodeSignature/CodeResources"])
             XCTAssertNotNil(signedEntries["Payload/Demo.app/Frameworks/Kit.framework/_CodeSignature/CodeResources"])

@@ -8,6 +8,7 @@ import UIKit
 final class SplitSimulatorController: ObservableObject, Identifiable {
     enum PanelTab: String, CaseIterable, Identifiable {
         case app = "应用"
+        case containers = "IPA"
         case logs = "日志"
         case environment = "环境"
         var id: String { rawValue }
@@ -38,6 +39,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
 
     @Published var selectedTab: PanelTab = .app
     @Published var viewportPreset: ViewportPreset = .fit
+    @Published var landscapeViewport = false
     @Published private(set) var entries: [SimulatorEntry] = []
     @Published var selectedEntryID: String = ""
     @Published private(set) var scanning = false
@@ -65,17 +67,30 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
     @Published private(set) var localPipelineBusy = false
     @Published private(set) var localPipelineLogs = ""
 
+    // Phase 3 LiveProcess native Guest runtime state (mutually exclusive with interactive preview)
+    @Published private(set) var activeGuestSession: GuestActiveSession?
+    @Published private(set) var guestStage: GuestLaunchStage = .idle
+    @Published private(set) var guestLogs = ""
+    @Published private(set) var guestLastExitCode: Int32?
+    @Published private(set) var liveProcessPreflight: GuestRuntimePreflight?
+    private var lastGuestSource: GuestActiveSession.OriginSource?
+
     // Real environment & capability check (including P12 signing certificate status)
     @Published private(set) var capabilityReport: SimulatorCapabilityReport
 
     private let runtimeService = LocalAppRuntimeService()
+    private let guestRunner = GuestNativeRunner()
     private var previewSession: SimulatorSession?
     private var scanTask: Task<Void, Never>?
     private var buildTask: Task<Void, Never>?
     private var localPipelineTask: Task<Void, Never>?
+    private var guestLaunchTask: Task<Void, Never>?
     private var closed = false
 
-    var isBuilding: Bool { activeNativeOp != nil || localPipelineBusy }
+    var isNativeAppRunning: Bool { activeGuestSession != nil && guestStage.isRunning }
+    var isNativeLaunching: Bool { guestStage.isBusy }
+    var nativeRunProgress: Int { guestStage.pipelineStepIndex }
+    var isBuilding: Bool { activeNativeOp != nil || localPipelineBusy || isNativeLaunching }
 
     var canonicalRootPath: String {
         root.standardizedFileURL.resolvingSymlinksInPath().path
@@ -127,6 +142,14 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
             profiles: profiles
         )
         self.activeLocalRun = LocalRunSessionRegistry.shared.latestRecord(workspaceRoot: self.root)
+        let runner = self.guestRunner
+        Task { [weak self] in
+            await runner.setEventSink { [weak self] event in
+                Task { @MainActor [weak self] in
+                    self?.handleGuestRunnerEvent(event)
+                }
+            }
+        }
         scanEntries()
     }
 
@@ -138,6 +161,15 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         buildTask = nil
         localPipelineTask?.cancel()
         localPipelineTask = nil
+        guestLaunchTask?.cancel()
+        guestLaunchTask = nil
+        if let sid = activeGuestSession?.sessionID {
+            LiveProcessBridgeBackend.shared.terminate(sessionID: sid)
+        }
+        let runner = guestRunner
+        Task { await runner.stopActiveSession(quiet: true) }
+        activeGuestSession = nil
+        guestStage = .idle
         if let run = activeLocalRun, run.stage.isActive {
             _ = try? LocalRunSessionRegistry.shared.stop(runID: run.id, workspaceRoot: root)
         }
@@ -151,6 +183,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         let mode = workspaceMode
         let folderPath = selectedEntry?.folderPath ?? "."
         let key = canonicalRootPath
+        let runner = guestRunner
         Task.detached(priority: .userInitiated) {
             let report = SimulatorCapabilityReport.inspect()
             let profiles = ProvisioningProfileStore.shared.list()
@@ -165,6 +198,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                 certificateStatus: report.signingStatus,
                 profiles: profiles
             )
+            let lpPreflight = await runner.preflight()
             let latest = LocalRunSessionRegistry.shared.latestRecord(workspaceRoot: rootURL)
             await MainActor.run { [weak self] in
                 guard let self, !self.closed else { return }
@@ -172,12 +206,228 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                 self.availableProfiles = profiles
                 self.signingConfig = cfg
                 self.signingPreflight = preflight
+                self.liveProcessPreflight = lpPreflight
+                if let active = self.activeGuestSession,
+                   !LiveProcessBridgeBackend.shared.isRunning(sessionID: active.sessionID) {
+                    self.activeGuestSession = nil
+                    if self.guestStage.isRunning {
+                        self.guestStage = .exited(code: 0)
+                    }
+                }
                 if let latest {
                     self.activeLocalRun = latest
                     if !latest.logs.isEmpty { self.localPipelineLogs = latest.logs }
                 }
             }
         }
+    }
+
+    // MARK: - Phase 3 LiveProcess Guest Native Execution (Entry A & Entry B)
+
+    private func handleGuestRunnerEvent(_ event: GuestRunnerEvent) {
+        guard !closed else { return }
+        switch event {
+        case .stageChanged(let next):
+            guestStage = next
+        case .logAppended(let chunk):
+            if !guestLogs.isEmpty && !guestLogs.hasSuffix("\n") && !chunk.hasPrefix("\n") {
+                guestLogs += "\n"
+            }
+            guestLogs += chunk
+            if guestLogs.count > 64_000 {
+                guestLogs = String(guestLogs.suffix(48_000))
+            }
+        case .sessionStarted(let session):
+            activeGuestSession = session
+            lastGuestSource = session.source
+            guestLastExitCode = nil
+            statusBanner = "原生运行中 · \(session.appName)（PID \(session.pid) · LiveProcess）"
+            errorBanner = nil
+            selectedTab = .app
+        case .sessionExited(let sid, let exitCode, let reason):
+            if activeGuestSession?.sessionID == sid {
+                activeGuestSession = nil
+            }
+            guestLastExitCode = exitCode
+            guestStage = .exited(code: exitCode)
+            if exitCode == 0 {
+                statusBanner = reason.isEmpty ? "原生应用已正常退出（退出码 0）。" : reason
+            } else {
+                errorBanner = "原生应用已退出（退出码 \(exitCode)）：\(reason)"
+            }
+        }
+    }
+
+    /// Entry B: One-click "源码编译 → 打包 → Dylib 化与本机重签 → 直接在分屏拉起".
+    func compileAndRunNativeApp() {
+        guard !closed, !isBuilding else { return }
+        errorBanner = nil
+        statusBanner = nil
+
+        guard LiveProcessProbe.isCompiledIn else {
+            errorBanner = "当前构建未启用 SAUGER_LIVE_PROCESS，请使用 -LiveProcess（或 -Nyxian -LiveProcess）侧载版本。"
+            return
+        }
+        guard let entry = selectedEntry else {
+            errorBanner = "请先选择要编译并原生运行的项目入口。"
+            return
+        }
+        do {
+            let liveFP = try BotWorkspace.directoryFingerprint(root)
+            guard liveFP == directoryFingerprint else {
+                errorBanner = "目录已变化或被替换，已中止一键编译并运行。"
+                return
+            }
+        } catch {
+            errorBanner = error.localizedDescription
+            return
+        }
+
+        // Mutually exclusive with interactive preview.
+        stopPreview(silent: true)
+        guestLastExitCode = nil
+        guestLogs = ""
+        selectedTab = .app
+
+        let targetPath = entry.folderPath
+        let sdkArg = entry.kind == .nativeNonUI ? "none" : "iphoneos"
+        lastGuestSource = .workspaceSource(entryPath: targetPath, sdk: sdkArg)
+
+        let rootURL = root
+        let mode = workspaceMode
+        let runner = guestRunner
+        guestLaunchTask?.cancel()
+        guestLaunchTask = Task { @MainActor [weak self] in
+            defer {
+                self?.guestLaunchTask = nil
+                self?.refreshCapabilities()
+            }
+            do {
+                let workspace = try Workspace(rootURL, mode: mode)
+                let outcome = try await runner.compilePackageAndLaunch(
+                    workspace: workspace,
+                    targetPath: targetPath,
+                    sdk: sdkArg
+                )
+                guard !Task.isCancelled, let self, !self.closed else { return }
+                self.activeGuestSession = outcome.session
+                self.lastGuestSource = outcome.session.source
+                self.guestStage = .running
+                self.selectedTab = .app
+                self.statusBanner = "原生运行中 · \(outcome.session.appName)（PID \(outcome.session.pid) · LiveProcess）"
+            } catch is CancellationError {
+                guard let self, !self.closed else { return }
+                self.guestStage = .idle
+                self.statusBanner = "已取消一键编译并原生运行。"
+            } catch {
+                guard let self, !self.closed else { return }
+                self.activeGuestSession = nil
+                self.guestStage = .failed(error.localizedDescription)
+                self.errorBanner = NativeRunRedactor.redact(error.localizedDescription, workspaceRoot: rootURL)
+            }
+        }
+    }
+
+    /// Entry A: Launches any imported IPA container in LiveProcess (auto-preparing if needed).
+    func launchIPAContainer(_ record: IPAContainer) {
+        guard !closed, !isBuilding else { return }
+        errorBanner = nil
+        statusBanner = nil
+
+        guard LiveProcessProbe.isCompiledIn else {
+            errorBanner = "当前构建未启用 SAUGER_LIVE_PROCESS，无法在容器内直接运行 IPA。"
+            return
+        }
+
+        stopPreview(silent: true)
+        guestLastExitCode = nil
+        guestLogs = ""
+        selectedTab = .app
+        lastGuestSource = .ipaContainer(containerID: record.id)
+
+        let rootURL = root
+        let mode = workspaceMode
+        let runner = guestRunner
+        guestLaunchTask?.cancel()
+        guestLaunchTask = Task { @MainActor [weak self] in
+            defer {
+                self?.guestLaunchTask = nil
+                self?.refreshCapabilities()
+            }
+            do {
+                let workspace = try Workspace(rootURL, mode: mode)
+                let outcome = try await runner.launchContainer(record, in: workspace)
+                guard !Task.isCancelled, let self, !self.closed else { return }
+                self.activeGuestSession = outcome.session
+                self.lastGuestSource = outcome.session.source
+                self.guestStage = .running
+                self.selectedTab = .app
+                self.statusBanner = "原生运行中 · \(outcome.session.appName)（PID \(outcome.session.pid) · LiveProcess）"
+            } catch is CancellationError {
+                guard let self, !self.closed else { return }
+                self.guestStage = .idle
+                self.statusBanner = "已取消运行 IPA。"
+            } catch {
+                guard let self, !self.closed else { return }
+                self.activeGuestSession = nil
+                self.guestStage = .failed(error.localizedDescription)
+                self.errorBanner = NativeRunRedactor.redact(error.localizedDescription, workspaceRoot: rootURL)
+            }
+        }
+    }
+
+    func rerunNativeApp() {
+        guard !closed else { return }
+        let source = activeGuestSession?.source ?? lastGuestSource
+        let rootURL = root
+        let mode = workspaceMode
+        switch source {
+        case .ipaContainer(let containerID):
+            Task { @MainActor [weak self] in
+                guard let self, !self.closed else { return }
+                await self.stopNativeApp(silent: true)
+                do {
+                    let ws = try Workspace(rootURL, mode: mode)
+                    let records = try await IPAContainerStore.shared.list(in: ws)
+                    if let target = records.first(where: { $0.id == containerID }) {
+                        self.launchIPAContainer(target)
+                    } else {
+                        self.errorBanner = "原 IPA 副本已不存在，无法重跑。"
+                    }
+                } catch {
+                    self.errorBanner = error.localizedDescription
+                }
+            }
+        case .workspaceSource, .none:
+            Task { @MainActor [weak self] in
+                guard let self, !self.closed else { return }
+                await self.stopNativeApp(silent: true)
+                self.compileAndRunNativeApp()
+            }
+        }
+    }
+
+    func stopNativeApp(silent: Bool = false) async {
+        guestLaunchTask?.cancel()
+        guestLaunchTask = nil
+        await guestRunner.stopActiveSession(quiet: silent)
+        activeGuestSession = nil
+        guestStage = .idle
+        if !silent {
+            statusBanner = "已停止原生 Guest 应用。"
+        }
+    }
+
+    func stopNativeAppAction() {
+        Task { @MainActor [weak self] in
+            await self?.stopNativeApp(silent: false)
+        }
+    }
+
+    func setGuestForeground(_ foreground: Bool) {
+        guard activeGuestSession != nil else { return }
+        let runner = guestRunner
+        Task { await runner.setForeground(foreground) }
     }
 
     func updateSigningConfig(_ mutate: (inout ProjectSigningConfig) -> Void) {
@@ -285,6 +535,10 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         guard !closed else { return }
         buildTask?.cancel()
         localPipelineTask?.cancel()
+        guestLaunchTask?.cancel()
+        if activeGuestSession != nil || isNativeLaunching {
+            stopNativeAppAction()
+        }
         if let run = activeLocalRun {
             if let stopped = try? LocalRunSessionRegistry.shared.stop(runID: run.id, workspaceRoot: root) {
                 activeLocalRun = stopped
@@ -347,6 +601,11 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         guard !closed else { return }
         errorBanner = nil
         statusBanner = nil
+        if activeGuestSession != nil || isNativeLaunching {
+            Task { @MainActor [weak self] in
+                await self?.stopNativeApp(silent: true)
+            }
+        }
         guard let entry = selectedEntry else {
             errorBanner = "当前工作区未发现可预览的 SwiftUI 或 UIKit 项目。你可以先创建 SwiftUI/UIKit 文件，然后点刷新扫描。"
             return
@@ -500,6 +759,8 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         consoleLogs.removeAll()
         nativeBuildLog = ""
         localPipelineLogs = ""
+        guestLogs = ""
+        guestLastExitCode = nil
     }
 
     private func syncFromPreviewSession(_ session: SimulatorSession) {
@@ -639,6 +900,7 @@ struct SplitSimulatorPane: View {
 
     @State private var showingToolchainSettings = false
     @State private var paneWidth: CGFloat = 0
+    @Environment(\.scenePhase) private var scenePhase
 
     private var narrowHeader: Bool {
         paneWidth > 0 && paneWidth < 340
@@ -648,8 +910,10 @@ struct SplitSimulatorPane: View {
         VStack(spacing: 0) {
             header
             Divider()
-            controlStrip
-            Divider().opacity(0.6)
+            if controller.selectedTab != .containers {
+                controlStrip
+                Divider().opacity(0.6)
+            }
             tabPickerStrip
             Divider().opacity(0.5)
             bodyContent
@@ -670,6 +934,9 @@ struct SplitSimulatorPane: View {
         }
         .onAppear {
             controller.refreshCapabilities()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            controller.setGuestForeground(phase == .active)
         }
         .accessibilityIdentifier("split-simulator-pane")
     }
@@ -747,7 +1014,7 @@ struct SplitSimulatorPane: View {
                         ProgressView().controlSize(.mini).tint(.orange)
                     } else {
                         Circle()
-                            .fill(controller.isPreviewRunning ? mint : Color(white: 0.72))
+                            .fill((controller.isNativeAppRunning || controller.isPreviewRunning) ? mint : Color(white: 0.72))
                             .frame(width: 7.5, height: 7.5)
                     }
                     Text("模拟器")
@@ -827,7 +1094,52 @@ struct SplitSimulatorPane: View {
 
             Spacer(minLength: 4)
 
-            if controller.isPreviewRunning {
+            if controller.isNativeAppRunning {
+                Button {
+                    controller.rerunNativeApp()
+                } label: {
+                    Label(narrowHeader ? "" : "重跑", systemImage: "arrow.clockwise")
+                        .labelStyle(CompactOptionalLabelStyle(hideTitle: narrowHeader))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(Color.primary)
+                        .padding(.horizontal, narrowHeader ? 9 : 10)
+                        .frame(height: 32)
+                        .background(surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("重新运行原生应用")
+                .accessibilityIdentifier("simulator-native-rerun")
+
+                Button {
+                    controller.stopNativeAppAction()
+                } label: {
+                    Label(narrowHeader ? "" : "停止", systemImage: "stop.fill")
+                        .labelStyle(CompactOptionalLabelStyle(hideTitle: narrowHeader))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, narrowHeader ? 9 : 10)
+                        .frame(height: 32)
+                        .background(Color.red, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("停止原生应用")
+                .accessibilityIdentifier("simulator-native-stop")
+            } else if controller.isNativeLaunching {
+                Button {
+                    controller.stopNativeAppAction()
+                } label: {
+                    Label(narrowHeader ? "" : "停止", systemImage: "stop.fill")
+                        .labelStyle(CompactOptionalLabelStyle(hideTitle: narrowHeader))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, narrowHeader ? 9 : 10)
+                        .frame(height: 32)
+                        .background(Color.orange, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("取消原生启动")
+                .accessibilityIdentifier("simulator-native-cancel")
+            } else if controller.isPreviewRunning {
                 Button {
                     controller.rerunPreview()
                 } label: {
@@ -858,6 +1170,44 @@ struct SplitSimulatorPane: View {
                 .accessibilityLabel("停止预览")
                 .accessibilityIdentifier("simulator-stop")
             } else {
+                #if SAUGER_LIVE_PROCESS
+                Button {
+                    controller.compileAndRunNativeApp()
+                } label: {
+                    Label(narrowHeader ? "" : "原生运行", systemImage: "play.fill")
+                        .labelStyle(CompactOptionalLabelStyle(hideTitle: narrowHeader))
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, narrowHeader ? 9 : 11)
+                        .frame(height: 32)
+                        .background(
+                            controller.selectedEntry != nil ? mint : Color(white: 0.65),
+                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(controller.scanning || controller.selectedEntry == nil || controller.isBuilding)
+                .accessibilityLabel("编译并运行原生应用")
+                .accessibilityIdentifier("simulator-native-run")
+
+                if controller.selectedEntry?.supportsInteractivePreview == true {
+                    Button {
+                        controller.runPreview()
+                    } label: {
+                        Label(narrowHeader ? "" : "预览", systemImage: "sparkles")
+                            .labelStyle(CompactOptionalLabelStyle(hideTitle: narrowHeader))
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(Color.primary)
+                            .padding(.horizontal, narrowHeader ? 8 : 9)
+                            .frame(height: 32)
+                            .background(surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(controller.scanning || controller.isBuilding)
+                    .accessibilityLabel("运行交互预览")
+                    .accessibilityIdentifier("simulator-run")
+                }
+                #else
                 Button {
                     controller.runPreview()
                 } label: {
@@ -875,6 +1225,7 @@ struct SplitSimulatorPane: View {
                 .disabled(controller.scanning || controller.selectedEntry == nil)
                 .accessibilityLabel("运行交互预览")
                 .accessibilityIdentifier("simulator-run")
+                #endif
             }
         }
         .padding(.horizontal, 10)
@@ -914,7 +1265,21 @@ struct SplitSimulatorPane: View {
                 .accessibilityIdentifier("simulator-tab-" + tab.rawValue)
             }
             Spacer(minLength: 0)
-            if controller.selectedTab == .app && controller.isPreviewRunning {
+            if controller.selectedTab == .app && (controller.isPreviewRunning || controller.isNativeAppRunning) {
+                if controller.viewportPreset != .fit {
+                    Button {
+                        controller.landscapeViewport.toggle()
+                    } label: {
+                        Image(systemName: controller.landscapeViewport ? "rectangle.portrait.rotate" : "rectangle.landscape.rotate")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(muted)
+                            .frame(width: 26, height: 26)
+                            .background(surface, in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("切换横竖屏")
+                    .accessibilityIdentifier("simulator-rotate-viewport")
+                }
                 Menu {
                     ForEach(SplitSimulatorController.ViewportPreset.allCases) { preset in
                         Button {
@@ -964,6 +1329,8 @@ struct SplitSimulatorPane: View {
             switch controller.selectedTab {
             case .app:
                 appViewportTab
+            case .containers:
+                IPAContainerPane(controller: controller).id(controller.id)
             case .logs:
                 logsTab
             case .environment:
@@ -974,11 +1341,62 @@ struct SplitSimulatorPane: View {
         .background(Color.white)
     }
 
-    // MARK: - Tab 1: Interactive Preview Canvas
+    // MARK: - Tab 1: Native Guest App / Pipeline Progress / Interactive Preview Canvas
 
     private var appViewportTab: some View {
         Group {
-            if controller.isPreviewRunning, let snap = controller.renderedSnapshot {
+            if controller.isNativeAppRunning, let session = controller.activeGuestSession {
+                VStack(spacing: 0) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(mint)
+                            .frame(width: 7, height: 7)
+                        Text(verbatim: "原生运行中 · \(session.appName)（PID \(session.pid) · LiveProcess）")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Color.primary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.8)
+                        Spacer(minLength: 4)
+                        Button {
+                            controller.selectedTab = .logs
+                        } label: {
+                            Label("日志", systemImage: "terminal")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(muted)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(Color.white, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(Color(white: 0.965))
+                    .overlay(alignment: .bottom) { Divider().opacity(0.6) }
+
+                    GeometryReader { geo in
+                        let targetSize = viewportSize(available: geo.size)
+                        ZStack {
+                            Color(white: 0.95)
+                            GuestSceneHostRepresentable(sessionID: session.sessionID)
+                                .id(session.sessionID)
+                                .frame(width: targetSize.width, height: targetSize.height)
+                                .background(Color.white)
+                                .clipShape(RoundedRectangle(cornerRadius: controller.viewportPreset == .fit ? 0 : 18, style: .continuous))
+                                .overlay {
+                                    if controller.viewportPreset != .fit {
+                                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                            .stroke(Color.black.opacity(0.14), lineWidth: 1)
+                                    }
+                                }
+                        }
+                        .frame(width: geo.size.width, height: geo.size.height)
+                    }
+                }
+                .accessibilityIdentifier("simulator-native-guest-host")
+            } else if controller.isNativeLaunching {
+                nativeLaunchProgressView
+            } else if controller.isPreviewRunning, let snap = controller.renderedSnapshot {
                 VStack(spacing: 0) {
                     HStack(spacing: 6) {
                         Image(systemName: "sparkles.rectangle.stack")
@@ -997,7 +1415,7 @@ struct SplitSimulatorPane: View {
                     .overlay(alignment: .bottom) { Divider().opacity(0.6) }
 
                     GeometryReader { geo in
-                        let targetWidth = viewportWidth(available: geo.size.width)
+                        let targetSize = viewportSize(available: geo.size)
                         ZStack {
                             Color(white: 0.965)
                             Group {
@@ -1008,7 +1426,7 @@ struct SplitSimulatorPane: View {
                                     SimulatorUIKitCanvas(scene: scene, controller: controller)
                                 }
                             }
-                            .frame(maxWidth: targetWidth, maxHeight: .infinity)
+                            .frame(width: targetSize.width, height: targetSize.height)
                             .background(Color.white)
                             .clipShape(RoundedRectangle(cornerRadius: controller.viewportPreset == .fit ? 0 : 18, style: .continuous))
                             .overlay {
@@ -1017,7 +1435,6 @@ struct SplitSimulatorPane: View {
                                         .stroke(Color.black.opacity(0.12), lineWidth: 1)
                                 }
                             }
-                            .padding(controller.viewportPreset == .fit ? 0 : 10)
                         }
                         .frame(width: geo.size.width, height: geo.size.height)
                     }
@@ -1032,7 +1449,7 @@ struct SplitSimulatorPane: View {
                                 .frame(width: 44, height: 44)
                                 .background(Color(red: 0.44, green: 0.34, blue: 0.90).opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                             VStack(alignment: .leading, spacing: 3) {
-                                Text("本机应用交互预览与编译验证")
+                                Text(LiveProcessProbe.isCompiledIn ? "本机原生运行与交互预览" : "本机应用交互预览与编译验证")
                                     .font(.system(size: 16, weight: .semibold))
                                 Text("安全隔离 · 不会自动执行外部或未确认的文件")
                                     .font(.caption)
@@ -1041,7 +1458,7 @@ struct SplitSimulatorPane: View {
                         }
 
                         if let entry = controller.selectedEntry {
-                            VStack(alignment: .leading, spacing: 6) {
+                            VStack(alignment: .leading, spacing: 8) {
                                 HStack {
                                     Text(verbatim: entry.displayName)
                                         .font(.subheadline.weight(.semibold))
@@ -1055,30 +1472,51 @@ struct SplitSimulatorPane: View {
                                     .font(.caption)
                                     .foregroundStyle(muted)
 
+                                // Primary Entry B button: Compile -> Package -> Dylib Patch + Keychain Resign -> LiveProcess Native Launch
+                                Button {
+                                    controller.compileAndRunNativeApp()
+                                } label: {
+                                    Label("编译并运行（原生）", systemImage: "play.circle.fill")
+                                        .font(.subheadline.weight(.semibold))
+                                        .frame(maxWidth: .infinity, minHeight: 38)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(LiveProcessProbe.isCompiledIn ? mint : Color(white: 0.55))
+                                .foregroundStyle(.white)
+                                .disabled(!LiveProcessProbe.isCompiledIn || controller.isBuilding)
+                                .accessibilityIdentifier("simulator-compile-and-run-native")
+
+                                if !LiveProcessProbe.isCompiledIn {
+                                    Text("当前为默认构建，需使用 -LiveProcess 侧载构建以启用容器内原生运行。")
+                                        .font(.caption2)
+                                        .foregroundStyle(muted)
+                                } else if let preflight = controller.liveProcessPreflight, !preflight.allPassed {
+                                    SettingsNotice(tone: .warning, text: "前置项未就绪：\(preflight.summary)")
+                                }
+
                                 HStack(spacing: 8) {
                                     if entry.supportsInteractivePreview {
                                         Button {
                                             controller.runPreview()
                                         } label: {
                                             Label("运行交互预览", systemImage: "play.fill")
-                                                .font(.subheadline.weight(.semibold))
-                                                .frame(maxWidth: .infinity, minHeight: 36)
+                                                .font(.subheadline.weight(.medium))
+                                                .frame(maxWidth: .infinity, minHeight: 34)
                                         }
-                                        .buttonStyle(.borderedProminent)
+                                        .buttonStyle(.bordered)
                                         .tint(Color(white: 0.09))
-                                        .foregroundStyle(.white)
+                                        .disabled(controller.isBuilding)
                                     }
                                     Button {
                                         controller.runNativeOperation(.typecheck)
                                     } label: {
                                         Label("原生检查", systemImage: "checkmark.shield")
                                             .font(.subheadline.weight(.medium))
-                                            .frame(maxWidth: .infinity, minHeight: 36)
+                                            .frame(maxWidth: .infinity, minHeight: 34)
                                     }
                                     .buttonStyle(.bordered)
                                     .disabled(controller.isBuilding)
                                 }
-                                .padding(.top, 4)
                             }
                             .padding(12)
                             .background(surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -1098,9 +1536,14 @@ struct SplitSimulatorPane: View {
                             Text("能力区分说明")
                                 .font(.caption.weight(.semibold))
                                 .foregroundStyle(muted)
+                            if LiveProcessProbe.isCompiledIn {
+                                Text("• 编译并原生运行：源码编译链接 → 未签名 IPA 打包 → 隔离 Dylib 化与本机 Keychain 递归重签 → 拉起 LiveProcess.appex 并直接在分屏渲染原生界面。")
+                            }
                             Text("• 交互预览：使用公开 SwiftUI / UIKit 接口在 Sauger 内直接运行受支持的用户项目界面，支持修改后一键重跑。")
-                            Text("• 原生检查与导出：调用内置 CoreCompiler / MDK 与 iPhoneOS 26.5 SDK 进行真实 arm64 类型检查、链接及未签名 IPA 导出。")
-                            Text("• 平台边界：受 iOS 代码签名与沙盒保护限制，不能在应用内直接启动任意新编译的原生 Mach-O 二进制。")
+                            Text("• 原生检查与导出：调用内置 CoreCompiler / MDK 与 iPhoneOS 26.5 SDK 进行真实 arm64 类型检查、链接及未签名/已签名 IPA 导出。")
+                            if !LiveProcessProbe.isCompiledIn {
+                                Text("• 平台边界：当前默认包受 iOS 代码签名与沙盒保护限制，不能在应用内直接启动任意新编译的原生 Mach-O 二进制。")
+                            }
                         }
                         .font(.caption)
                         .foregroundStyle(muted)
@@ -1113,11 +1556,99 @@ struct SplitSimulatorPane: View {
         }
     }
 
-    private func viewportWidth(available: CGFloat) -> CGFloat {
+    private var nativeLaunchProgressView: some View {
+        let step = controller.nativeRunProgress
+        let steps: [(Int, String, String)] = [
+            (1, "源码编译打包", "编译链接并打包未签名 IPA"),
+            (2, "Dylib 化与本机重签", "解包到独立容器、Mach-O 补丁与 Keychain 递归验签"),
+            (3, "拉起 LiveProcess", "签发只读 Bundle / 读写 Data 沙盒令牌并启动扩展"),
+            (4, "激活原生画面", "注册 FBProcess 并挂载原生 FBScene")
+        ]
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    ProgressView().controlSize(.regular).tint(mint)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: controller.guestStage.displayTitle)
+                            .font(.subheadline.weight(.semibold))
+                        Text("步骤 \(max(1, step)) / 4 · 可随时点击停止取消")
+                            .font(.caption)
+                            .foregroundStyle(muted)
+                    }
+                    Spacer()
+                    Button("停止", role: .destructive) {
+                        controller.stopNativeAppAction()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                VStack(alignment: .leading, spacing: 10) {
+                    ForEach(steps, id: \.0) { idx, title, detail in
+                        let done = step > idx
+                        let current = step == idx
+                        HStack(alignment: .top, spacing: 10) {
+                            ZStack {
+                                Circle()
+                                    .fill(done ? mint : (current ? Color.orange : Color(white: 0.88)))
+                                    .frame(width: 22, height: 22)
+                                if done {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(.white)
+                                } else {
+                                    Text("\(idx)")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(current ? .white : muted)
+                                }
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(title)
+                                    .font(.subheadline.weight(current ? .semibold : .medium))
+                                    .foregroundStyle(done || current ? Color.primary : muted)
+                                Text(detail)
+                                    .font(.caption2)
+                                    .foregroundStyle(muted)
+                            }
+                        }
+                    }
+                }
+                .padding(12)
+                .background(surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                if !controller.guestLogs.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("实时流水线输出")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(muted)
+                        Text(verbatim: String(controller.guestLogs.suffix(3000)))
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(10)
+                            .background(surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    }
+                }
+            }
+            .padding(14)
+        }
+        .accessibilityIdentifier("simulator-native-progress")
+    }
+
+    private func viewportSize(available: CGSize) -> CGSize {
+        let padW = max(120, available.width - (controller.viewportPreset == .fit ? 0 : 20))
+        let padH = max(120, available.height - (controller.viewportPreset == .fit ? 0 : 20))
         switch controller.viewportPreset {
-        case .fit: return available
-        case .phone: return min(available - 20, 390)
-        case .pad: return min(available - 20, 768)
+        case .fit:
+            return CGSize(width: available.width, height: available.height)
+        case .phone:
+            let baseW: CGFloat = controller.landscapeViewport ? 844 : 390
+            let baseH: CGFloat = controller.landscapeViewport ? 390 : 844
+            return CGSize(width: min(padW, baseW), height: min(padH, baseH))
+        case .pad:
+            let baseW: CGFloat = controller.landscapeViewport ? 1024 : 768
+            let baseH: CGFloat = controller.landscapeViewport ? 768 : 1024
+            return CGSize(width: min(padW, baseW), height: min(padH, baseH))
         }
     }
 
@@ -1132,7 +1663,7 @@ struct SplitSimulatorPane: View {
                 Spacer()
                 Button("清空") { controller.clearLogs() }
                     .font(.caption.weight(.medium))
-                    .disabled(controller.consoleLogs.isEmpty && controller.nativeBuildLog.isEmpty && controller.localPipelineLogs.isEmpty)
+                    .disabled(controller.consoleLogs.isEmpty && controller.nativeBuildLog.isEmpty && controller.localPipelineLogs.isEmpty && controller.guestLogs.isEmpty)
                     .accessibilityIdentifier("simulator-logs-clear")
             }
             .padding(.horizontal, 12)
@@ -1142,6 +1673,38 @@ struct SplitSimulatorPane: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    if LiveProcessProbe.isCompiledIn || !controller.guestLogs.isEmpty || controller.activeGuestSession != nil {
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("原生 Guest 进程实时日志（stdout / stderr）")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(muted)
+                                Spacer()
+                                SettingsBadge(
+                                    text: controller.guestStage.displayTitle,
+                                    tone: controller.isNativeAppRunning ? .positive : (controller.isNativeLaunching ? .warning : .neutral)
+                                )
+                            }
+                            if let session = controller.activeGuestSession {
+                                let cdShort = session.cdHashSHA256.map { String($0.prefix(16)) + "…" } ?? "未知"
+                                Text(verbatim: "应用：\(session.appName)（\(session.bundleID)） · PID \(session.pid) · CDHash \(cdShort) · 分支 \(session.iosBranch)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(muted)
+                            } else if let exitCode = controller.guestLastExitCode {
+                                Text(verbatim: "最近一次退出码：\(exitCode)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(exitCode == 0 ? muted : Color.red)
+                            }
+                            Text(verbatim: controller.guestLogs.isEmpty ? "暂无原生 Guest 进程输出" : controller.guestLogs)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(controller.guestLogs.isEmpty ? muted : Color.primary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(10)
+                                .background(surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                    }
+
                     if !controller.diagnostics.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("预览解析诊断（\(controller.diagnostics.count)）")
@@ -1222,6 +1785,10 @@ struct SplitSimulatorPane: View {
         let cap = controller.capabilityReport
         return ScrollView {
             VStack(alignment: .leading, spacing: 12) {
+                #if SAUGER_LIVE_PROCESS
+                liveProcessContainerCard
+                #endif
+
                 // Card 1: Interactive Preview
                 capabilityCard(
                     title: "本机交互预览",
@@ -1301,14 +1868,79 @@ struct SplitSimulatorPane: View {
                 // Card 5: Platform Boundary & Nyxian Comparison
                 capabilityCard(
                     title: "原生二进制应用内运行边界",
-                    badge: "受 iOS 平台限制",
-                    tone: .warning,
+                    badge: LiveProcessProbe.isCompiledIn ? "LiveProcess 已启用" : "受 iOS 平台限制",
+                    tone: LiveProcessProbe.isCompiledIn ? .positive : .warning,
                     body: cap.inAppNativeBinaryBoundary + "\n\n" + cap.nyxianPathComparison
                 )
             }
             .padding(12)
         }
     }
+
+    #if SAUGER_LIVE_PROCESS
+    private var liveProcessContainerCard: some View {
+        let preflight = controller.liveProcessPreflight
+        let ready = preflight?.allPassed == true
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("LiveProcess 本机原生容器运行")
+                    .font(.subheadline.weight(.semibold))
+                Spacer()
+                SettingsBadge(
+                    text: controller.isNativeAppRunning ? "原生运行中" : (ready ? "已就绪" : "待配置"),
+                    tone: (controller.isNativeAppRunning || ready) ? .positive : .warning
+                )
+            }
+            if let preflight {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: "扩展：\(preflight.probe.isExtensionPresent ? "已内嵌" : "缺失") · NSExtension \(preflight.probe.extensionResolved ? "已解析" : "未解析")")
+                    Text(verbatim: "get-task-allow：宿主 \(preflight.probe.hostGetTaskAllow.map { $0 ? "true" : "false" } ?? "未知") · 扩展 \(preflight.probe.extensionGetTaskAllow.map { $0 ? "true" : "false" } ?? "未知")")
+                    Text(verbatim: "Team ID 匹配：\(preflight.teamComparison.summary)")
+                        .foregroundStyle(preflight.teamComparison.isMatched ? mint : Color.orange)
+                }
+                .font(.caption)
+                .foregroundStyle(muted)
+                if !preflight.blockingReasons.isEmpty {
+                    SettingsNotice(tone: .warning, text: preflight.summary)
+                }
+            } else {
+                Text("正在检测 LiveProcess.appex 扩展与本机 P12 证书匹配状态…")
+                    .font(.caption)
+                    .foregroundStyle(muted)
+            }
+            HStack(spacing: 8) {
+                Button {
+                    controller.compileAndRunNativeApp()
+                } label: {
+                    Label("编译并原生运行", systemImage: "play.circle.fill")
+                        .font(.caption.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 32)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(mint)
+                .foregroundStyle(.white)
+                .disabled(controller.isBuilding || controller.selectedEntry == nil)
+                .accessibilityIdentifier("simulator-env-compile-and-run-native")
+
+                if controller.isNativeAppRunning || controller.isNativeLaunching {
+                    Button("停止", role: .destructive) {
+                        controller.stopNativeAppAction()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else {
+                    Button("证书设置") {
+                        showingToolchainSettings = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(12)
+        .background(surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+    #endif
 
     private var projectAutoSigningCard: some View {
         let cap = controller.capabilityReport
@@ -2252,5 +2884,68 @@ private struct SimulatorUIKitCanvas: UIViewControllerRepresentable {
 
     func updateUIViewController(_ uiViewController: HostViewController, context: Context) {
         uiViewController.apply(scene: scene, controller: controller)
+    }
+}
+
+// MARK: - Phase 3 LiveProcess Native Guest FBScene Representable
+
+private struct GuestSceneHostRepresentable: UIViewControllerRepresentable {
+    let sessionID: String
+
+    final class ContainerViewController: UIViewController {
+        private var currentSessionID: String = ""
+        private var hostedChild: UIViewController?
+
+        override func viewDidLoad() {
+            super.viewDidLoad()
+            view.backgroundColor = .systemBackground
+            view.clipsToBounds = true
+        }
+
+        func attach(sessionID: String) {
+            guard currentSessionID != sessionID || hostedChild == nil else {
+                hostedChild?.view.setNeedsLayout()
+                return
+            }
+            if let existing = hostedChild {
+                existing.willMove(toParent: nil)
+                existing.view.removeFromSuperview()
+                existing.removeFromParent()
+                hostedChild = nil
+            }
+            currentSessionID = sessionID
+            guard let ptr = LiveProcessBridgeBackend.copySceneViewControllerOpaque(sessionID: sessionID) else {
+                return
+            }
+            let child = Unmanaged<UIViewController>.fromOpaque(ptr).takeRetainedValue()
+            addChild(child)
+            child.view.translatesAutoresizingMaskIntoConstraints = false
+            child.view.clipsToBounds = true
+            view.addSubview(child.view)
+            NSLayoutConstraint.activate([
+                child.view.topAnchor.constraint(equalTo: view.topAnchor),
+                child.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+                child.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+                child.view.trailingAnchor.constraint(equalTo: view.trailingAnchor)
+            ])
+            child.didMove(toParent: self)
+            hostedChild = child
+        }
+
+        override func viewDidLayoutSubviews() {
+            super.viewDidLayoutSubviews()
+            hostedChild?.view.setNeedsLayout()
+        }
+    }
+
+    func makeUIViewController(context: Context) -> ContainerViewController {
+        let vc = ContainerViewController()
+        vc.loadViewIfNeeded()
+        vc.attach(sessionID: sessionID)
+        return vc
+    }
+
+    func updateUIViewController(_ uiViewController: ContainerViewController, context: Context) {
+        uiViewController.attach(sessionID: sessionID)
     }
 }

@@ -161,6 +161,9 @@ struct LocalRunRecord: Codable, Identifiable, Equatable, Sendable {
     var installed: Bool
     var launched: Bool
     var launchedNativeBinary: Bool
+    var sceneActivated: Bool = false
+    var guestPID: Int32? = nil
+    var guestSessionID: String? = nil
     var artifactPath: String?
     var artifactSHA256: String?
     var blockers: [NativeRunBlocker]
@@ -172,6 +175,7 @@ struct LocalRunRecord: Codable, Identifiable, Equatable, Sendable {
     func toObject() -> Object {
         let iso = ISO8601DateFormatter()
         let verifiedSigned = signed && signingVerified && (cdHashSHA256?.count == 64)
+        let verifiedLaunched = launched && launchedNativeBinary && sceneActivated && ((guestPID ?? 0) > 0)
         var obj: Object = [
             "run_id": id,
             "action": action,
@@ -188,8 +192,9 @@ struct LocalRunRecord: Codable, Identifiable, Equatable, Sendable {
             "signing_verified": verifiedSigned,
             "frameworks_signed_count": frameworksSignedCount,
             "installed": installed,
-            "launched": launched && launchedNativeBinary,
-            "launched_native_binary": launchedNativeBinary,
+            "launched": verifiedLaunched,
+            "launched_native_binary": verifiedLaunched,
+            "scene_activated": verifiedLaunched,
             "remote_backend_used": false,
             "uploads_source_code": false,
             "blockers": blockers.map { $0.toObject() },
@@ -198,6 +203,8 @@ struct LocalRunRecord: Codable, Identifiable, Equatable, Sendable {
             "started_at": iso.string(from: startedAt),
             "updated_at": iso.string(from: updatedAt)
         ]
+        if let guestPID, guestPID > 0 { obj["guest_pid"] = Int(guestPID) }
+        if let guestSessionID, !guestSessionID.isEmpty { obj["guest_session_id"] = guestSessionID }
         if let cdHashSHA256 { obj["cdhash_sha256"] = cdHashSHA256 }
         if let artifactPath { obj["artifact_path"] = artifactPath }
         if let artifactSHA256 { obj["artifact_sha256"] = artifactSHA256 }
@@ -344,6 +351,22 @@ final class LocalRunSessionRegistry: @unchecked Sendable {
         return entry.record
     }
 
+    /// The simulator can compare a selected IPA against the originating build
+    /// without exposing the user's private library through app_runtime.
+    func ipaDigests(workspaceRoot: URL) -> [String: String] {
+        let owner = Self.canonicalKey(workspaceRoot)
+        lock.lock()
+        defer { lock.unlock() }
+        var result = [String: String]()
+        for id in order {
+            guard let entry = entries[id], entry.ownerRoot == owner,
+                  let path = entry.record.artifactPath, path.lowercased().hasSuffix(".ipa"),
+                  let digest = entry.record.artifactSHA256 else { continue }
+            result[path] = digest
+        }
+        return result
+    }
+
     func latestRecord(workspaceRoot: URL) -> LocalRunRecord? {
         let owner = Self.canonicalKey(workspaceRoot)
         lock.lock()
@@ -382,6 +405,7 @@ final class LocalRunSessionRegistry: @unchecked Sendable {
         item.record.stage = .stopped
         item.record.launched = false
         item.record.launchedNativeBinary = false
+        item.record.sceneActivated = false
         item.record.updatedAt = now
         if !item.record.logs.hasSuffix("\n") && !item.record.logs.isEmpty {
             item.record.logs += "\n"
@@ -407,6 +431,8 @@ struct LocalAppRuntimeService: Sendable {
     let runRegistry: LocalRunSessionRegistry
     let sdkManager: NativeSDKManager
     let nativeExecutor: NativeBuildExecutor
+    let guestLaunchBackend: (any GuestLaunchBackend)?
+    let containerStore: IPAContainerStore
 
     init(
         certificateManager: SigningCertificateManager = .makeDefault(),
@@ -414,13 +440,17 @@ struct LocalAppRuntimeService: Sendable {
         projectSigningStore: ProjectSigningStore = .shared,
         runRegistry: LocalRunSessionRegistry = .shared,
         sdkManager: NativeSDKManager = NativeSDKManager(),
-        nativeExecutor: NativeBuildExecutor? = nil
+        nativeExecutor: NativeBuildExecutor? = nil,
+        guestLaunchBackend: (any GuestLaunchBackend)? = LiveProcessProbe.isCompiledIn ? LiveProcessBridgeBackend.shared : nil,
+        containerStore: IPAContainerStore = .shared
     ) {
         self.certificateManager = certificateManager
         self.profileStore = profileStore
         self.projectSigningStore = projectSigningStore
         self.runRegistry = runRegistry
         self.sdkManager = sdkManager
+        self.guestLaunchBackend = guestLaunchBackend
+        self.containerStore = containerStore
         if let nativeExecutor {
             self.nativeExecutor = nativeExecutor
         } else {
@@ -507,14 +537,38 @@ struct LocalAppRuntimeService: Sendable {
                     "engine": "Keychain SecIdentity/SecKeyCreateSignature + Mach-O LC_CODE_SIGNATURE (v0x20400) + CodeResources v2 + XML/DER Entitlements + RFC 5652 CMS SignedData",
                     "summary": preflight.summary
                 ] as Object,
-                "native_run": [
-                    "supported_on_device": false,
-                    "launched_native_binary": false,
-                    "stage": LocalRunStage.blockedByPlatform.rawValue,
-                    "boundary": cap.inAppNativeBinaryBoundary,
-                    "nyxian_comparison": cap.nyxianPathComparison,
-                    "blockers": NativeRunBlocker.iosOnDeviceBlockers.map { $0.toObject() }
-                ] as Object
+                "native_run": { () -> Object in
+                    let lpProbe = guestLaunchBackend?.probeRuntime(now: now)
+                    if let lpProbe, lpProbe.compiledWithLiveProcess {
+                        let lpCheck = GuestRuntimePreflight.evaluate(
+                            probe: lpProbe,
+                            certificateStatus: cap.signingStatus,
+                            now: now
+                        )
+                        return [
+                            "supported_on_device": lpCheck.allPassed,
+                            "live_process_enabled": true,
+                            "live_process_preflight_passed": lpCheck.allPassed,
+                            "live_process_summary": lpCheck.summary,
+                            "picker_ipa_access_allowed": false,
+                            "launched_native_binary": false,
+                            "stage": lpCheck.allPassed ? "live_process_ready" : LocalRunStage.blockedByPlatform.rawValue,
+                            "boundary": cap.inAppNativeBinaryBoundary,
+                            "nyxian_comparison": cap.nyxianPathComparison,
+                            "blockers": lpCheck.allPassed ? ([] as [Object]) : NativeRunBlocker.iosOnDeviceBlockers.map { $0.toObject() }
+                        ]
+                    }
+                    return [
+                        "supported_on_device": false,
+                        "live_process_enabled": false,
+                        "picker_ipa_access_allowed": false,
+                        "launched_native_binary": false,
+                        "stage": LocalRunStage.blockedByPlatform.rawValue,
+                        "boundary": cap.inAppNativeBinaryBoundary,
+                        "nyxian_comparison": cap.nyxianPathComparison,
+                        "blockers": NativeRunBlocker.iosOnDeviceBlockers.map { $0.toObject() }
+                    ]
+                }()
             ] as Object,
             "certificate_status": cap.signingStatus.badgeTitle,
             "profile_count": profiles.count,
@@ -798,13 +852,34 @@ struct LocalAppRuntimeService: Sendable {
         sdk: String? = nil,
         now: Date = Date()
     ) async throws -> LocalRunRecord {
-        let allowedStages: Set<String> = ["auto", "sign_package", "link", "typecheck", "preflight_only"]
+        // Strict security boundary: app_runtime is ONLY allowed to compile & run
+        // workspace-owned source code — never external or picker-imported IPA files.
+        if path.lowercased().hasSuffix(".ipa") {
+            throw Failure("app_runtime 仅允许运行当前工作区源码自产构建，禁止触碰用户从文件选择器导入或外部来源的 IPA。")
+        }
+        let allowedStages: Set<String> = ["auto", "live_process", "sign_package", "link", "typecheck", "preflight_only"]
         guard allowedStages.contains(compileStage) else {
-            throw Failure("无效的 native_run 阶段：\(compileStage)。可选值：auto、sign_package、link、typecheck、preflight_only。")
+            throw Failure("无效的 native_run 阶段：\(compileStage)。可选值：auto、live_process、sign_package、link、typecheck、preflight_only。")
         }
         let folder = Self.folderFor(path, in: workspace)
         let preflight = signingPreflight(workspace: workspace, folder: folder, now: now)
         let resolvedSDK = Self.resolveSDK(requested: sdk, workspace: workspace, path: path)
+
+        if let backend = guestLaunchBackend,
+           (compileStage == "live_process" || compileStage == "auto"),
+           backend.probeRuntime(now: now).compiledWithLiveProcess {
+            return try await runLiveProcessWorkspacePipeline(
+                workspace: workspace,
+                path: path,
+                resolvedSDK: resolvedSDK,
+                bundleID: preflight.effectiveBundleID,
+                backend: backend,
+                now: now
+            )
+        }
+        if compileStage == "live_process" {
+            throw Failure("当前构建未启用 SAUGER_LIVE_PROCESS，无法通过 LiveProcess.appex 拉起原生容器。")
+        }
 
         let effectiveAction: String
         let effectiveSigning: String?
@@ -941,12 +1016,116 @@ struct LocalAppRuntimeService: Sendable {
         return final ?? created
     }
 
+    private func runLiveProcessWorkspacePipeline(
+        workspace: Workspace,
+        path: String,
+        resolvedSDK: String,
+        bundleID: String,
+        backend: any GuestLaunchBackend,
+        now: Date
+    ) async throws -> LocalRunRecord {
+        let created = runRegistry.create(
+            action: "native_run",
+            mode: .nativeRun,
+            stage: .preparing,
+            workspaceRoot: workspace.root,
+            projectName: workspace.root.lastPathComponent,
+            targetPath: path,
+            bundleID: bundleID,
+            initialLog: "[LiveProcess 一键编译并原生运行] 仅限当前工作区自产源码 · 路径=\(path) · SDK=\(resolvedSDK)",
+            now: now
+        )
+
+        let runner = GuestNativeRunner(
+            backend: backend,
+            containerStore: containerStore,
+            certificateManager: certificateManager,
+            nativeExecutor: nativeExecutor
+        )
+        let registry = runRegistry
+        let wsRoot = workspace.root
+        let runID = created.id
+        await runner.setEventSink { event in
+            switch event {
+            case .logAppended(let line):
+                registry.appendLog(runID: runID, workspaceRoot: wsRoot, text: line)
+            case .stageChanged(let st):
+                _ = registry.update(runID: runID, workspaceRoot: wsRoot) { rec in
+                    if rec.stage == .stopped { return }
+                    switch st {
+                    case .compiling: rec.stage = .compiling
+                    case .packaging: rec.stage = .packaging
+                    case .preparingRuntime: rec.stage = .signing
+                    case .spawningExtension, .activatingScene: rec.stage = .preparing
+                    default: break
+                    }
+                }
+            case .sessionStarted, .sessionExited:
+                break
+            }
+        }
+
+        let workerTask = Task<GuestLaunchOutcome, Error> {
+            try await runner.compilePackageAndLaunch(
+                workspace: workspace,
+                targetPath: path,
+                sdk: resolvedSDK,
+                now: now
+            )
+        }
+        runRegistry.registerCancelHandler(runID: runID, workspaceRoot: wsRoot) {
+            workerTask.cancel()
+            Task { await runner.stopActiveSession(quiet: true) }
+        }
+
+        do {
+            let outcome = try await workerTask.value
+            let session = outcome.session
+            let genuinelyLaunched = session.pid > 0 && session.sceneActivated
+            let updated = runRegistry.update(runID: runID, workspaceRoot: wsRoot) { rec in
+                if rec.stage == .stopped { return }
+                rec.preflightPassed = true
+                rec.compiled = true
+                rec.signed = outcome.prepared.runtimeState.resignedCDHashSHA256?.count == 64
+                rec.signingVerified = rec.signed
+                rec.cdHashSHA256 = outcome.prepared.runtimeState.resignedCDHashSHA256
+                rec.frameworksSignedCount = outcome.prepared.runtimeState.nestedBinariesSigned
+                rec.artifactPath = outcome.artifactPath
+                rec.artifactSHA256 = outcome.artifactSHA256
+                rec.installed = false
+                rec.launched = genuinelyLaunched
+                rec.launchedNativeBinary = genuinelyLaunched
+                rec.sceneActivated = genuinelyLaunched
+                rec.guestPID = session.pid
+                rec.guestSessionID = session.sessionID
+                rec.ok = genuinelyLaunched
+                rec.stage = genuinelyLaunched ? .completed : .failed
+                if !genuinelyLaunched {
+                    rec.error = "LiveProcess 扩展未完成原生场景激活，未标记为已启动。"
+                }
+            }
+            if genuinelyLaunched {
+                runRegistry.registerCancelHandler(runID: runID, workspaceRoot: wsRoot) {
+                    backend.terminate(sessionID: session.sessionID)
+                }
+            }
+            return updated ?? created
+        } catch is CancellationError {
+            await runner.stopActiveSession(quiet: true)
+            return markStopped(runID: runID, workspaceRoot: wsRoot, note: "[已停止] LiveProcess 原生运行任务已取消。", fallback: created)
+        } catch {
+            await runner.stopActiveSession(quiet: true)
+            return markFailed(runID: runID, workspaceRoot: wsRoot, error: error, fallback: created)
+        }
+    }
+
     private func markStopped(runID: String, workspaceRoot: URL, note: String, fallback: LocalRunRecord) -> LocalRunRecord {
         runRegistry.update(runID: runID, workspaceRoot: workspaceRoot) { rec in
             rec.stage = .stopped
             rec.ok = false
             rec.launched = false
             rec.launchedNativeBinary = false
+            rec.sceneActivated = false
             rec.logs += "\n" + note
         } ?? fallback
     }
@@ -960,6 +1139,7 @@ struct LocalAppRuntimeService: Sendable {
             rec.signingVerified = false
             rec.launched = false
             rec.launchedNativeBinary = false
+            rec.sceneActivated = false
             rec.error = error.localizedDescription
             rec.logs += "\n[失败] " + error.localizedDescription
         } ?? fallback
@@ -1094,7 +1274,9 @@ enum AppRuntimeTool {
             projectSigningStore: ProjectSigningStore = .shared,
             runRegistry: LocalRunSessionRegistry = .shared,
             sdkManager: NativeSDKManager = NativeSDKManager(),
-            nativeExecutor: LocalAppRuntimeService.NativeBuildExecutor? = nil
+            nativeExecutor: LocalAppRuntimeService.NativeBuildExecutor? = nil,
+            guestLaunchBackend: (any GuestLaunchBackend)? = LiveProcessProbe.isCompiledIn ? LiveProcessBridgeBackend.shared : nil,
+            containerStore: IPAContainerStore = .shared
         ) {
             self.runtimeService = LocalAppRuntimeService(
                 certificateManager: certificateManager,
@@ -1102,7 +1284,9 @@ enum AppRuntimeTool {
                 projectSigningStore: projectSigningStore,
                 runRegistry: runRegistry,
                 sdkManager: sdkManager,
-                nativeExecutor: nativeExecutor
+                nativeExecutor: nativeExecutor,
+                guestLaunchBackend: guestLaunchBackend,
+                containerStore: containerStore
             )
         }
 

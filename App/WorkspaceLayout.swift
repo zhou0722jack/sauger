@@ -659,7 +659,9 @@ struct WorkspaceLayout: View {
         let summary = app.botSummaries[bot.id]
         let binding = app.botBindings[bot.id]
         let subtitle: String = {
-            if isRunning { return app.activityPreview?.title ?? "正在回复..." }
+            if isRunning {
+                return app.activityPreview?.skillActivity?.label ?? app.activityPreview?.title ?? "正在回复..."
+            }
             if !bot.enabled { return "已暂停" }
             if let preview = summary?.preview, !preview.isEmpty { return preview }
             if let binding { return "绑定 · \(binding.shortBadge)" }

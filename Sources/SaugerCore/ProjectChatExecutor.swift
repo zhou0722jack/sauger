@@ -84,7 +84,7 @@ final class ProjectChatExecutor {
             activeShell = shell
             let events = AsyncStream<Activity>.makeStream()
             eventContinuation = events.continuation
-            let tools = LocalTools(
+            var tools = LocalTools(
                 workspace: workspace,
                 shell: shell,
                 review: review,
@@ -94,6 +94,7 @@ final class ProjectChatExecutor {
                 isolated: false,
                 features: nil
             )
+            tools.dynamicToolLoading = true
 
             toolsStarted = true
             let turnTask = Task {

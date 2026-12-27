@@ -8,24 +8,65 @@ struct SaugerSkillActivity {
     let icon: String
     var label: String { action + " · " + detail }
 
-    init?(tool: String, output: String) {
+    init?(tool: String, output: String, target: String? = nil) {
+        let isRunning = output == "处理中…"
+        let trimmedTarget = target?.trimmingCharacters(in: .whitespacesAndNewlines)
         switch tool {
+        case DynamicToolsets.toolName:
+            let label = DynamicToolsets.displayLabel(forRawArgument: trimmedTarget)
+                ?? DynamicToolsets.displayLabel(forOutput: output)
+                ?? "扩展工具组"
+            action = isRunning ? "正在加载技能" : "已加载技能"
+            detail = label
+            icon = "puzzlepiece.extension"
         case OrchestrationGuide.toolName:
-            action = "读取 Sauger 技能"
-            detail = OrchestrationGuide.activityTitle(for:output)
+            action = isRunning ? "正在读取 Sauger 技能" : "读取 Sauger 技能"
+            if isRunning {
+                detail = OrchestrationGuide.title(forReference: trimmedTarget)
+            } else {
+                let parsed = OrchestrationGuide.activityTitle(for: output)
+                if parsed == "编排指南", let trimmedTarget, !trimmedTarget.isEmpty {
+                    detail = OrchestrationGuide.title(forReference: trimmedTarget)
+                } else {
+                    detail = parsed
+                }
+            }
             icon = "book"
         case "read_skill":
             let header = "Untrusted project skill · " + ProjectSkills.base + "/"
             let line = output.prefix(160).prefix { !$0.isNewline }
-            guard line.hasPrefix(header), line.hasSuffix("/SKILL.md") else { return nil }
-            let id = String(line.dropFirst(header.count).dropLast("/SKILL.md".count))
-            guard (try? ProjectSkills.Document.skill(id).path) != nil else { return nil }
-            action = id.lowercased() == "sauger" ? "读取 Sauger 技能" : "读取项目技能"
+            var skillID: String?
+            if line.hasPrefix(header), line.hasSuffix("/SKILL.md") {
+                let parsed = String(line.dropFirst(header.count).dropLast("/SKILL.md".count))
+                if (try? ProjectSkills.Document.skill(parsed).path) != nil {
+                    skillID = parsed
+                }
+            }
+            if skillID == nil, let trimmedTarget, !trimmedTarget.isEmpty,
+               (try? ProjectSkills.Document.skill(trimmedTarget).path) != nil {
+                skillID = trimmedTarget
+            }
+            guard let id = skillID else { return nil }
+            let isSauger = id.lowercased() == "sauger"
+            if isRunning {
+                action = isSauger ? "正在读取 Sauger 技能" : "正在读取项目技能"
+            } else {
+                action = isSauger ? "读取 Sauger 技能" : "读取项目技能"
+            }
             detail = id
             icon = "book"
+        case "list_skills":
+            action = isRunning ? "正在读取项目技能" : "读取项目技能"
+            detail = "技能目录"
+            icon = "book"
+        case "read_agents":
+            let path = (trimmedTarget?.isEmpty == false) ? trimmedTarget! : "."
+            action = isRunning ? "正在读取项目指令" : "读取项目指令"
+            detail = path == "." ? "根目录 AGENTS.md" : "\(path) · AGENTS.md"
+            icon = "doc.text"
         default:
             guard let title = Self.operations[tool] else { return nil }
-            action = "使用 Sauger 技能"
+            action = isRunning ? "正在使用 Sauger 技能" : "使用 Sauger 技能"
             detail = title
             icon = "wrench.and.screwdriver"
         }
@@ -68,6 +109,6 @@ struct SaugerSkillActivity {
 
 extension Entry {
     var skillActivity: SaugerSkillActivity? {
-        kind == .tool ? SaugerSkillActivity(tool:title,output:text) : nil
+        kind == .tool ? SaugerSkillActivity(tool:title,output:text,target:command) : nil
     }
 }
