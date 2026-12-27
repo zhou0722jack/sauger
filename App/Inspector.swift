@@ -13,6 +13,7 @@ struct WorkerBadge: View {
 struct Inspector: View {
     @EnvironmentObject var app: Session
     @Environment(\.dismiss) private var dismiss
+    @State private var selectedSubagent: ConversationSubagent?
     var body: some View {
         VStack(spacing:0) {
             HStack(spacing:16) {
@@ -25,7 +26,7 @@ struct Inspector: View {
                 Spacer()
                 if !app.showTeam {
                     Button("刷新",systemImage:"arrow.clockwise") { app.local("git") }
-                        .labelStyle(.iconOnly).disabled(app.busy || app.folder == nil)
+                        .labelStyle(.iconOnly).disabled(app.busy || app.activeBoundProjectURL == nil)
                 }
                 Button {
                     dismiss()
@@ -46,9 +47,41 @@ struct Inspector: View {
                         Text(app.workerCount == 4 ? "主代理按需创建子代理，最多 3 个同时运行。可写任务在副本中测试，合并前核对冲突。" : "主 Agent 汇总结果、修改文件并运行测试。固定团队的辅助 Agent 只能读取和搜索项目。")
                             .font(.caption).foregroundStyle(muted)
                         Divider()
-                        if app.workerCount == 4 {
-                            ForEach(app.agentStates.keys.sorted(),id:\.self) { name in
-                                LabeledContent(name,value:app.agentStates[name] ?? "")
+                        if app.workerCount == 4 || !app.currentConversationSubagents.isEmpty {
+                            if !app.currentConversationSubagents.isEmpty {
+                                Text("本会话已绑定子代理（\(app.currentConversationSubagents.count)）")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(muted)
+                                ForEach(app.currentConversationSubagents) { item in
+                                    Button {
+                                        selectedSubagent = item
+                                    } label: {
+                                        HStack(spacing: 8) {
+                                            ModelFamilyIcon(modelID: item.model, accented: true)
+                                                .frame(width: 16, height: 16)
+                                            VStack(alignment: .leading, spacing: 1) {
+                                                Text(verbatim: item.taskName)
+                                                    .font(.subheadline.weight(.medium))
+                                                    .foregroundStyle(Color.primary)
+                                                    .lineLimit(1)
+                                                Text(verbatim: item.compactStatusLabel)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(item.isRetainedWithNotice ? Color.orange : muted)
+                                            }
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption2)
+                                                .foregroundStyle(muted)
+                                        }
+                                        .padding(.vertical, 4)
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            } else {
+                                ForEach(app.agentStates.keys.sorted(),id:\.self) { name in
+                                    LabeledContent(name,value:app.agentStates[name] ?? "")
+                                }
                             }
                             Text("自动合并无冲突修改。模型可在设置中指定。").font(.caption).foregroundStyle(muted)
                         } else if app.workers.isEmpty {
@@ -80,6 +113,9 @@ struct Inspector: View {
                 }
             } else { ChangeList() }
         }.background(ink)
+        .sheet(item: $selectedSubagent) { item in
+            SubagentDetailSheet(item: item, session: app)
+        }
     }
 }
 
@@ -90,9 +126,11 @@ struct ChangeList: View {
         if app.changes.isEmpty {
             VStack(spacing:15) {
                 Image(systemName:"arrow.triangle.branch").font(.largeTitle).foregroundStyle(muted)
-                Text(app.folder == nil ? "请先打开项目" : "查看本地 Git 差异").font(.headline)
+                Text(app.activeBoundProjectURL == nil
+                     ? (app.currentBot != nil ? "该 Bot 未绑定 Git 项目" : "请先打开项目")
+                     : "查看本地 Git 差异").font(.headline)
                 Button("读取工作树") { app.local("git") }.buttonStyle(.bordered)
-                    .disabled(app.folder == nil || app.busy)
+                    .disabled(app.activeBoundProjectURL == nil || app.busy)
             }.frame(maxWidth:.infinity,maxHeight:.infinity)
         } else {
             ScrollView {

@@ -20,14 +20,30 @@ final class ParallelWorkspace: Sendable {
         var isEmpty: Bool { edits.isEmpty }
     }
 
+    struct AutoCommitProvenance: Codable, Equatable, Sendable {
+        let replicaID: UUID
+        let replicaIdentity: String
+        let repoRootPath: String
+        let repoDirectoryFingerprint: String
+        let gitMetadataFingerprint: String?
+        let baselineBranch: String?
+        let baselineHeadOID: String?
+        let touchedPaths: [String]
+        /// SHA-256 hex digest of each touched path's post-merge UTF-8 bytes, or `nil` if deleted by the subagent.
+        let expectedAfterDigests: [String: String?]
+    }
+
     let root: URL
     private let projectRoot: URL
+    private let mode: Workspace.Mode
     private let identity: String
     private let checkout: Checkout?
     private let replicaIdentity: String
     private let id = UUID()
     private let original: [String:String]
     private let modes: [String:Int]
+    private final class RetainFlag: @unchecked Sendable { var retained = false }
+    private let retainFlag = RetainFlag()
     private static let fm = FileManager.default
     private static let gate = NSRecursiveLock()
     private static let mib = 1_048_576
@@ -110,14 +126,42 @@ final class ParallelWorkspace: Sendable {
         try fm.removeItem(at:lease)
     }
 
-    static func cleanupAbandoned() {
+    static func cleanupAbandoned(protectedReplicaIDs: Set<UUID> = []) {
         gate.lock()
         defer { gate.unlock() }
         guard let base = try? storage(), let names = try? fm.contentsOfDirectory(atPath:base.path) else { return }
         for name in names {
-            guard let id = UUID(uuidString:name), id.uuidString == name, !active.ids.contains(id) else { continue }
+            guard let id = UUID(uuidString:name), id.uuidString == name,
+                  !active.ids.contains(id), !protectedReplicaIDs.contains(id) else { continue }
             try? removeReplica(id)
         }
+    }
+
+    /// Safely deletes ONLY one retained worker's exclusive temporary replica after verified commit/no-change.
+    /// Never touches project directories, branches, or any unrelated path.
+    @discardableResult
+    static func releaseRetainedReplica(id: UUID, expectedIdentity: String) throws -> Bool {
+        gate.lock()
+        defer { gate.unlock() }
+        guard !active.ids.contains(id) else {
+            throw Failure("子代理副本仍在使用中，拒绝释放")
+        }
+        let base = try storage()
+        let replica = base.appendingPathComponent(id.uuidString, isDirectory: true)
+        let lease = base.appendingPathComponent(id.uuidString + ".lease")
+        if !fm.fileExists(atPath: replica.path) && !fm.fileExists(atPath: lease.path) {
+            return false
+        }
+        try removeReplica(id, identity: expectedIdentity)
+        return !fm.fileExists(atPath: replica.path)
+    }
+
+    static func retainedReplicaExists(id: UUID) -> Bool {
+        gate.lock()
+        defer { gate.unlock() }
+        guard let base = try? storage() else { return false }
+        let replica = base.appendingPathComponent(id.uuidString, isDirectory: true)
+        return fm.fileExists(atPath: replica.path)
     }
 
     /// Only synchronous local edits belong in this critical section. Never
@@ -129,8 +173,8 @@ final class ParallelWorkspace: Sendable {
         return try GitOperations.withLock(edit)
     }
 
-    init(root projectURL: URL) throws {
-        let project = try Workspace(projectURL)
+    init(root projectURL: URL, mode: Workspace.Mode = .project) throws {
+        let project = try Workspace(projectURL, mode: mode)
         let identity = try Self.directoryID(projectURL)
         Self.gate.lock()
         defer { Self.gate.unlock() }
@@ -145,7 +189,7 @@ final class ParallelWorkspace: Sendable {
         do {
             try Self.marker(id,identity:owner).write(to:base.appendingPathComponent(id.uuidString + ".lease"),
                                                    options:.withoutOverwriting)
-            let replica = try Workspace(temp)
+            let replica = try Workspace(temp, mode: mode)
             var modes = [String:Int]()
             let checkout = try GitOperations.withLock { try Checkout.read(project.root) }
             let image = try Self.scan(project,copyTo:replica,modes:&modes)
@@ -154,6 +198,7 @@ final class ParallelWorkspace: Sendable {
             else { throw Failure("复制期间项目目录、分支或提交已变化") }
             self.root = replica.root
             self.projectRoot = project.root
+            self.mode = mode
             self.identity = identity
             self.replicaIdentity = owner
             self.checkout = checkout
@@ -166,9 +211,51 @@ final class ParallelWorkspace: Sendable {
         }
     }
 
+    /// Transfers ownership of this exclusive temporary replica to the Bot 120s auto-commit
+    /// ledger so `cleanup()` / `deinit` does not prematurely destroy it before verified commit & cleanup.
+    func retainForBotAutoCommit(plan: Plan) throws -> AutoCommitProvenance {
+        guard plan.owner == id else { throw Failure("此合并计划属于另一子任务") }
+        Self.gate.lock()
+        defer { Self.gate.unlock() }
+        guard Self.active.ids.contains(id), try Self.directoryID(root) == replicaIdentity else {
+            throw Failure("副本已关闭或替换，无法移交自动提交保留期")
+        }
+        retainFlag.retained = true
+        Self.active.ids.remove(id)
+        var digests = [String: String?]()
+        for edit in plan.edits {
+            if let after = edit.after {
+                digests[edit.path] = NativeZip.digest(Data(after.utf8))
+            } else {
+                digests[edit.path] = nil
+            }
+        }
+        let branch: String? = {
+            guard let refData = checkout?.reference,
+                  let text = String(data: refData, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                  text.hasPrefix("ref: refs/heads/") else { return nil }
+            return String(text.dropFirst("ref: refs/heads/".count))
+        }()
+        let rawGitFP = try? BotWorkspace.gitFingerprint(projectRoot)
+        let gitFP = (rawGitFP == nil || rawGitFP == "none") ? nil : rawGitFP
+        return AutoCommitProvenance(
+            replicaID: id,
+            replicaIdentity: replicaIdentity,
+            repoRootPath: projectRoot.standardizedFileURL.resolvingSymlinksInPath().path,
+            repoDirectoryFingerprint: identity,
+            gitMetadataFingerprint: gitFP ?? checkout?.metadata,
+            baselineBranch: branch,
+            baselineHeadOID: checkout?.tip.isEmpty == true ? nil : checkout?.tip,
+            touchedPaths: plan.paths,
+            expectedAfterDigests: digests
+        )
+    }
+
     func cleanup() {
         Self.gate.lock()
         defer { Self.gate.unlock() }
+        if retainFlag.retained { return }
         guard Self.active.ids.remove(id) != nil else { return }
         try? Self.removeReplica(id,identity:replicaIdentity)
     }
@@ -258,7 +345,7 @@ final class ParallelWorkspace: Sendable {
     func preview() throws -> Plan {
         try checkReplica()
         var ignored = [String:Int]()
-        let updated = try Self.scan(Workspace(root),modes:&ignored)
+        let updated = try Self.scan(Workspace(root, mode: mode),modes:&ignored)
         var edits = [Workspace.Change]()
         var seen = Set<String>(), summary = ""
         for key in Set(original.keys).union(updated.keys).sorted() {
@@ -310,7 +397,7 @@ final class ParallelWorkspace: Sendable {
         try Self.serialized {
             try checkReplica()
             guard try Self.directoryID(projectRoot) == identity else { throw Failure("项目目录已替换，无法合并") }
-            let project = try Workspace(projectRoot)
+            let project = try Workspace(projectRoot, mode: mode)
             guard try Checkout.read(project.root) == checkout else { throw Failure("Git 分支或提交已变化，请重新派发任务") }
             for edit in plan.edits {
                 let url = try project.url(edit.path)

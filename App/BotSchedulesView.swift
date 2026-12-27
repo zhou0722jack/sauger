@@ -110,11 +110,12 @@ struct BotSchedulesView: View {
     }
 
     private func create() {
-        guard let root = session.folder,let endpoint = try? session.connection().endpoint else {
-            issue = "请先选择项目，并在设置中保存中转站和模型。"
+        let resolution = session.resolveBotWorkspace(for: bot.id)
+        guard let scopeID = resolution.scopeProjectID, let endpoint = try? session.connection().endpoint else {
+            issue = resolution.issueMessage ?? "请先在设置中保存 HTTPS 中转站和模型，并确保该 Bot 的工作空间可用。"
             return
         }
-        editing = BotSchedule(botID:bot.id,project:root.lastPathComponent,endpoint:endpoint.absoluteString)
+        editing = BotSchedule(botID:bot.id,project:scopeID,endpoint:endpoint.absoluteString)
     }
 }
 

@@ -1,15 +1,22 @@
 import Foundation
 
 struct Workspace {
+    enum Mode: String, Codable, Equatable, Sendable {
+        case project
+        case botIsolated
+    }
+
     let root: URL
+    let mode: Mode
     private let fm = FileManager.default
     private let limit = 1_048_576
 
-    init(_ url: URL) throws {
+    init(_ url: URL, mode: Mode = .project) throws {
+        self.mode = mode
         root = url.standardizedFileURL.resolvingSymlinksInPath()
         var dir: ObjCBool = false
         guard fm.fileExists(atPath: root.path, isDirectory: &dir), dir.boolValue else {
-            throw Failure("请选择有效的项目目录")
+            throw Failure(mode == .botIsolated ? "Bot 独立工作空间目录不可用" : "请选择有效的项目目录")
         }
     }
 
@@ -18,13 +25,24 @@ struct Workspace {
         guard !path.isEmpty, !path.contains("\\"), !path.contains(":"),
               !path.contains("\0"), !path.hasPrefix("/") else { throw Failure("仅接受项目相对路径") }
         var result = root
-        for component in path.components(separatedBy: "/") {
+        let components = path.components(separatedBy: "/")
+        for (index, component) in components.enumerated() {
             let name = component.lowercased()
             guard !name.isEmpty, name != ".", name != "..", !name.hasSuffix(" "), !name.hasSuffix("."),
                   ![".git",".build","node_modules",".ssh",".aws",".gnupg",".netrc","id_rsa","id_ed25519",
                     "credentials","auth.json",".npmrc",".git-credentials"].contains(name),
                   !name.hasPrefix(".env"), ![".key",".p12",".pem",".mobileprovision",".pfx"].contains(where: name.hasSuffix)
             else { throw Failure("不允许访问该路径") }
+            if mode == .botIsolated {
+                guard !name.hasPrefix("."),
+                      !(index == 0 && ["bot.json","soul.md","memory.md","config.json","bot-config.json",
+                                       "prefs.json","binding.json","bots.json","vault.json"].contains(name)),
+                      !["secrets","private_keys","keychain","token","tokens","vault"].contains(name),
+                      !name.hasPrefix("credentials."), !name.hasPrefix("secrets."),
+                      ![".plist",".sqlite",".sqlite3",".db",".db-wal",".db-shm",
+                        ".sqlite-wal",".sqlite-shm",".keystore"].contains(where: name.hasSuffix)
+                else { throw Failure("Bot 独立工作空间不允许工具访问或修改私有配置与凭据文件") }
+            }
             result.appendPathComponent(component)
             if (try? fm.destinationOfSymbolicLink(atPath: result.path)) != nil {
                 throw Failure("不允许通过符号链接访问项目")

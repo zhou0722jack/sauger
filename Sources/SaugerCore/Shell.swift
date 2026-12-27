@@ -100,12 +100,15 @@ actor Shell {
     private var counter = 0
     let enabled: Bool
     let author: GitAuthor
+    let workspaceMode: Workspace.Mode
     private let project: URL?
 
-    init(root: URL? = nil, author: GitAuthor = GitAuthor(), enabled: Bool = true) {
+    init(root: URL? = nil, author: GitAuthor = GitAuthor(), enabled: Bool = true,
+         workspaceMode: Workspace.Mode = .project) {
         self.project = root
         self.author = author
         self.enabled = enabled
+        self.workspaceMode = workspaceMode
     }
 
     func start(_ command: String, cwd: URL, tty: Bool = false, wait: Int = 1000,
@@ -114,7 +117,7 @@ actor Shell {
         try Task.checkCancellation()
         guard enabled else { throw Failure("未启用本地命令") }
         guard jobs.count < 4 else { throw Failure("已达到四个会话上限") }
-        let workspace = try Workspace(project ?? cwd)
+        let workspace = try Workspace(project ?? cwd, mode: workspaceMode)
         let components = cwd.standardizedFileURL.resolvingSymlinksInPath().pathComponents
         guard components.starts(with:workspace.root.pathComponents) else { throw Failure("超出项目目录") }
         let relative = components.dropFirst(workspace.root.pathComponents.count).joined(separator:"/")

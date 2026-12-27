@@ -1,8 +1,14 @@
-# Sauger 1.0.0
+# Sauger 1.1.0
 
 面向 iPhone 和 iPad 的编程 Agent 原型，最低系统版本为 iOS / iPadOS 17。完整目标见 [V1 计划](docs/v1-plan.md)。
 
-独立代理工具 `native_build` 可检查已有 iOS 应用并导出未签名 IPA。带 MDK 的构建另支持进程内 Swift、Clang 和 LLD。详见[调用示例、SDK 兼容性与本地打包](docs/native-build.md)。
+独立代理工具 `native_build` 与 `app_runtime` 可检查已有 iOS 应用、导出未签名 IPA，并在已导入本机钥匙串 P12 证书与已核验 Apple `.mobileprovision` 描述文件后于设备本地执行标准开发签名与独立密码学验签。带 MDK 的构建另支持进程内 Swift、Clang 和 LLD。详见[调用示例、SDK 兼容性与本地打包](docs/native-build.md)。
+
+## 1.1.0（构建 18）
+
+- **纯本机开发签名与独立验签**：在「设置 → 开发工具链」导入 P12/PFX 证书（保存于系统钥匙串，不导出私钥、不落盘明文密码）与 Apple `.mobileprovision` 描述文件。`native_build`（`signing=unsigned|auto|signed`）、`app_runtime`（`export_signed_ipa`、`verify_signed_ipa`）与模拟器分屏支持对 Sauger 自产开发包执行标准 Mach-O `LC_CODE_SIGNATURE`（v`0x20400`）、`CodeResources` v2、受限 XML/DER Entitlements（`0xFADE7172`）、嵌套框架/动态库与 RFC 5652 CMS 签名及强制独立验签；同时完整保留手动未签名 IPA 导出。iOS/iPadOS 仍无纯本机离线安装或直接启动新签名 App 的公开 API，绝不将预览或已签导出伪报为已启动。
+- **独立 Bot 工作区与分屏工具**：支持独立无项目 Bot 空间与绑定主仓库/Git 工作树，新增宽屏分屏终端与交互式 SwiftUI/UIKit 模拟器预览面板。
+- **子代理运行条与本地收尾提交**：展示活跃子代理执行进度，并对 Bot 子代理修改提供隔离保护与 2 分钟本地自动收尾提交。
 
 ## 1.0.0（构建 17）
 

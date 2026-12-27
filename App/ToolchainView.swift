@@ -3,6 +3,7 @@ import UniformTypeIdentifiers
 
 @MainActor
 struct ToolchainView: View {
+    var focusSigningCertificate: Bool = false
     @Environment(\.dismiss) private var dismiss
 
     // WASI on-demand packs
@@ -28,13 +29,49 @@ struct ToolchainView: View {
     @State private var showSDKImporter = false
     @State private var showSDKSourceNotes = false
 
-    private var busy: Bool { task != nil || sdkTask != nil }
+    // Signing certificate (.p12 / .pfx) state
+    private let certManager = SigningCertificateManager.makeDefault()
+    @State private var certStatus: SigningCertificateStatus = .notConfigured
+    @State private var certTask: Task<Void, Never>?
+    @State private var certNotice = ""
+    @State private var certError = ""
+    @State private var showCertImporter = false
+    @State private var pendingP12URL: URL?
+    @State private var certPassword = ""
+    @State private var confirmCertRemove = false
+    @State private var showCertSecurityNotes = false
+
+    // Provisioning profile (.mobileprovision) state
+    private let profileStore = ProvisioningProfileStore.shared
+    @State private var profiles: [ProvisioningProfileMetadata] = []
+    @State private var showProfileImporter = false
+    @State private var profileNotice = ""
+    @State private var profileError = ""
+    @State private var removingProfile: ProvisioningProfileMetadata?
+
+    private var busy: Bool { task != nil || sdkTask != nil || certTask != nil }
+
+    private static var pkcs12ContentTypes: [UTType] {
+        var types: [UTType] = [.pkcs12]
+        if let p12 = UTType(filenameExtension: "p12"), !types.contains(p12) { types.append(p12) }
+        if let pfx = UTType(filenameExtension: "pfx"), !types.contains(pfx) { types.append(pfx) }
+        return types
+    }
+
+    private static var mobileProvisionContentTypes: [UTType] {
+        if let mp = UTType(filenameExtension: "mobileprovision") { return [mp, .data] }
+        return [.data]
+    }
 
     var body: some View {
         NavigationStack {
-            List {
-                nativeSDKSection
-                Section("随应用内置") {
+            ScrollViewReader { scrollProxy in
+                List {
+                    nativeSDKSection
+                    signingCertificateSection
+                        .id("signing-certificate-section")
+                    provisioningProfilesSection
+                    Section("随应用内置") {
                     HStack(spacing: 10) {
                         SettingsRowIcon(systemName: "checkmark.circle.fill", active: true)
                         Text("Python、JavaScript、C / C++、Go")
@@ -72,7 +109,17 @@ struct ToolchainView: View {
                     Text("说明")
                 }
             }
-            .settingsFormSurface()
+                .settingsFormSurface()
+                .onAppear {
+                    if focusSigningCertificate {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                scrollProxy.scrollTo("signing-certificate-section", anchor: .top)
+                            }
+                        }
+                    }
+                }
+            }
             .navigationTitle("开发工具链")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -100,20 +147,285 @@ struct ToolchainView: View {
             } message: {
                 Text("将移除 Documents/iPhoneOS.sdk，保留所有项目文件与代码。之后可重新下载或手动导入。")
             }
-            .fileImporter(
-                isPresented: $showSDKImporter,
-                allowedContentTypes: [.zip, .folder],
-                allowsMultipleSelection: false
-            ) { result in
-                handleSDKImport(result)
+            .alert("移除已导入的签名证书？", isPresented: $confirmCertRemove) {
+                Button("取消", role: .cancel) {}
+                Button("移除证书", role: .destructive) { removeSigningCertificate() }
+            } message: {
+                Text("仅从本机钥匙串移除 Sauger 管理导入的签名身份与元数据，不影响其他系统记录或项目文件。")
+            }
+            .alert(
+                "移除描述文件？",
+                isPresented: Binding(get: { removingProfile != nil }, set: { if !$0 { removingProfile = nil } }),
+                presenting: removingProfile
+            ) { profile in
+                Button("取消", role: .cancel) {}
+                Button("移除", role: .destructive) { removeProvisioningProfile(profile) }
+            } message: { profile in
+                Text("将从 Sauger 私有配置中移除「\(profile.name)」，不影响任何项目文件。")
+            }
+            .background {
+                Color.clear
+                    .fileImporter(
+                        isPresented: $showSDKImporter,
+                        allowedContentTypes: [.zip, .folder],
+                        allowsMultipleSelection: false
+                    ) { result in
+                        handleSDKImport(result)
+                    }
+                Color.clear
+                    .fileImporter(
+                        isPresented: $showCertImporter,
+                        allowedContentTypes: Self.pkcs12ContentTypes,
+                        allowsMultipleSelection: false
+                    ) { result in
+                        handleCertFilePicked(result)
+                    }
+                Color.clear
+                    .fileImporter(
+                        isPresented: $showProfileImporter,
+                        allowedContentTypes: Self.mobileProvisionContentTypes,
+                        allowsMultipleSelection: false
+                    ) { result in
+                        handleProfilePicked(result)
+                    }
+            }
+            .sheet(isPresented: Binding(
+                get: { pendingP12URL != nil },
+                set: { shown in
+                    if !shown { cancelPendingCertImport() }
+                }
+            )) {
+                p12PasswordSheet
             }
             .task {
                 loadSDKConfig()
+                loadSigningAndRunnerState()
                 await inspect()
             }
         }
         .settingsTheme()
         .interactiveDismissDisabled(busy)
+    }
+
+    // MARK: - Signing Certificate (P12 / PFX) Section
+
+    private var certBadge: (String, SettingsBadgeTone) {
+        switch certStatus {
+        case .notConfigured:
+            return ("未导入", .neutral)
+        case .importedReady:
+            return ("本地已就绪", .positive)
+        case .importedNeedsAttention(_, let reason):
+            return (reason.contains("过期") ? "已过期" : "需检查", reason.contains("过期") ? .danger : .warning)
+        case .unavailable:
+            return ("暂不可用", .warning)
+        }
+    }
+
+    private var signingCertificateSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    SettingsRowIcon(systemName: "key.fill", active: certStatus.isIdentityReady)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("签名证书")
+                            .font(.headline)
+                        Text("通过系统钥匙串安全保存你自己的 .p12 / .pfx 签名身份")
+                            .font(.caption)
+                            .foregroundStyle(muted)
+                    }
+                    Spacer(minLength: 4)
+                    SettingsBadge(text: certBadge.0, tone: certBadge.1)
+                }
+
+                certDetailsView
+
+                if !certNotice.isEmpty {
+                    SettingsNotice(tone: .success, text: certNotice)
+                }
+                if !certError.isEmpty {
+                    SettingsNotice(tone: .warning, text: certError)
+                }
+
+                if certTask != nil {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("正在校验并写入本机钥匙串…")
+                            .font(.footnote)
+                            .foregroundStyle(muted)
+                    }
+                } else {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 10) {
+                            certImportButton
+                            if certStatus.record != nil {
+                                certRemoveButton
+                            }
+                        }
+                        VStack(spacing: 8) {
+                            certImportButton
+                            if certStatus.record != nil {
+                                certRemoveButton
+                            }
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+
+                DisclosureGroup("安全边界与签名状态说明", isExpanded: $showCertSecurityNotes) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("• 仅使用 Apple Security 框架（SecPKCS12Import）在内存中解析你选择的 .p12 / .pfx，校验私钥配对、有效期与代码签名用途。")
+                        Text("• 签名身份通过系统 Keychain 持久化，保护级别为「仅本设备、解锁时可用」（kSecAttrAccessibleWhenUnlockedThisDeviceOnly），不随云备份迁移。")
+                        Text("• 绝不保存明文密码，不保留原始 .p12 / .pfx 文件副本，不上传、不记录敏感材料，也不向 AI、终端、工作区或聊天附件暴露私钥或密码。")
+                        Text("• 导入证书绝不会自动签名或启动任何应用，也不等同于可在 Sauger 内直接运行新编译的原生二进制。")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(muted)
+                    .padding(.top, 4)
+                }
+            }
+            .buttonStyle(.borderless)
+            .padding(.vertical, 4)
+        } header: {
+            Text("签名证书（P12 / PFX）")
+        } footer: {
+            Text(SigningCertificateStatus.platformBoundaryNote)
+        }
+    }
+
+    @ViewBuilder
+    private var certDetailsView: some View {
+        switch certStatus {
+        case .notConfigured:
+            Text("尚未导入签名证书。点击下方按钮从系统文件选择器导入你自己的 .p12 或 .pfx 文件。")
+                .font(.caption)
+                .foregroundStyle(muted)
+
+        case .importedReady(let record):
+            certMetadataCard(record: record, warningMessage: nil)
+
+        case .importedNeedsAttention(let record, let reason):
+            certMetadataCard(record: record, warningMessage: reason)
+
+        case .unavailable(let reason):
+            SettingsNotice(tone: .warning, text: reason)
+        }
+    }
+
+    private func certMetadataCard(record: SigningCertificateRecord, warningMessage: String?) -> some View {
+        let days = record.daysRemaining(from: Date())
+        let expiryLabel = days >= 0
+            ? "\(SigningCertificateRecord.formatDate(record.notAfter))（剩余 \(days) 天）"
+            : "\(SigningCertificateRecord.formatDate(record.notAfter))（已过期）"
+        return VStack(alignment: .leading, spacing: 5) {
+            LabeledContent("证书名称", value: record.commonName)
+            LabeledContent("颁发者", value: record.issuerName)
+            if let org = record.organization, !org.isEmpty {
+                LabeledContent("组织 / 团队", value: org)
+            }
+            LabeledContent("生效时间", value: SigningCertificateRecord.formatDate(record.notBefore))
+            LabeledContent("到期时间", value: expiryLabel)
+            LabeledContent("密钥与用途", value: "\(record.keySummary) · \(record.purposeSummary)")
+            LabeledContent("证书指纹 (SHA-256)", value: record.shortFingerprint)
+            LabeledContent("导入文件", value: record.sourceFileName)
+            if let warningMessage {
+                SettingsNotice(tone: warningMessage.contains("过期") ? .error : .warning, text: warningMessage)
+            } else {
+                SettingsNotice(
+                    tone: .success,
+                    text: "本机钥匙串签名身份已就绪（仅本设备解锁时可用）。导入不会自动签名或运行任何程序。"
+                )
+            }
+        }
+        .font(.caption)
+        .padding(10)
+        .background(surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .accessibilityIdentifier("signing-cert-details")
+    }
+
+    private var certImportButton: some View {
+        Button {
+            certNotice = ""
+            certError = ""
+            showCertImporter = true
+        } label: {
+            Label(
+                certStatus.record == nil ? "导入 P12 / PFX 证书" : "替换签名证书",
+                systemImage: "doc.badge.plus"
+            )
+            .font(.subheadline.weight(.semibold))
+            .frame(maxWidth: .infinity, minHeight: 34)
+        }
+        .buttonStyle(.borderedProminent)
+        .tint(Color(white: 0.1))
+        .foregroundStyle(.white)
+        .disabled(busy)
+        .accessibilityIdentifier("signing-cert-import")
+    }
+
+    private var certRemoveButton: some View {
+        Button(role: .destructive) {
+            confirmCertRemove = true
+        } label: {
+            Label("移除证书", systemImage: "trash")
+                .font(.subheadline.weight(.medium))
+                .frame(maxWidth: .infinity, minHeight: 34)
+        }
+        .buttonStyle(.bordered)
+        .disabled(busy)
+        .accessibilityIdentifier("signing-cert-remove")
+    }
+
+    private var p12PasswordSheet: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    if let file = pendingP12URL {
+                        LabeledContent("已选文件", value: file.lastPathComponent)
+                    }
+                    SecureField("输入 P12 / PFX 密码（无密码可留空）", text: $certPassword)
+                        .textContentType(.password)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .submitLabel(.done)
+                        .onSubmit { commitPendingCertImport() }
+                        .accessibilityIdentifier("signing-cert-password")
+                } header: {
+                    Text("验证并导入到本机钥匙串")
+                } footer: {
+                    Text("密码仅临时在内存中使用，验证完成后立即清空，绝不保存明文密码或原始 .p12 文件副本。取消或导入失败会保留原有签名证书。")
+                }
+
+                Section {
+                    Button {
+                        commitPendingCertImport()
+                    } label: {
+                        HStack {
+                            Spacer()
+                            Label("验证并导入证书", systemImage: "checkmark.shield.fill")
+                                .font(.subheadline.weight(.semibold))
+                            Spacer()
+                        }
+                    }
+                    .disabled(certTask != nil)
+                    .accessibilityIdentifier("signing-cert-confirm-import")
+                }
+            }
+            .settingsFormSurface()
+            .navigationTitle("输入证书密码")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { cancelPendingCertImport() }
+                        .disabled(certTask != nil)
+                        .accessibilityIdentifier("signing-cert-cancel-import")
+                }
+            }
+        }
+        .settingsTheme()
+        .presentationDetents([.medium])
+        .presentationDragIndicator(.visible)
+        .interactiveDismissDisabled(certTask != nil)
     }
 
     // MARK: - iPhoneOS SDK 26.5 Section
@@ -520,12 +832,234 @@ struct ToolchainView: View {
         }
     }
 
+    private func inspectCertificate() async {
+        let manager = certManager
+        let status = await Task.detached(priority: .userInitiated) {
+            manager.inspect()
+        }.value
+        certStatus = status
+    }
+
+    private func handleCertFilePicked(_ result: Result<[URL], Error>) {
+        guard !busy else { return }
+        switch result {
+        case .failure(let error):
+            certError = "无法读取所选证书文件：\(error.localizedDescription)"
+        case .success(let urls):
+            guard let picked = urls.first else { return }
+            let ext = picked.pathExtension.lowercased()
+            guard SigningCertificateManager.allowedExtensions.contains(ext) else {
+                certError = "仅支持选择 .p12 或 .pfx 格式的证书文件。"
+                return
+            }
+            certNotice = ""
+            certError = ""
+            certPassword = ""
+            pendingP12URL = picked
+        }
+    }
+
+    private func cancelPendingCertImport() {
+        certPassword = ""
+        pendingP12URL = nil
+    }
+
+    private func commitPendingCertImport() {
+        guard !busy, let picked = pendingP12URL else { return }
+        let temporaryPassword = certPassword
+        certPassword = ""
+        pendingP12URL = nil
+        certNotice = ""
+        certError = ""
+        let manager = certManager
+        certTask = Task {
+            defer { certTask = nil }
+            do {
+                let record = try await Task.detached(priority: .userInitiated) {
+                    let granted = picked.startAccessingSecurityScopedResource()
+                    defer { if granted { picked.stopAccessingSecurityScopedResource() } }
+                    return try manager.importPKCS12File(at: picked, password: temporaryPassword)
+                }.value
+                certStatus = await Task.detached(priority: .userInitiated) {
+                    manager.inspect()
+                }.value
+                certNotice = "已将「\(record.commonName)」安全保存到本机钥匙串（未自动签名或运行任何项目）。"
+            } catch is CancellationError {
+                certError = "已取消导入，原有签名证书未受影响。"
+            } catch {
+                certError = error.localizedDescription
+                certStatus = await Task.detached(priority: .userInitiated) {
+                    manager.inspect()
+                }.value
+            }
+        }
+    }
+
+    private func removeSigningCertificate() {
+        guard !busy else { return }
+        certNotice = ""
+        certError = ""
+        let manager = certManager
+        certTask = Task {
+            defer { certTask = nil }
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try manager.remove()
+                }.value
+                certStatus = .notConfigured
+                certNotice = "已从本机钥匙串移除 Sauger 管理的签名证书。"
+            } catch {
+                certError = error.localizedDescription
+            }
+        }
+    }
+
+    // MARK: - Provisioning Profiles (.mobileprovision) Section
+
+    private var provisioningProfilesSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    SettingsRowIcon(systemName: "doc.badge.gearshape.fill", active: !profiles.isEmpty)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("描述文件 (.mobileprovision)")
+                            .font(.headline)
+                        Text("导入与你的开发者证书匹配的描述文件，供项目自动签名核验")
+                            .font(.caption)
+                            .foregroundStyle(muted)
+                    }
+                    Spacer(minLength: 4)
+                    SettingsBadge(text: profiles.isEmpty ? "未导入" : "\(profiles.count) 份", tone: profiles.isEmpty ? .neutral : .positive)
+                }
+
+                if !profileNotice.isEmpty { SettingsNotice(tone: .success, text: profileNotice) }
+                if !profileError.isEmpty { SettingsNotice(tone: .warning, text: profileError) }
+
+                if profiles.isEmpty {
+                    Text("尚未导入描述文件。导入后可在模拟器中为单个项目显式启用自动签名并校验 Bundle ID、团队、设备与授权范围。")
+                        .font(.caption)
+                        .foregroundStyle(muted)
+                } else {
+                    ForEach(profiles) { profile in
+                        profileRow(profile)
+                    }
+                }
+
+                Button {
+                    profileNotice = ""
+                    profileError = ""
+                    showProfileImporter = true
+                } label: {
+                    Label("导入 .mobileprovision 描述文件", systemImage: "doc.badge.plus")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(Color(white: 0.1))
+                .foregroundStyle(.white)
+                .disabled(busy)
+                .accessibilityIdentifier("signing-profile-import")
+            }
+            .buttonStyle(.borderless)
+            .padding(.vertical, 4)
+        } header: {
+            Text("签名描述文件")
+        } footer: {
+            Text("描述文件保存在应用私有目录，不放入工作区或 Git 仓库，也不暴露给 AI 或聊天附件。")
+        }
+    }
+
+    private func profileRow(_ profile: ProvisioningProfileMetadata) -> some View {
+        let now = Date()
+        let expiryIssue = profile.validityIssue(at: now)
+        let certMatches = certStatus.record.map { profile.matchesCertificate($0) }
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Text(verbatim: profile.name)
+                    .font(.subheadline.weight(.semibold))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if expiryIssue != nil {
+                    SettingsBadge(text: "已过期", tone: .danger)
+                } else if certMatches == true {
+                    SettingsBadge(text: "与证书匹配", tone: .positive)
+                } else if certMatches == false {
+                    SettingsBadge(text: "证书不匹配", tone: .warning)
+                } else {
+                    SettingsBadge(text: profile.profileKind.displayTitle, tone: .neutral)
+                }
+            }
+            Text(verbatim: "类型：\(profile.profileKind.displayTitle) · 团队：\(profile.primaryTeamID ?? "未知") · App ID：\(profile.applicationIdentifier ?? "-")")
+                .font(.caption)
+                .foregroundStyle(muted)
+            Text(verbatim: "有效期至 \(SigningCertificateRecord.formatDate(profile.expirationDate)) · 设备 \(profile.provisionsAllDevices ? "全部企业设备" : "\(profile.provisionedDevices.count) 台") · 授权 \(profile.entitlementKeys.count) 项")
+                .font(.caption)
+                .foregroundStyle(muted)
+            HStack {
+                Text(verbatim: "UUID: \(profile.id.prefix(12))…")
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(muted)
+                Spacer()
+                Button("移除", role: .destructive) {
+                    removingProfile = profile
+                }
+                .font(.caption.weight(.medium))
+            }
+        }
+        .padding(10)
+        .background(surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    private func loadSigningAndRunnerState() {
+        profiles = profileStore.list()
+    }
+
+    private func handleProfilePicked(_ result: Result<[URL], Error>) {
+        guard !busy else { return }
+        switch result {
+        case .failure(let error):
+            profileError = "无法读取所选描述文件：\(error.localizedDescription)"
+        case .success(let urls):
+            guard let picked = urls.first else { return }
+            profileNotice = ""
+            profileError = ""
+            let store = profileStore
+            Task {
+                do {
+                    let imported = try await Task.detached(priority: .userInitiated) {
+                        let granted = picked.startAccessingSecurityScopedResource()
+                        defer { if granted { picked.stopAccessingSecurityScopedResource() } }
+                        return try store.importProfile(from: picked)
+                    }.value
+                    profiles = store.list()
+                    profileNotice = "已导入描述文件「\(imported.name)」（\(imported.profileKind.displayTitle)）。"
+                } catch {
+                    profileError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    private func removeProvisioningProfile(_ profile: ProvisioningProfileMetadata) {
+        removingProfile = nil
+        profileNotice = ""
+        profileError = ""
+        do {
+            try profileStore.remove(id: profile.id)
+            profiles = profileStore.list()
+            profileNotice = "已移除描述文件「\(profile.name)」。"
+        } catch {
+            profileError = error.localizedDescription
+        }
+    }
+
     private func inspect() async {
         guard !inspecting, !busy else { return }
         inspecting = true
         defer { inspecting = false }
         problem = ""
         await inspectSDK()
+        await inspectCertificate()
         do {
             guard Toolchains.activate() else { throw Failure("工具链目录暂不可用，请在程序结束后重试") }
             for pack in Toolchains.Pack.allCases {

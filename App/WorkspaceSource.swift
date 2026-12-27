@@ -199,7 +199,7 @@ struct WorkspaceSource: View {
 
     private func apply(paths:[String],commit:String? = nil) {
         #if SAUGER_NATIVE_GIT
-        guard let git, !blocked, root == app.folder else { return }
+        guard let git, !blocked, root == app.activeBoundProjectURL else { return }
         let author = app.author
         updating = true
         Task {
@@ -209,7 +209,7 @@ struct WorkspaceSource: View {
                     try git.apply(root,paths:paths,message:commit,author:author)
                 }.value
                 if commit != nil { message = "" }
-                if root == app.folder { app.changes = "" }
+                if root == app.activeBoundProjectURL { app.changes = "" }
                 revision += 1
             } catch { issue = error.localizedDescription }
         }

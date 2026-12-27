@@ -92,7 +92,8 @@ enum BotOrchestration {
     static func run(_ name:String, _ args:Object, bot:BotIdentity,
                     review:@escaping (Review) async -> String?,
                     execute:@escaping (String) async throws -> String,
-                    store: BotStore = .shared, authorizeRun:(String)throws -> Void = {_ in},
+                    store: BotStore = .shared, scopeProject: String? = nil,
+                    authorizeRun:(String)throws -> Void = {_ in},
                     bindNew:(String?)throws -> Void = {_ in}) async throws -> String {
         guard let schema = specs().first(where:{ $0["name"] as? String == name }) else {
             throw Failure("未知编排工具")
@@ -127,7 +128,7 @@ enum BotOrchestration {
         if name == "run_create" {
             return try store.transaction {
                 try bindNew(nil)
-                let run = try ledger.create(botID:bot.id,objective:args["objective"] as? String ?? "")
+                let run = try ledger.create(botID:bot.id,objective:args["objective"] as? String ?? "",scopeProject:scopeProject)
                 do { try bindNew(run.id) }
                 catch { try? ledger.remove(run.id); throw error }
                 return try json(summary(run))

@@ -13,7 +13,8 @@ struct BotRetriesView: View {
     @State private var notice = ""
 
     private var service: BotRetries { BotRetries(botID:bot.id) }
-    private var project: String { session.folder?.lastPathComponent ?? "" }
+    private var resolution: BotWorkspaceResolution { session.resolveBotWorkspace(for: bot.id) }
+    private var project: String { resolution.scopeProjectID ?? "" }
 
     private enum Removal: Identifiable {
         case run(BotRun), worker(BotWorker)
@@ -69,9 +70,9 @@ struct BotRetriesView: View {
                     record(worker.taskName,detail:worker.status.title,date:worker.updated,action:.worker(worker))
                 }
             } header: {
-                Text("已结束的子代理 · " + (project.isEmpty ? "未选择项目" : project))
+                Text("已结束的子代理 · " + resolution.shortLocationBadge)
             } footer: {
-                Text("仅列出当前项目和中转站下已明确结束的会话。执行中、结果未知和待重试任务引用的会话会保留。清理不会撤销代码或远端操作。")
+                Text("仅列出当前 Bot 工作空间范围和中转站下已明确结束的会话。执行中、结果未知和待重试任务引用的会话会保留。清理不会撤销代码或远端操作。")
             }
         }
         .navigationTitle("重试与清理").navigationBarTitleDisplayMode(.inline)

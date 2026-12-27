@@ -93,7 +93,7 @@ struct WorkspaceFiles: View {
     }
 
     private func create() {
-        guard !app.busy, root == app.folder else { return }
+        guard !app.busy, root == app.activeWorkspaceRoot else { return }
         do {
             let key = try ProjectTreeModel(root:root).create(name,in:path,folder:directory)
             search = ""

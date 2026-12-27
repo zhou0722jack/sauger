@@ -31,6 +31,20 @@ struct BotWorker: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
+    enum OriginKind: String, Codable, Equatable, Sendable {
+        case botHome
+        case botTask
+        case projectChat
+
+        var title: String {
+            switch self {
+            case .botHome: return "Bot 主聊天"
+            case .botTask: return "Bot 任务聊天"
+            case .projectChat: return "项目会话"
+            }
+        }
+    }
+
     let id: String
     let botID: String
     let taskName: String
@@ -54,6 +68,10 @@ struct BotWorker: Codable, Identifiable, Equatable, Sendable {
     fileprivate(set) var lifecycleNote: String?
     fileprivate(set) var reviewedAt: Date?
     fileprivate(set) var releasedBytes: Int?
+    fileprivate(set) var originConversationID: String?
+    fileprivate(set) var originKind: OriginKind?
+    fileprivate(set) var startedAt: Date?
+    var autoCommit: BotWorkerAutoCommit?
 
     fileprivate static let emptyPayload = Data("[]".utf8)
     static let maxNoteBytes = 1024
@@ -62,6 +80,7 @@ struct BotWorker: Codable, Identifiable, Equatable, Sendable {
         case id, botID, taskName, project, endpoint, model, effort, writable
         case created, updated, attempt, message, status, issue, turns, process, payload
         case lifecycle, keptOpenAt, lifecycleUpdated, lifecycleNote, reviewedAt, releasedBytes
+        case originConversationID, originKind, startedAt, autoCommit
     }
 
     fileprivate init(id: String, botID: String, taskName: String, project: String, endpoint: String,
@@ -69,7 +88,9 @@ struct BotWorker: Codable, Identifiable, Equatable, Sendable {
                      message: String, status: Status, issue: String?, turns: Int, process: String,
                      payload: Data, lifecycle: Lifecycle, keptOpenAt: Date? = nil,
                      lifecycleUpdated: Date? = nil, lifecycleNote: String? = nil,
-                     reviewedAt: Date? = nil, releasedBytes: Int? = nil) {
+                     reviewedAt: Date? = nil, releasedBytes: Int? = nil,
+                     originConversationID: String? = nil, originKind: OriginKind? = nil,
+                     startedAt: Date? = nil, autoCommit: BotWorkerAutoCommit? = nil) {
         self.id = id
         self.botID = botID
         self.taskName = taskName
@@ -93,6 +114,10 @@ struct BotWorker: Codable, Identifiable, Equatable, Sendable {
         self.lifecycleNote = lifecycleNote
         self.reviewedAt = reviewedAt
         self.releasedBytes = releasedBytes
+        self.originConversationID = originConversationID
+        self.originKind = originKind
+        self.startedAt = startedAt ?? created
+        self.autoCommit = autoCommit
     }
 
     init(from decoder: Decoder) throws {
@@ -121,6 +146,10 @@ struct BotWorker: Codable, Identifiable, Equatable, Sendable {
         lifecycleNote = try box.decodeIfPresent(String.self, forKey: .lifecycleNote)
         reviewedAt = try box.decodeIfPresent(Date.self, forKey: .reviewedAt)
         releasedBytes = try box.decodeIfPresent(Int.self, forKey: .releasedBytes)
+        originConversationID = try box.decodeIfPresent(String.self, forKey: .originConversationID)
+        originKind = try box.decodeIfPresent(OriginKind.self, forKey: .originKind)
+        startedAt = try box.decodeIfPresent(Date.self, forKey: .startedAt)
+        autoCommit = try box.decodeIfPresent(BotWorkerAutoCommit.self, forKey: .autoCommit)
     }
 
     var hasContext: Bool { lifecycle != .released && lifecycle != .abandoned }
@@ -315,7 +344,12 @@ struct BotWorkers: Sendable {
         }
     }
 
-    func begin(_ request: AgentPool.Request, model: String) throws -> BotWorker {
+    func begin(
+        _ request: AgentPool.Request,
+        model: String,
+        originConversationID: String? = nil,
+        originKind: BotWorker.OriginKind? = nil
+    ) throws -> BotWorker {
         try Task.checkCancellation()
         try BotWorker.check(request.message)
         let selected = request.model ?? model
@@ -343,18 +377,33 @@ struct BotWorkers: Sendable {
                 records[i].message = request.message
                 records[i].process = process
                 records[i].attempt = attempt
+                records[i].startedAt = now
                 records[i].updated = now
                 records[i].issue = nil
                 records[i].status = .running
                 records[i].lifecycle = .open
+                if records[i].originConversationID == nil, let originConversationID, !originConversationID.isEmpty {
+                    records[i].originConversationID = originConversationID
+                    records[i].originKind = originKind
+                }
+                // Re-dispatching/following up cancels any pending 120s auto-commit so stale edits are never committed.
+                if var pendingAuto = records[i].autoCommit, pendingAuto.state == .scheduled {
+                    pendingAuto.state = .cancelled
+                    pendingAuto.cancelledAt = now
+                    pendingAuto.retentionReason = "子代理已被重新派工或跟进，已取消自动提交并保留现场"
+                    records[i].autoCommit = pendingAuto
+                }
                 record = records[i]
             } else {
                 guard request.history.isEmpty else { throw Failure("原子代理会话已不存在") }
+                let cleanOrigin = originConversationID?.trimmingCharacters(in: .whitespacesAndNewlines)
                 record = BotWorker(id:request.id,botID:botID,taskName:request.taskName,
                                    project:project,endpoint:endpoint,model:selected,effort:request.effort,writable:request.writable,
                                    created:now,updated:now,attempt:attempt,message:request.message,
                                    status:.running,issue:nil,turns:0,process:process,payload:data,
-                                   lifecycle:.open)
+                                   lifecycle:.open,
+                                   originConversationID:(cleanOrigin?.isEmpty == false ? cleanOrigin : nil),
+                                   originKind:originKind,startedAt:now,autoCommit:nil)
                 records.append(record)
             }
             try store.save(records,for:key)
@@ -381,7 +430,7 @@ struct BotWorkers: Sendable {
         }
     }
 
-    func finish(_ worker: BotWorker, history: [Object]) throws {
+    func finish(_ worker: BotWorker, history: [Object], autoCommit: BotWorkerAutoCommit? = nil) throws {
         let data = try BotWorker.encodeHistory(history)
         guard let last = history.last, last["role"] as? String == "assistant" ||
                 (last["role"] == nil && last["type"] as? String == "message") else {
@@ -391,16 +440,92 @@ struct BotWorkers: Sendable {
             $0.payload = data
             $0.turns += 1
             $0.status = .completed
+            if let autoCommit {
+                $0.autoCommit = autoCommit
+            }
         }
     }
 
-    func fail(_ worker: BotWorker, error: Error) throws {
+    func fail(_ worker: BotWorker, error: Error, retainedProvenance: ParallelWorkspace.AutoCommitProvenance? = nil) throws {
         let cancelled = error is CancellationError || Task.isCancelled
         try settle(worker) {
             $0.status = cancelled ? .interrupted : .failed
             $0.issue = cancelled ? "已中断，继续前请核对实际项目状态。" :
                 String(((error as? Failure)?.errorDescription ?? "子任务失败，请检查连接或权限后重试。").prefix(1024))
+            if $0.writable {
+                $0.autoCommit = BotWorkerAutoCommit.retained(
+                    attempt: worker.attempt,
+                    reason: cancelled ? "子代理任务已中断，已保留现场，未自动提交或清理" : "子代理任务执行失败，已保留现场，未自动提交或清理",
+                    provenance: retainedProvenance
+                )
+            }
         }
+    }
+
+    @discardableResult
+    func updateAutoCommit(
+        workerID: String,
+        expectedAttempt: String,
+        _ mutate: (inout BotWorker, Date) throws -> Bool
+    ) throws -> BotWorker? {
+        try store.transaction {
+            var records = try read()
+            guard let i = records.firstIndex(where: { $0.id == workerID }),
+                  records[i].botID == botID,
+                  records[i].project == project,
+                  records[i].endpoint == endpoint,
+                  records[i].autoCommit?.attempt == expectedAttempt else {
+                return nil
+            }
+            let now = Date()
+            let changed = try mutate(&records[i], now)
+            if changed {
+                try store.save(records, for: key)
+            }
+            return records[i]
+        }
+    }
+
+    @discardableResult
+    func cancelAutoCommit(
+        _ worker: BotWorker,
+        reason: String = "已取消自动提交，保留现场与本地变更",
+        now: Date = Date()
+    ) throws -> BotWorker {
+        try checkScope(worker)
+        return try store.transaction {
+            var records = try read()
+            guard let i = records.firstIndex(where: { $0.id == worker.id }),
+                  records[i].attempt == worker.attempt else {
+                throw Failure("子代理状态已变化，请刷新后再操作")
+            }
+            guard var ac = records[i].autoCommit, ac.state == .scheduled else {
+                throw Failure("当前没有等待中的自动提交倒计时")
+            }
+            ac.state = .cancelled
+            ac.cancelledAt = now
+            ac.retentionReason = reason
+            ac.ownerProcess = nil
+            records[i].autoCommit = ac
+            try store.save(records, for: key)
+            return records[i]
+        }
+    }
+
+    static func allProtectedReplicaIDs(store: BotStore = .shared) -> Set<UUID> {
+        var ids = Set<UUID>()
+        let bots = (try? store.bots()) ?? []
+        for bot in bots {
+            let owner = BotWorkers(botID: bot.id, project: "", endpoint: "", store: store)
+            if let workers = try? owner.list(allScopes: true) {
+                for worker in workers {
+                    if let ac = worker.autoCommit, ac.protectsReplica, let rid = ac.replicaID {
+                        ids.insert(rid)
+                    }
+                }
+            }
+        }
+        return ids
     }
 
     private func mutateLifecycle(_ worker: BotWorker, edit:(inout BotWorker, Date) throws -> Bool) throws -> BotWorker {

@@ -100,6 +100,7 @@ struct BotWorkersView: View {
         .onChange(of:session.busy) { _,_ in refresh() }
         .onChange(of:session.agentStates) { _,_ in refresh() }
         .onChange(of:session.scope) { _,_ in refresh() }
+        .onChange(of:session.currentConversationSubagents) { _,_ in refresh() }
         .alert("删除子代理会话？",isPresented:Binding(get:{ removing != nil },set:{ if !$0 { removing = nil } }),
                presenting:removing) { item in
             Button("取消",role:.cancel) {}
@@ -149,12 +150,43 @@ struct BotWorkersView: View {
             }.font(.caption).foregroundStyle(.secondary)
             Text(verbatim:worker.project + " · " + worker.model)
                 .lineLimit(1).foregroundStyle(.secondary).font(.caption)
+            if let ac = worker.autoCommit, ac.state != .notApplicable {
+                HStack(spacing: 6) {
+                    Image(systemName: ac.state == .committed ? "checkmark.seal.fill" : (ac.state == .retained ? "exclamationmark.triangle.fill" : "clock"))
+                        .font(.caption2)
+                        .foregroundStyle(ac.state == .committed ? mint : (ac.state == .retained ? Color.orange : muted))
+                    Text(verbatim: autoCommitRowSummary(ac))
+                        .font(.caption2)
+                        .foregroundStyle(ac.state == .retained ? Color.orange : .secondary)
+                        .lineLimit(1)
+                }
+            }
         }.padding(.vertical,4)
+    }
+
+    private func autoCommitRowSummary(_ ac: BotWorkerAutoCommit) -> String {
+        switch ac.state {
+        case .scheduled:
+            return "自动本地提交倒计时：\(ac.remainingSeconds(at: Date())) 秒（仅提交本子代理修改）"
+        case .processing:
+            return "正在执行本地提交与可达性校验…"
+        case .committed:
+            return "已自动提交 \(ac.shortCommitSHA ?? "")（临时副本已清理，历史保留）"
+        case .skippedNoChanges:
+            return "无文件变更 · 已清理临时副本"
+        case .retained:
+            return "已保留现场 · \(ac.retentionReason ?? "需人工确认")"
+        case .cancelled:
+            return "已取消自动提交（现场已保留）"
+        case .notApplicable:
+            return ""
+        }
     }
 
     private func refresh() {
         do {
-            let owner = BotWorkers(botID:bot.id,project:session.folder?.lastPathComponent ?? "",
+            let scopeID = session.botWorkspaceScopeID(for: bot.id) ?? ""
+            let owner = BotWorkers(botID:bot.id,project:scopeID,
                                    endpoint:session.endpoint)
             workers = try owner.list(allScopes:true)
             problem = ""
@@ -171,7 +203,7 @@ struct BotWorkersView: View {
 }
 
 @MainActor
-private struct WorkerConversation: View {
+struct WorkerConversation: View {
     let worker: BotWorker
     @ObservedObject var session: Session
     let onOpen: (() -> Void)?
@@ -197,7 +229,7 @@ private struct WorkerConversation: View {
 
     private var record: BotWorker { latest ?? worker }
     private var matching: Bool {
-        session.endpoint == record.endpoint && session.folder?.lastPathComponent == record.project
+        session.endpoint == record.endpoint && session.botWorkspaceScopeID(for: record.botID) == record.project
     }
 
     var body: some View {
@@ -208,6 +240,9 @@ private struct WorkerConversation: View {
                 LabeledContent("执行权限",value:record.writable ? "独立副本改码" : "只读分析")
                 LabeledContent("任务状态",value:record.status.title)
                 LabeledContent("生命周期",value:record.lifecycleTitle)
+                if let originID = record.originConversationID {
+                    LabeledContent("发起会话", value: "\(record.originKind?.title ?? "Bot 会话") · \(originID.prefix(10))…")
+                }
                 if record.hasContext {
                     LabeledContent("上下文",value:"\(record.turns) 轮 · \(formatContextBytes(record.contextBytes))")
                 } else {
@@ -232,6 +267,7 @@ private struct WorkerConversation: View {
             }
 
             lifecycleSection
+            autoCommitSection
 
             if record.hasContext && !transcript.isEmpty {
                 Section("已保存 \(record.turns) 轮") {
@@ -269,6 +305,7 @@ private struct WorkerConversation: View {
         .onChange(of:session.busy) { _,_ in refresh() }
         .onChange(of:session.agentStates) { _,_ in refresh() }
         .onChange(of:session.scope) { _,_ in refresh() }
+        .onChange(of:session.currentConversationSubagents) { _,_ in refresh() }
         .safeAreaInset(edge:.bottom) { composer }
         .alert("继续此子任务？",isPresented:$confirm) {
             Button("取消",role:.cancel) {}
@@ -308,6 +345,59 @@ private struct WorkerConversation: View {
                         try owner.abandon(target, note: note, reviewed: checked)
                     }
                 }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var autoCommitSection: some View {
+        if let ac = record.autoCommit, ac.state != .notApplicable {
+            Section {
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    let now = context.date
+                    VStack(alignment: .leading, spacing: 6) {
+                        LabeledContent("状态", value: ac.state.title)
+                        if ac.isCountdownActive {
+                            LabeledContent("剩余倒计时", value: "\(ac.remainingSeconds(at: now)) 秒")
+                            Text("到期后将仅把本子代理修改的 \(ac.touchedPaths.count) 个文件提交到本地 Git 仓库（绝不推送、不夹带其他未提交或已暂存内容），验证提交可达后仅清理本次独占临时副本，并保留本条历史与提交号。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Button("取消自动提交并保留现场", role: .destructive) {
+                                session.cancelBotWorkerAutoCommit(record)
+                                refresh(notice: "已取消自动提交，本地变更与现场已保留。")
+                            }
+                            .accessibilityIdentifier("worker-detail-cancel-autocommit")
+                        }
+                        if let sha = ac.commitSHA, !sha.isEmpty {
+                            LabeledContent("本地提交号 (SHA)") {
+                                Text(verbatim: sha)
+                                    .font(.caption.monospaced())
+                                    .textSelection(.enabled)
+                            }
+                        }
+                        if !ac.committedPaths.isEmpty {
+                            LabeledContent("已提交文件", value: ac.committedPaths.joined(separator: "、"))
+                        } else if !ac.touchedPaths.isEmpty {
+                            LabeledContent("子代理改动文件", value: ac.touchedPaths.joined(separator: "、"))
+                        }
+                        if let branch = ac.baselineBranch, !branch.isEmpty {
+                            LabeledContent("基线分支", value: branch)
+                        }
+                        if let cleanedAt = ac.cleanedAt {
+                            LabeledContent("临时副本已清理", value: cleanedAt.formatted(date: .abbreviated, time: .shortened))
+                        }
+                        if let reason = ac.retentionReason, !reason.isEmpty {
+                            SettingsNotice(
+                                tone: ac.state == .retained ? .warning : .info,
+                                text: reason
+                            )
+                        }
+                    }
+                }
+            } header: {
+                Text("Bot 子代理 120 秒自动本地提交与清理")
+            } footer: {
+                Text("仅适用于 Sauger Bot 创建的子代理；不会删除项目、普通对话、用户工作树或分支，亦不会自动推送。")
             }
         }
     }

@@ -14,6 +14,7 @@ struct BotPanelSettingsView: View {
 
     enum Subpage: String, Identifiable {
         case identity
+        case workspace
         case agentModel
         case permissions
         case device
@@ -43,6 +44,9 @@ struct BotPanelSettingsView: View {
     }
 
     @State private var currentBot: BotIdentity
+    @State private var workspaceResolution: BotWorkspaceResolution?
+    @State private var showWorkspacePicker = false
+    @State private var confirmUnbind = false
     @State private var policy = BotPolicy()
     @State private var prefs = BotPreferences()
     @State private var connectors = BotConnectors()
@@ -176,10 +180,10 @@ struct BotPanelSettingsView: View {
                     BotConnectorsView(bot: currentBot, session: session)
                         .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { sheet = nil } } }
                 case .skills:
-                    if let folder = session.folder {
+                    if let folder = workspaceResolution?.executionRoot {
                         SkillsView(root: folder, embedded: false)
                     } else {
-                        ContentUnavailableView("请先选择项目", systemImage: "folder", description: Text("打开项目后可管理项目技能；也可在“文件 → skills”中维护该 Bot 专属技能。"))
+                        ContentUnavailableView("工作空间不可用", systemImage: "folder", description: Text(workspaceResolution?.issueMessage ?? "请在工作空间设置中修复或解除绑定，或在“文件 → skills”中维护专属技能。"))
                             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { sheet = nil } } }
                     }
                 case .hub:
@@ -193,6 +197,27 @@ struct BotPanelSettingsView: View {
             BotAvatarPickerSheet(avatar: $draftAvatar, colorHex: $draftAvatarColor)
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showWorkspacePicker, onDismiss: reload) {
+            BotWorkspacePickerSheet(
+                session: session,
+                selectedFolderID: workspaceResolution?.binding?.folderID,
+                brokenResolution: workspaceResolution,
+                onSelect: { target in
+                    applyWorkspaceSelection(target)
+                },
+                onRebindReplaced: {
+                    rebindReplacedWorkspace()
+                }
+            )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .alert("解除项目绑定？", isPresented: $confirmUnbind) {
+            Button("取消", role: .cancel) {}
+            Button("解除绑定", role: .destructive) { applyWorkspaceSelection(nil) }
+        } message: {
+            Text("解除后，\(currentBot.name) 将切回自己的独立隔离工作空间。主聊天、专属文件、记忆和草稿会完整保留；原有任务组、自动化、群聊与审批保持原来的项目范围，不会转移。")
         }
         .alert("删除“\(currentBot.name)”？", isPresented: $confirmDelete) {
             Button("取消", role: .cancel) {}
@@ -236,6 +261,7 @@ struct BotPanelSettingsView: View {
         guard let subpage else { return "设置" }
         switch subpage {
         case .identity: return "身份与头像"
+        case .workspace: return "工作空间与项目绑定"
         case .agentModel: return "智能体和模型"
         case .permissions: return "权限"
         case .device: return "本机"
@@ -291,6 +317,15 @@ struct BotPanelSettingsView: View {
         // 2. 智能体
         sectionHeader("智能体")
         settingsCard {
+            drillRow(
+                title: "工作空间",
+                subtitle: workspaceResolution?.displayLocation ?? "独立工作空间（Bot 专属目录）",
+                value: workspaceResolution?.isBrokenBinding == true ? "需处理" : (workspaceResolution?.isBoundHealthy == true ? "已绑定" : "独立"),
+                id: "bot-settings-workspace"
+            ) {
+                withAnimation(.easeInOut(duration: 0.16)) { subpage = .workspace }
+            }
+            cardDivider
             drillRow(
                 title: "智能体和模型",
                 subtitle: currentBot.model.isEmpty ? "\(effectiveModelShort) · 跟随聊天默认" : currentBot.model,
@@ -455,6 +490,8 @@ struct BotPanelSettingsView: View {
         switch page {
         case .identity:
             identitySubpage
+        case .workspace:
+            workspaceSubpage
         case .agentModel:
             agentModelSubpage
         case .permissions:
@@ -614,15 +651,143 @@ struct BotPanelSettingsView: View {
         }
     }
 
+    private var workspaceSubpage: some View {
+        let resolution = workspaceResolution ?? session.resolveBotWorkspace(for: currentBot.id)
+        return VStack(alignment: .leading, spacing: 14) {
+            if resolution.isBrokenBinding {
+                SettingsNotice(
+                    tone: .warning,
+                    text: resolution.issueMessage ?? "绑定目录状态异常，已阻止自动访问且未静默回落。"
+                )
+            }
+
+            sectionHeader("当前工作位置")
+            settingsCard {
+                switch resolution {
+                case .standalone(_, let botID):
+                    infoRow("工作模式", value: "独立工作空间")
+                    cardDivider
+                    infoRow("真实位置", value: "BotWorkspaces/\(botID.prefix(8))…")
+                    cardDivider
+                    infoRow("隔离状态", value: "不借用任何项目 · 私有配置受保护")
+                case .bound(let binding, _):
+                    infoRow("工作模式", value: binding.isMainWorktree ? "已绑定主工作树" : "已绑定工作树")
+                    cardDivider
+                    infoRow("所属项目", value: binding.projectID)
+                    cardDivider
+                    infoRow("真实位置", value: "项目/\(binding.folderID)")
+                    if let branch = session.branches[binding.folderID] ?? binding.branchHint, !branch.isEmpty {
+                        cardDivider
+                        infoRow("当前分支", value: branch)
+                    }
+                    cardDivider
+                    infoRow("目录校验", value: "已校验（防同名替换）")
+                case .missing(let binding, _):
+                    infoRow("绑定状态", value: "目标目录丢失")
+                    cardDivider
+                    infoRow("原绑定位置", value: "项目/\(binding.folderID)")
+                    cardDivider
+                    infoRow("回落策略", value: "已阻止执行（不静默回落）")
+                case .replaced(let binding, _, _):
+                    infoRow("绑定状态", value: "已被同名目录替换")
+                    cardDivider
+                    infoRow("目录名", value: "项目/\(binding.folderID)")
+                    cardDivider
+                    infoRow("回落策略", value: "已阻止自动访问（需手动确认）")
+                case .unavailable(let binding, _):
+                    infoRow("绑定状态", value: "不可用")
+                    if let binding {
+                        cardDivider
+                        infoRow("原绑定位置", value: "项目/\(binding.folderID)")
+                    }
+                }
+            }
+
+            sectionHeader("绑定操作")
+            settingsCard {
+                Button {
+                    showWorkspacePicker = true
+                } label: {
+                    HStack {
+                        Label(
+                            resolution.binding == nil ? "绑定项目或工作树…" : "切换绑定的项目或工作树…",
+                            systemImage: "folder.badge.gearshape"
+                        )
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundStyle(Color.primary)
+                        Spacer()
+                        chevron
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(minHeight: 46)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(session.busy)
+                .accessibilityIdentifier("bot-settings-bind-project")
+
+                if case .replaced(let binding, _, _) = resolution {
+                    cardDivider
+                    Button {
+                        rebindReplacedWorkspace()
+                    } label: {
+                        HStack {
+                            Label("确认重新绑定到当前「\(binding.folderID)」", systemImage: "checkmark.shield")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(mint)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 46)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(session.busy)
+                    .accessibilityIdentifier("bot-settings-rebind-replaced")
+                }
+
+                if resolution.binding != nil {
+                    cardDivider
+                    Button(role: .destructive) {
+                        confirmUnbind = true
+                    } label: {
+                        HStack {
+                            Label("解除绑定（切回独立工作空间）", systemImage: "link.badge.minus")
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(Color(red: 0.82, green: 0.18, blue: 0.18))
+                            Spacer()
+                        }
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 46)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(session.busy)
+                    .accessibilityIdentifier("bot-settings-unbind-project")
+                }
+            }
+
+            if session.busy {
+                SettingsNotice(tone: .info, text: "当前有会话或任务正在运行，完成后才可更改项目绑定。")
+            }
+
+            Text("说明：未绑定时，\(currentBot.name) 在自己的独立隔离目录中运行获准工具，不会借用当前打开的普通项目。绑定项目或指定工作树后，项目工具、终端与派工默认作用于所选目录；切换普通项目或其他 Bot 不会改变原绑定，旧任务、自动化、群聊和审批也会严格保持原来的范围。")
+                .font(.caption)
+                .foregroundStyle(muted)
+                .padding(.horizontal, 4)
+        }
+    }
+
     private var deviceSubpage: some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let resolution = workspaceResolution ?? session.resolveBotWorkspace(for: currentBot.id)
+        return VStack(alignment: .leading, spacing: 14) {
             sectionHeader("当前运行设备")
             settingsCard {
                 infoRow("设备名称", value: BotDeviceInfo.currentName)
                 cardDivider
                 infoRow("系统环境", value: BotDeviceInfo.systemDescription)
                 cardDivider
-                infoRow("当前项目", value: session.folder?.lastPathComponent ?? "未选择")
+                infoRow("工作位置", value: resolution.displayLocation)
                 cardDivider
                 infoRow("模型接口", value: URL(string: session.endpoint)?.host ?? "未配置")
             }
@@ -683,10 +848,10 @@ struct BotPanelSettingsView: View {
                     .background(Color(white: 0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
             .buttonStyle(.plain)
-            .disabled(session.busy || !currentBot.enabled || session.folder == nil)
+            .disabled(session.busy || !currentBot.enabled || workspaceResolution?.isHealthy != true)
             .accessibilityIdentifier("bot-settings-patrol-now")
 
-            Text("巡视基于本机定时任务（BotSchedules），仅在应用处于前台、已选项目且配置 HTTPS 接口时排队触发。")
+            Text("巡视基于本机定时任务（BotSchedules），绑定原工作空间范围并在应用前台且配置 HTTPS 接口时排队触发；更改绑定不会令旧巡视跑到新目录。")
                 .font(.caption)
                 .foregroundStyle(muted)
                 .padding(.horizontal, 4)
@@ -939,6 +1104,8 @@ struct BotPanelSettingsView: View {
             if let latest = try BotStore.shared.bots().first(where: { $0.id == bot.id }) {
                 currentBot = latest
             }
+            let liveResolution = session.resolveBotWorkspace(for: currentBot.id)
+            workspaceResolution = liveResolution
             policy = try BotGates.policy(botID: currentBot.id)
             prefs = try BotPreferences.load(botID: currentBot.id)
             connectors = try BotConnectors.load(botID: currentBot.id)
@@ -947,7 +1114,7 @@ struct BotPanelSettingsView: View {
             let files = try BotFiles(botID: currentBot.id)
             memoryFilesCount = (try? files.memoryFileCount()) ?? 1
             skillFilesCount = (try? files.skillFileCount()) ?? 0
-            if let folder = session.folder,
+            if let folder = liveResolution.boundProjectRoot,
                let ws = try? Workspace(folder),
                let catalog = try? ProjectSkills.catalog(ws) {
                 projectSkillsCount = catalog.entries.count
@@ -1019,20 +1186,45 @@ struct BotPanelSettingsView: View {
         }
     }
 
+    private func applyWorkspaceSelection(_ target: BotWorkspaceTarget?) {
+        issue = ""
+        do {
+            if let target {
+                try session.bindBot(currentBot.id, to: target)
+            } else {
+                try session.unbindBot(currentBot.id)
+            }
+            reload()
+        } catch {
+            issue = error.localizedDescription
+        }
+    }
+
+    private func rebindReplacedWorkspace() {
+        issue = ""
+        do {
+            try session.rebindReplacedBot(currentBot.id)
+            reload()
+        } catch {
+            issue = error.localizedDescription
+        }
+    }
+
     private func configurePatrol(expression: String, frequency: BotSchedule.Frequency, hour: Int = 9) {
-        guard let folder = session.folder, let endpoint = try? session.connection().endpoint else {
-            issue = "配置定时巡视需要先选择项目并保存 HTTPS 模型接口"
+        let live = session.resolveBotWorkspace(for: currentBot.id)
+        guard let scopeID = live.scopeProjectID, let endpoint = try? session.connection().endpoint else {
+            issue = live.issueMessage ?? "配置定时巡视需要先保存 HTTPS 模型接口并确保工作空间可用"
             return
         }
         issue = ""
         do {
             var schedule = patrolSchedule ?? BotSchedule(
                 botID: currentBot.id,
-                project: folder.lastPathComponent,
+                project: scopeID,
                 endpoint: endpoint.absoluteString
             )
             schedule.title = "定期巡视"
-            schedule.prompt = "巡视当前项目与待办事项，检查未处理改动、阻塞项与风险，简明汇报需要注意的内容。"
+            schedule.prompt = "巡视当前工作空间与待办事项，检查未处理改动、阻塞项与风险，简明汇报需要注意的内容。"
             schedule.frequency = frequency
             schedule.expression = expression
             schedule.hour = hour
@@ -1047,11 +1239,15 @@ struct BotPanelSettingsView: View {
     }
 
     private func triggerPatrolNow() {
-        guard !session.busy, currentBot.enabled, session.folder != nil else { return }
+        let live = session.resolveBotWorkspace(for: currentBot.id)
+        guard !session.busy, currentBot.enabled, live.isHealthy else {
+            issue = live.issueMessage ?? "当前工作空间不可用"
+            return
+        }
         updatePrefs { $0.lastPatrolAt = Date() }
         do {
             try session.openBot(currentBot, chatID: nil)
-            session.draft = "请执行一次项目巡视：检查近期改动、待办事项与阻塞风险，并简要汇报。"
+            session.draft = "请执行一次巡视：检查近期改动、待办事项与阻塞风险，并简要汇报。"
             onBack()
         } catch {
             issue = error.localizedDescription

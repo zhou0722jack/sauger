@@ -52,16 +52,18 @@ struct BotRun: Codable, Identifiable, Equatable, Sendable {
     let id: String
     let botID: String
     let objective: String
+    let scopeProject: String?
     let created: Date
     fileprivate(set) var updated: Date
     private(set) var jobs = [BotJob]()
     private(set) var dispatches = [BotDispatch]()
     var gates: [BotGate]?
 
-    init(botID: String, objective: String) {
+    init(botID: String, objective: String, scopeProject: String? = nil) {
         id = UUID().uuidString
         self.botID = botID
         self.objective = objective.trimmingCharacters(in:.whitespacesAndNewlines)
+        self.scopeProject = scopeProject
         created = Date()
         updated = created
     }
@@ -296,8 +298,8 @@ struct BotRuns: Sendable {
     }
 
     @discardableResult
-    func create(botID: String, objective: String) throws -> BotRun {
-        try create(BotRun(botID:botID,objective:objective))
+    func create(botID: String, objective: String, scopeProject: String? = nil) throws -> BotRun {
+        try create(BotRun(botID:botID,objective:objective,scopeProject:scopeProject))
     }
 
     @discardableResult

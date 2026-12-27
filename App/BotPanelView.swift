@@ -43,11 +43,22 @@ struct BotPanelView: View {
     @State private var homeChat: Conversation?
     @State private var taskChats = [Conversation]()
     @State private var chatPreviews = [String: String]()
+    @State private var legacyBuckets = [BotChats.LegacyBucket]()
+    @State private var showLegacySection = false
+    @State private var inspectingLegacy: LegacySelection?
     @State private var workers = [BotWorker]()
+    @State private var inspectingWorker: BotWorker?
     @State private var chatsSearch = ""
     @State private var showingNewTaskChat = false
     @State private var newTaskChatTitle = ""
     @State private var showingWorkersHub = false
+
+    private struct LegacySelection: Identifiable {
+        let bucket: BotChats.LegacyBucket
+        let conversation: Conversation
+        let isHome: Bool
+        var id: String { bucket.id + ":" + conversation.id }
+    }
 
     // Files tab state (strictly confined to this Bot's BotFiles workspace)
     @State private var filesSubpath = "."
@@ -200,10 +211,33 @@ struct BotPanelView: View {
             .tint(Color(white: 0.09))
             .preferredColorScheme(.light)
         }
+        .sheet(item: $inspectingWorker, onDismiss: reloadChats) { worker in
+            NavigationStack {
+                WorkerConversation(worker: worker, session: session) {
+                    inspectingWorker = nil
+                    if compact { onClose() }
+                }
+                .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { inspectingWorker = nil } } }
+            }
+            .tint(Color(white: 0.09))
+            .preferredColorScheme(.light)
+        }
         .sheet(item: $selectedItem, onDismiss: reloadItems) { item in
             BotPanelItemQuickSheet(bot: bot, item: item, session: session) {
                 selectedItem = nil
                 if compact { onClose() }
+            }
+        }
+        .sheet(item: $inspectingLegacy, onDismiss: reloadChats) { selection in
+            BotLegacyChatRecoverySheet(
+                bot: bot,
+                bucket: selection.bucket,
+                conversation: selection.conversation,
+                isHome: selection.isHome,
+                session: session
+            ) { migratedID in
+                reloadChats()
+                switchToChat(migratedID)
             }
         }
     }
@@ -284,13 +318,14 @@ struct BotPanelView: View {
             }
 
             VStack(spacing: 1) {
+                let res = session.resolveBotWorkspace(for: bot.id)
                 Text(verbatim: bot.name)
                     .font(.system(size: 15.5, weight: .semibold))
                     .foregroundStyle(Color.primary)
                     .lineLimit(1)
-                Text(verbatim: "\(effectiveModelShort) · \(BotDeviceInfo.currentName)")
+                Text(verbatim: "\(effectiveModelShort) · \(res.shortLocationBadge)")
                     .font(.system(size: 11.5))
-                    .foregroundStyle(muted)
+                    .foregroundStyle(res.isBrokenBinding ? Color.orange : muted)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
@@ -677,145 +712,239 @@ struct BotPanelView: View {
     }
 
     private var chatsTabBody: some View {
-        VStack(spacing: 0) {
+        let resolution = session.resolveBotWorkspace(for: bot.id)
+        let migratedIDs = BotWorkspace.migratedLegacyChatIDs(botID: bot.id)
+        return VStack(spacing: 0) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    if session.folder == nil {
-                        SettingsNotice(tone: .info, text: "请先选择项目以查看和切换该 Bot 的本地会话记录。")
-                    } else {
+                    if resolution.isBrokenBinding {
+                        Button {
+                            settingsInitialSubpage = .workspace
+                            withAnimation(.easeInOut(duration: 0.16)) { showingSettings = true }
+                        } label: {
+                            SettingsNotice(tone: .warning, text: (resolution.issueMessage ?? "绑定目录不可用") + " 点此处理。")
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    HStack {
+                        Text("聊天  \(1 + taskChats.count)")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(muted)
+                        Spacer()
+                        Button {
+                            newTaskChatTitle = ""
+                            showingNewTaskChat = true
+                        } label: {
+                            Label("新聊天", systemImage: "plus")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.primary)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(session.busy)
+                        .accessibilityIdentifier("bot-panel-new-chat")
+                    }
+                    .padding(.horizontal, 4)
+
+                    let showHome = homeMatchesSearch
+                    if showHome || !filteredTaskChats.isEmpty {
+                        VStack(spacing: 0) {
+                            if showHome {
+                                let isHomeSelected = session.currentBot?.id == bot.id &&
+                                    (homeChat == nil || session.currentID == homeChat?.id)
+                                let homeBusy = isHomeSelected && session.busy
+                                let homeSubtitle: String = {
+                                    if homeBusy { return "正在回复..." }
+                                    if let id = homeChat?.id, let preview = chatPreviews[id], !preview.isEmpty {
+                                        return preview
+                                    }
+                                    return resolution.shortLocationBadge
+                                }()
+                                Button {
+                                    switchToChat(nil)
+                                } label: {
+                                    chatRowContent(
+                                        icon: "house",
+                                        title: "主聊天",
+                                        subtitle: homeSubtitle,
+                                        date: homeChat?.modified,
+                                        isActive: isHomeSelected,
+                                        isBusy: homeBusy
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(session.busy && !isHomeSelected)
+                                .accessibilityIdentifier("bot-panel-chat-home")
+                            }
+
+                            ForEach(Array(filteredTaskChats.enumerated()), id: \.element.id) { idx, chat in
+                                if showHome || idx > 0 { Divider().padding(.leading, 44).opacity(0.5) }
+                                let isSelected = session.currentBot?.id == bot.id && session.currentID == chat.id
+                                let isBusy = isSelected && session.busy
+                                let subtitle = isBusy ? "正在回复..." : (chatPreviews[chat.id] ?? "\(chat.count) 条记录")
+                                Button {
+                                    switchToChat(chat.id)
+                                } label: {
+                                    chatRowContent(
+                                        icon: chat.pinned ? "pin.fill" : "bubble.left",
+                                        title: chat.title,
+                                        subtitle: subtitle,
+                                        date: chat.modified,
+                                        isActive: isSelected,
+                                        isBusy: isBusy
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(session.busy && !isSelected)
+                                .accessibilityIdentifier("bot-panel-chat-" + chat.id)
+                            }
+                        }
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
+
+                    if !legacyBuckets.isEmpty {
+                        let totalLegacy = legacyBuckets.reduce(0) { $0 + $1.totalChats }
+                        VStack(alignment: .leading, spacing: 8) {
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.15)) { showLegacySection.toggle() }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "clock.arrow.circlepath")
+                                        .font(.caption)
+                                        .foregroundStyle(muted)
+                                    Text("历史项目会话（已保护）  \(totalLegacy)")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(muted)
+                                    Spacer()
+                                    Image(systemName: showLegacySection ? "chevron.down" : "chevron.right")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(muted)
+                                }
+                                .padding(.horizontal, 4)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("bot-panel-legacy-toggle")
+
+                            if showLegacySection {
+                                Text("旧版按项目保存的记录已隔离保留，不会自动混入跨项目上下文。点按可只读查看或显式无损迁移。")
+                                    .font(.caption2)
+                                    .foregroundStyle(muted)
+                                    .padding(.horizontal, 4)
+                                ForEach(legacyBuckets) { bucket in
+                                    VStack(alignment: .leading, spacing: 0) {
+                                        Text(verbatim: "\(bucket.project.isEmpty ? "旧项目" : bucket.project) · \(bucket.endpointHost)")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(muted)
+                                            .padding(.horizontal, 12)
+                                            .padding(.top, 9)
+                                            .padding(.bottom, 5)
+                                        let rows: [(conv: Conversation, isHome: Bool)] =
+                                            (bucket.home.map { [($0, true)] } ?? []) + bucket.tasks.map { ($0, false) }
+                                        ForEach(Array(rows.enumerated()), id: \.element.conv.id) { idx, entry in
+                                            if idx > 0 { Divider().padding(.leading, 40).opacity(0.45) }
+                                            Button {
+                                                inspectingLegacy = LegacySelection(
+                                                    bucket: bucket,
+                                                    conversation: entry.conv,
+                                                    isHome: entry.isHome
+                                                )
+                                            } label: {
+                                                HStack(spacing: 10) {
+                                                    Image(systemName: entry.isHome ? "house" : "bubble.left")
+                                                        .font(.caption)
+                                                        .foregroundStyle(muted)
+                                                        .frame(width: 20)
+                                                    VStack(alignment: .leading, spacing: 1) {
+                                                        Text(verbatim: entry.isHome ? "原主会话" : entry.conv.title)
+                                                            .font(.subheadline)
+                                                            .foregroundStyle(Color.primary)
+                                                            .lineLimit(1)
+                                                        Text("\(entry.conv.count) 条记录" + (migratedIDs.contains(entry.conv.id) ? " · 已迁移副本" : ""))
+                                                            .font(.caption2)
+                                                            .foregroundStyle(muted)
+                                                    }
+                                                    Spacer()
+                                                    Image(systemName: "chevron.right")
+                                                        .font(.caption2)
+                                                        .foregroundStyle(muted)
+                                                }
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 9)
+                                                .contentShape(Rectangle())
+                                            }
+                                            .buttonStyle(.plain)
+                                            .accessibilityIdentifier("bot-panel-legacy-" + entry.conv.id)
+                                        }
+                                    }
+                                    .background(Color.white, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                }
+                            }
+                        }
+                    }
+
+                    if !filteredWorkers.isEmpty {
                         HStack {
-                            Text("聊天  \(1 + taskChats.count)")
+                            Text("工作者  \(filteredWorkers.count)")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(muted)
                             Spacer()
-                            Button {
-                                newTaskChatTitle = ""
-                                showingNewTaskChat = true
-                            } label: {
-                                Label("新聊天", systemImage: "plus")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(Color.primary)
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(session.busy)
-                            .accessibilityIdentifier("bot-panel-new-chat")
+                            Button("全部") { showingWorkersHub = true }
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(Color.primary)
                         }
                         .padding(.horizontal, 4)
 
-                        let showHome = homeMatchesSearch
-                        if showHome || !filteredTaskChats.isEmpty {
-                            VStack(spacing: 0) {
-                                if showHome {
-                                    let isHomeSelected = session.currentBot?.id == bot.id &&
-                                        (homeChat == nil || session.currentID == homeChat?.id)
-                                    let homeBusy = isHomeSelected && session.busy
-                                    let homeSubtitle: String = {
-                                        if homeBusy { return "正在回复..." }
-                                        if let id = homeChat?.id, let preview = chatPreviews[id], !preview.isEmpty {
-                                            return preview
-                                        }
-                                        return "主聊天"
-                                    }()
-                                    Button {
-                                        switchToChat(nil)
-                                    } label: {
-                                        chatRowContent(
-                                            icon: "house",
-                                            title: "主聊天",
-                                            subtitle: homeSubtitle,
-                                            date: homeChat?.modified,
-                                            isActive: isHomeSelected,
-                                            isBusy: homeBusy
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(session.busy && !isHomeSelected)
-                                    .accessibilityIdentifier("bot-panel-chat-home")
-                                }
-
-                                ForEach(Array(filteredTaskChats.enumerated()), id: \.element.id) { idx, chat in
-                                    if showHome || idx > 0 { Divider().padding(.leading, 44).opacity(0.5) }
-                                    let isSelected = session.currentBot?.id == bot.id && session.currentID == chat.id
-                                    let isBusy = isSelected && session.busy
-                                    let subtitle = isBusy ? "正在回复..." : (chatPreviews[chat.id] ?? "\(chat.count) 条记录")
-                                    Button {
-                                        switchToChat(chat.id)
-                                    } label: {
-                                        chatRowContent(
-                                            icon: chat.pinned ? "pin.fill" : "bubble.left",
-                                            title: chat.title,
-                                            subtitle: subtitle,
-                                            date: chat.modified,
-                                            isActive: isSelected,
-                                            isBusy: isBusy
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-                                    .disabled(session.busy && !isSelected)
-                                    .accessibilityIdentifier("bot-panel-chat-" + chat.id)
-                                }
-                            }
-                            .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        }
-
-                        if !filteredWorkers.isEmpty {
-                            HStack {
-                                Text("工作者  \(filteredWorkers.count)")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(muted)
-                                Spacer()
-                                Button("全部") { showingWorkersHub = true }
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(Color.primary)
-                            }
-                            .padding(.horizontal, 4)
-
-                            VStack(spacing: 0) {
-                                ForEach(Array(filteredWorkers.prefix(15).enumerated()), id: \.element.id) { idx, worker in
-                                    Button { showingWorkersHub = true } label: {
-                                        HStack(spacing: 10) {
-                                            Image(systemName: "person.crop.circle")
-                                                .font(.system(size: 16))
-                                                .foregroundStyle(worker.status == .running ? .orange : muted)
-                                                .frame(width: 24)
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(verbatim: worker.taskName)
-                                                    .font(.system(size: 14.5, weight: .medium))
-                                                    .foregroundStyle(Color.primary)
-                                                    .lineLimit(1)
-                                                Text(verbatim: "\(worker.status.title) · \(worker.model)")
-                                                    .font(.caption)
-                                                    .foregroundStyle(worker.status == .failed ? Color.red : muted)
-                                                    .lineLimit(1)
-                                            }
-                                            Spacer(minLength: 4)
-                                            Text(SidebarRelativeTime.format(worker.updated, relativeTo: relativeClock))
+                        VStack(spacing: 0) {
+                            ForEach(Array(filteredWorkers.prefix(15).enumerated()), id: \.element.id) { idx, worker in
+                                Button { inspectingWorker = worker } label: {
+                                    HStack(spacing: 10) {
+                                        Image(systemName: "person.crop.circle")
+                                            .font(.system(size: 16))
+                                            .foregroundStyle(worker.status == .running ? .orange : muted)
+                                            .frame(width: 24)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(verbatim: worker.taskName)
+                                                .font(.system(size: 14.5, weight: .medium))
+                                                .foregroundStyle(Color.primary)
+                                                .lineLimit(1)
+                                            let acTag = worker.autoCommit?.state == .committed
+                                                ? " · 已提交 \(worker.autoCommit?.shortCommitSHA ?? "")"
+                                                : (worker.autoCommit?.isCountdownActive == true
+                                                    ? " · \(worker.autoCommit?.remainingSeconds(at: relativeClock) ?? 0)s 自动提交"
+                                                    : (worker.autoCommit?.state == .retained ? " · 已保留现场" : ""))
+                                            Text(verbatim: "\(worker.status.title) · \(worker.model)\(acTag)")
                                                 .font(.caption)
-                                                .foregroundStyle(muted)
-                                            Image(systemName: "chevron.right")
-                                                .font(.caption2.weight(.semibold))
-                                                .foregroundStyle(muted.opacity(0.65))
+                                                .foregroundStyle(worker.status == .failed ? Color.red : (worker.autoCommit?.state == .retained ? Color.orange : muted))
+                                                .lineLimit(1)
                                         }
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 10)
-                                        .contentShape(Rectangle())
+                                        Spacer(minLength: 4)
+                                        Text(SidebarRelativeTime.format(worker.updated, relativeTo: relativeClock))
+                                            .font(.caption)
+                                            .foregroundStyle(muted)
+                                        Image(systemName: "chevron.right")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(muted.opacity(0.65))
                                     }
-                                    .buttonStyle(.plain)
-                                    if idx < min(filteredWorkers.count, 15) - 1 {
-                                        Divider().padding(.leading, 48).opacity(0.5)
-                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                if idx < min(filteredWorkers.count, 15) - 1 {
+                                    Divider().padding(.leading, 48).opacity(0.5)
                                 }
                             }
-                            .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                         }
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    }
 
-                        if !showHome && filteredTaskChats.isEmpty && filteredWorkers.isEmpty {
-                            Text("没有匹配的聊天或工作者")
-                                .font(.subheadline)
-                                .foregroundStyle(muted)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 28)
-                        }
+                    if !showHome && filteredTaskChats.isEmpty && filteredWorkers.isEmpty {
+                        Text("没有匹配的聊天或工作者")
+                            .font(.subheadline)
+                            .foregroundStyle(muted)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 28)
                     }
                 }
                 .padding(.horizontal, 14)
@@ -1067,13 +1196,16 @@ struct BotPanelView: View {
         homeChat = nil
         taskChats = []
         chatPreviews = [:]
+        legacyBuckets = []
         workers = []
         do {
-            let owner = BotWorkers(botID: bot.id, project: session.folder?.lastPathComponent ?? "", endpoint: session.endpoint)
+            let scopeID = session.botWorkspaceScopeID(for: bot.id) ?? ""
+            let owner = BotWorkers(botID: bot.id, project: scopeID, endpoint: session.endpoint)
             workers = (try? owner.list(allScopes: true)) ?? []
-            guard session.folder != nil, let db = session.botJournal else { return }
-            homeChat = try BotChats.home(db, base: session.baseScope, botID: bot.id)
-            taskChats = try db.list(scope: BotChats.scope(base: session.baseScope, botID: bot.id))
+            guard let db = session.botJournal else { return }
+            homeChat = try BotChats.home(db, botID: bot.id)
+            taskChats = try db.list(scope: BotChats.workspaceTaskScope(botID: bot.id))
+            legacyBuckets = (try? BotChats.legacyBuckets(db, botID: bot.id)) ?? []
             var previews = [String: String]()
             for chat in ([homeChat].compactMap { $0 } + taskChats) {
                 if let entry = try? db.latestEntryPreview(conversationID: chat.id) {
@@ -1111,11 +1243,12 @@ struct BotPanelView: View {
     }
 
     private func startNewAutomation() {
-        guard let folder = session.folder, let endpoint = try? session.connection().endpoint else {
-            issue = "请先选择项目并在设置中保存 HTTPS 模型接口"
+        let resolution = session.resolveBotWorkspace(for: bot.id)
+        guard let scopeID = resolution.scopeProjectID, let endpoint = try? session.connection().endpoint else {
+            issue = resolution.issueMessage ?? "请先在设置中保存 HTTPS 模型接口并确保该 Bot 工作空间可用"
             return
         }
-        scheduleDraft = BotSchedule(botID: bot.id, project: folder.lastPathComponent, endpoint: endpoint.absoluteString)
+        scheduleDraft = BotSchedule(botID: bot.id, project: scopeID, endpoint: endpoint.absoluteString)
     }
 
     private func switchToChat(_ chatID: String?) {
@@ -1128,9 +1261,9 @@ struct BotPanelView: View {
     }
 
     private func createTaskChat() {
-        guard !session.busy, let db = session.botJournal, session.folder != nil else { return }
+        guard !session.busy, let db = session.botJournal else { return }
         do {
-            let id = try BotChats.create(db, base: session.baseScope, botID: bot.id, title: newTaskChatTitle)
+            let id = try BotChats.create(db, botID: bot.id, title: newTaskChatTitle)
             try session.openBot(bot, chatID: id)
             reloadChats()
             if compact { onClose() }
@@ -1372,7 +1505,7 @@ private struct BotPanelItemQuickSheet: View {
                             Text(status.title).tag(status)
                         }
                     }
-                    if bot.enabled && session.folder != nil {
+                    if bot.enabled {
                         Button("在聊天中处理") {
                             do {
                                 if let linked = item.linkedChatID {

@@ -12,7 +12,7 @@ enum RepositoryReport {
     private static let readOnlyOps: Set<String> = [
         "status", "panel-status", "report", "branch", "current", "head-oid",
         "state", "branches", "log", "diff", "diff-stat", "cached", "cached-stat",
-        "conflicts", "stash-list"
+        "conflicts", "stash-list", "verify-commit"
     ]
 
     static func action(_ root: URL, _ op: String, _ arg: String = "", author: GitAuthor = GitAuthor()) throws -> String {

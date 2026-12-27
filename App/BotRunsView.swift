@@ -43,7 +43,8 @@ struct BotRunsView: View {
             Button("取消",role:.cancel) {}
             Button("创建") {
                 do {
-                    _ = try BotRuns().create(botID:bot.id,objective:objective)
+                    let scope = session.botWorkspaceScopeID(for: bot.id)
+                    _ = try BotRuns().create(botID:bot.id,objective:objective,scopeProject:scope)
                     refresh()
                 } catch { issue = error.localizedDescription }
             }.disabled(objective.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty || session.busy)
@@ -90,6 +91,10 @@ private struct RunDetailPage: View {
         List {
             Section {
                 Text(verbatim:run.objective).font(.headline)
+                if let scope = run.scopeProject {
+                    LabeledContent("原任务范围", value: BotWorkspace.isStandaloneScopeID(scope) ? "Bot 独立工作空间" : scope)
+                        .font(.caption)
+                }
                 RunSummary(run:run)
                 if !issue.isEmpty { Text(issue).foregroundStyle(.red) }
                 Button("添加任务",systemImage:"plus") { adding = true }

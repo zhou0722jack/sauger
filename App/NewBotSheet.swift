@@ -15,9 +15,11 @@ struct NewBotSheet: View {
     @State private var avatarColor: String? = BotAvatar.defaultColorHex
     @State private var model = ""
     @State private var effort: ReasoningEffort = .automatic
+    @State private var selectedWorkspaceTarget: BotWorkspaceTarget? = nil
     @State private var appliedTemplate: BotTemplates.Template?
     @State private var showAvatarPicker = false
     @State private var showModelPicker = false
+    @State private var showWorkspacePicker = false
     @State private var showTemplates = false
     @State private var issue = ""
 
@@ -78,6 +80,17 @@ struct NewBotSheet: View {
                 isAnthropic: Connection.detect(session.endpoint) == .anthropic,
                 currentDefaultModel: session.model
             )
+            .presentationDetents([.medium, .large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showWorkspacePicker) {
+            BotWorkspacePickerSheet(
+                session: session,
+                selectedFolderID: selectedWorkspaceTarget?.folderID,
+                brokenResolution: nil
+            ) { target in
+                selectedWorkspaceTarget = target
+            }
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
         }
@@ -215,6 +228,37 @@ struct NewBotSheet: View {
             }
             .buttonStyle(.plain)
             .accessibilityIdentifier("new-bot-agent")
+
+            Divider().padding(.leading, 16).opacity(0.6)
+
+            Button {
+                showWorkspacePicker = true
+            } label: {
+                HStack(spacing: 10) {
+                    Text("绑定项目")
+                        .font(.system(size: 15.5, weight: .medium))
+                        .foregroundStyle(Color.primary)
+                    Spacer(minLength: 8)
+                    HStack(spacing: 6) {
+                        Image(systemName: selectedWorkspaceTarget == nil ? "tray.full" : (selectedWorkspaceTarget?.isMainWorktree == false ? "arrow.triangle.branch" : "folder"))
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(muted)
+                        Text(verbatim: selectedWorkspaceTarget?.displayLocation ?? "不绑定（独立空间）")
+                            .font(.system(size: 15))
+                            .foregroundStyle(Color(white: 0.25))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(muted)
+                    }
+                }
+                .padding(.horizontal, 16)
+                .frame(minHeight: 50)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityIdentifier("new-bot-workspace")
         }
         .background(Color.white, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
     }
@@ -309,6 +353,14 @@ struct NewBotSheet: View {
                 let checked = try draft.validated(among: existing)
                 try store.upsert(checked)
                 return checked
+            }
+            if let target = selectedWorkspaceTarget {
+                do {
+                    try session.bindBot(created.id, to: target)
+                } catch {
+                    try? store.deleteBot(created.id)
+                    throw error
+                }
             }
             session.refreshBots()
             dismiss()

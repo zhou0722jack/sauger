@@ -6,18 +6,19 @@ struct TurnUndo: Sendable {
     let snapshot: TurnSnapshot
     let root: URL
     let conversation: String
+    let mode: Workspace.Mode
     private let directory: URL?
 
-    static func latest(root: URL, conversation: String, directory: URL? = nil) throws -> TurnUndo? {
+    static func latest(root: URL, conversation: String, mode: Workspace.Mode = .project, directory: URL? = nil) throws -> TurnUndo? {
         guard let snapshot = try TurnSnapshot.latest(root: root, conversation: conversation, directory: directory)
         else { return nil }
-        return TurnUndo(snapshot: snapshot, root: root, conversation: conversation, directory: directory)
+        return TurnUndo(snapshot: snapshot, root: root, conversation: conversation, mode: mode, directory: directory)
     }
 
     private func workspace() throws -> Workspace {
         guard try FileManager.default.attributesOfItem(atPath: root.path)[.type] as? FileAttributeType == .typeDirectory
         else { throw Failure("项目目录已改变，请重新打开项目。") }
-        return try Workspace(root)
+        return try Workspace(root, mode: mode)
     }
 
     private func verify(_ url: URL, data: Data?, mode: Int?, path: String) throws {

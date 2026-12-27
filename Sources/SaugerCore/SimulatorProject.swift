@@ -1,0 +1,369 @@
+import Foundation
+
+/// High-level project target kind discovered inside the active workspace or worktree.
+enum SimulatorTargetKind: String, Equatable, Sendable {
+    case swiftUIApp
+    case swiftUIView
+    case uikitApp
+    case nativeNonUI
+
+    var displayTitle: String {
+        switch self {
+        case .swiftUIApp: return "SwiftUI 应用"
+        case .swiftUIView: return "SwiftUI 视图"
+        case .uikitApp: return "UIKit 应用"
+        case .nativeNonUI: return "原生源码"
+        }
+    }
+
+    var badge: String {
+        switch self {
+        case .swiftUIApp: return "SwiftUI"
+        case .swiftUIView: return "SwiftUI View"
+        case .uikitApp: return "UIKit"
+        case .nativeNonUI: return "C/ObjC/C++"
+        }
+    }
+
+    var supportsInteractivePreview: Bool {
+        switch self {
+        case .swiftUIApp, .swiftUIView, .uikitApp: return true
+        case .nativeNonUI: return false
+        }
+    }
+
+    fileprivate var sortPriority: Int {
+        switch self {
+        case .swiftUIApp: return 0
+        case .uikitApp: return 1
+        case .swiftUIView: return 2
+        case .nativeNonUI: return 3
+        }
+    }
+}
+
+/// Discovered entry point inside the active project / worktree / Bot workspace.
+/// Scanning is strictly read-only and never auto-executes any source file.
+struct SimulatorEntry: Identifiable, Equatable, Sendable {
+    let id: String
+    let displayName: String
+    let folderPath: String
+    let entryFile: String
+    let rootTypeName: String?
+    let kind: SimulatorTargetKind
+    let sourceFiles: [String]
+    let hasInfoPlist: Bool
+
+    var supportsInteractivePreview: Bool {
+        kind.supportsInteractivePreview
+    }
+
+    var subtitle: String {
+        let location = folderPath == "." ? "根目录" : folderPath
+        if let rootTypeName, !rootTypeName.isEmpty {
+            return "\(kind.badge) · \(rootTypeName) · \(location)"
+        }
+        return "\(kind.badge) · \(location)"
+    }
+}
+
+/// Read-only workspace scanner that locates SwiftUI / UIKit interactive preview entries
+/// and native build targets strictly within `Workspace`'s confinement and Bot isolation rules.
+enum SimulatorScanner {
+    private static let ignoredDirectories: Set<String> = [
+        "Resources", "Config", "Frameworks", "DerivedData", "Pods", "build", "dist",
+        "Tests", "UITests", "Engine", "xtool", "docs", "ci", "node_modules", "__pycache__", "venv"
+    ]
+    private static let ignoredDirectoryExtensions: Set<String> = [
+        "app", "sdk", "framework", "xcframework", "bundle", "xcodeproj", "xcworkspace", "xcassets"
+    ]
+    private static let sourceExtensions: Set<String> = ["swift", "c", "m", "cpp", "cc", "cxx", "mm"]
+
+    static func scan(workspace: Workspace) throws -> [SimulatorEntry] {
+        var folderFiles = [String: [String]]()
+        var folderHasPlist = Set<String>()
+        var pending = ["."]
+        var visited = 0
+
+        while let dir = pending.popLast() {
+            try Task.checkCancellation()
+            let items: [String]
+            do {
+                items = try workspace.list(dir)
+            } catch {
+                continue
+            }
+            for key in items {
+                visited += 1
+                if visited > 6000 { break }
+                guard let last = key.split(separator: "/").last else { continue }
+                let name = String(last)
+                if name.hasPrefix(".") || name.hasPrefix("NativeBuild-") { continue }
+                let ext = (name as NSString).pathExtension.lowercased()
+                if key.hasSuffix("/") {
+                    if !ignoredDirectories.contains(name) && !ignoredDirectoryExtensions.contains(ext) {
+                        pending.append(String(key.dropLast()))
+                    }
+                    continue
+                }
+                if name == "Info.plist" {
+                    folderHasPlist.insert(dir)
+                    continue
+                }
+                if sourceExtensions.contains(ext) {
+                    folderFiles[dir, default: []].append(key)
+                }
+            }
+            if visited > 6000 { break }
+        }
+
+        var entries = [SimulatorEntry]()
+        for (folder, rawFiles) in folderFiles {
+            try Task.checkCancellation()
+            let files = rawFiles.sorted()
+            let swiftFiles = files.filter { $0.lowercased().hasSuffix(".swift") }
+            let hasPlist = folderHasPlist.contains(folder)
+
+            if !swiftFiles.isEmpty {
+                var discoveredForFolder = [SimulatorEntry]()
+                var foundAppEntry: (file: String, typeName: String)?
+                var foundUIKitEntry: (file: String, typeName: String)?
+                var foundViewEntry: (file: String, typeName: String)?
+
+                for file in swiftFiles.prefix(16) {
+                    guard let content = try? workspace.read(file) else { continue }
+                    if foundAppEntry == nil, let appType = detectSwiftUIApp(in: content) {
+                        foundAppEntry = (file, appType)
+                    }
+                    if foundUIKitEntry == nil, let vcType = detectUIKitEntry(in: content) {
+                        foundUIKitEntry = (file, vcType)
+                    }
+                    if foundViewEntry == nil, let viewType = detectSwiftUIView(in: content) {
+                        foundViewEntry = (file, viewType)
+                    }
+                }
+
+                if let app = foundAppEntry {
+                    discoveredForFolder.append(SimulatorEntry(
+                        id: "\(folder)::\(app.file)::swiftui-app",
+                        displayName: entryDisplayName(folder: folder, fallback: app.typeName),
+                        folderPath: folder,
+                        entryFile: app.file,
+                        rootTypeName: app.typeName,
+                        kind: .swiftUIApp,
+                        sourceFiles: files,
+                        hasInfoPlist: hasPlist
+                    ))
+                }
+                if let vc = foundUIKitEntry {
+                    discoveredForFolder.append(SimulatorEntry(
+                        id: "\(folder)::\(vc.file)::uikit-app",
+                        displayName: entryDisplayName(folder: folder, fallback: vc.typeName),
+                        folderPath: folder,
+                        entryFile: vc.file,
+                        rootTypeName: vc.typeName,
+                        kind: .uikitApp,
+                        sourceFiles: files,
+                        hasInfoPlist: hasPlist
+                    ))
+                }
+                if foundAppEntry == nil && foundUIKitEntry == nil, let view = foundViewEntry {
+                    discoveredForFolder.append(SimulatorEntry(
+                        id: "\(folder)::\(view.file)::swiftui-view",
+                        displayName: entryDisplayName(folder: folder, fallback: view.typeName),
+                        folderPath: folder,
+                        entryFile: view.file,
+                        rootTypeName: view.typeName,
+                        kind: .swiftUIView,
+                        sourceFiles: files,
+                        hasInfoPlist: hasPlist
+                    ))
+                }
+                entries.append(contentsOf: discoveredForFolder)
+            } else if !files.isEmpty {
+                let firstFile = files[0]
+                entries.append(SimulatorEntry(
+                    id: "\(folder)::\(firstFile)::native",
+                    displayName: entryDisplayName(folder: folder, fallback: (firstFile as NSString).lastPathComponent),
+                    folderPath: folder,
+                    entryFile: firstFile,
+                    rootTypeName: nil,
+                    kind: .nativeNonUI,
+                    sourceFiles: files,
+                    hasInfoPlist: hasPlist
+                ))
+            }
+        }
+
+        return entries.sorted { lhs, rhs in
+            if lhs.kind.sortPriority != rhs.kind.sortPriority {
+                return lhs.kind.sortPriority < rhs.kind.sortPriority
+            }
+            let lhsIsRoot = lhs.folderPath == "."
+            let rhsIsRoot = rhs.folderPath == "."
+            if lhsIsRoot != rhsIsRoot {
+                return lhsIsRoot
+            }
+            return lhs.folderPath.localizedStandardCompare(rhs.folderPath) == .orderedAscending
+        }
+    }
+
+    private static func entryDisplayName(folder: String, fallback: String) -> String {
+        if folder == "." { return fallback }
+        return (folder as NSString).lastPathComponent
+    }
+
+    private static func stripCommentsLight(_ text: String) -> String {
+        var out = ""
+        let chars = Array(text)
+        var i = 0
+        var inString = false
+        while i < chars.count {
+            let c = chars[i]
+            if inString {
+                out.append(c)
+                if c == "\\" && i + 1 < chars.count {
+                    i += 1
+                    out.append(chars[i])
+                } else if c == "\"" {
+                    inString = false
+                }
+                i += 1
+                continue
+            }
+            if c == "\"" {
+                inString = true
+                out.append(c)
+                i += 1
+            } else if c == "/" && i + 1 < chars.count && chars[i + 1] == "/" {
+                while i < chars.count && chars[i] != "\n" { i += 1 }
+            } else if c == "/" && i + 1 < chars.count && chars[i + 1] == "*" {
+                i += 2
+                var depth = 1
+                while i < chars.count && depth > 0 {
+                    if chars[i] == "/" && i + 1 < chars.count && chars[i + 1] == "*" {
+                        depth += 1; i += 2
+                    } else if chars[i] == "*" && i + 1 < chars.count && chars[i + 1] == "/" {
+                        depth -= 1; i += 2
+                    } else {
+                        if chars[i] == "\n" { out.append("\n") }
+                        i += 1
+                    }
+                }
+            } else {
+                out.append(c)
+                i += 1
+            }
+        }
+        return out
+    }
+
+    static func detectSwiftUIApp(in source: String) -> String? {
+        let clean = stripCommentsLight(source)
+        guard clean.contains("SwiftUI") || clean.contains(": App") else { return nil }
+        let pattern = #"(?:@main\s+)?(?:public\s+|internal\s+|private\s+|final\s+)*struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^{]*\bApp\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: clean, range: NSRange(location: 0, length: (clean as NSString).length)),
+              match.range(at: 1).location != NSNotFound else {
+            return nil
+        }
+        return (clean as NSString).substring(with: match.range(at: 1))
+    }
+
+    static func detectSwiftUIView(in source: String) -> String? {
+        let clean = stripCommentsLight(source)
+        guard clean.contains("SwiftUI") || clean.contains("some View") else { return nil }
+        let pattern = #"(?:public\s+|internal\s+|private\s+)*struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^{]*\bView\b"#
+        guard let regex = try? NSRegularExpression(pattern: pattern),
+              let match = regex.firstMatch(in: clean, range: NSRange(location: 0, length: (clean as NSString).length)),
+              match.range(at: 1).location != NSNotFound else {
+            return nil
+        }
+        return (clean as NSString).substring(with: match.range(at: 1))
+    }
+
+    static func detectUIKitEntry(in source: String) -> String? {
+        let clean = stripCommentsLight(source)
+        guard clean.contains("UIKit") || clean.contains("UIViewController") else { return nil }
+        let vcPattern = #"(?:public\s+|internal\s+|private\s+|final\s+|open\s+)*class\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^{]*\bUIViewController\b"#
+        if let regex = try? NSRegularExpression(pattern: vcPattern),
+           let match = regex.firstMatch(in: clean, range: NSRange(location: 0, length: (clean as NSString).length)),
+           match.range(at: 1).location != NSNotFound {
+            return (clean as NSString).substring(with: match.range(at: 1))
+        }
+        return nil
+    }
+}
+
+/// Real environment and capability inspection shown in the Simulator's Environment tab.
+/// Strictly distinguishes:
+/// 1. Interactive Preview (runs in-app via public SwiftUI / UIKit APIs for supported user code)
+/// 2. Native Typecheck & Unsigned IPA Export (CoreCompiler + MDK + iPhoneOS 26.5 SDK)
+/// 3. In-app execution of newly compiled arbitrary native Mach-O binaries (blocked by iOS AMFI/Sandbox)
+struct SimulatorCapabilityReport: Equatable, Sendable {
+    let interactivePreviewSupported: Bool
+    let interactivePreviewScope: String
+    let nativeCompilerLinked: Bool
+    let nativeCompilerSummary: String
+    let sdkState: NativeSDKManager.State
+    let signingStatus: SigningCertificateStatus
+    let inAppNativeBinaryRunAllowed: Bool
+    let inAppNativeBinaryBoundary: String
+    let nyxianPathComparison: String
+    let checkedAt: Date
+
+    var isSDKReadyForSwift: Bool {
+        if case .installed(let info) = sdkState {
+            return info.compatibility.isCompatible
+        }
+        return false
+    }
+
+    var canNativeCheckSwift: Bool {
+        nativeCompilerLinked && isSDKReadyForSwift
+    }
+
+    var canNativeCheckFreestandingClang: Bool {
+        nativeCompilerLinked
+    }
+
+    var sdkShortStatus: String {
+        switch sdkState {
+        case .installed(let info):
+            return info.compatibility.isCompatible
+                ? "已就绪 · iPhoneOS \(info.version)（\(info.swiftInterface)）"
+                : "不兼容 · iPhoneOS \(info.version)（\(info.compatibility.message)）"
+        case .invalid(let reason):
+            return "校验异常 · \(reason)"
+        case .missing:
+            return "未安装 Documents/iPhoneOS.sdk"
+        }
+    }
+
+    static func inspect(
+        sdkManager: NativeSDKManager = NativeSDKManager(),
+        certificateManager: SigningCertificateManager = .makeDefault(),
+        now: Date = Date()
+    ) -> SimulatorCapabilityReport {
+        #if SAUGER_NYXIAN
+        let compilerLinked = true
+        let compilerSummary = "已链接 CoreCompiler + MobileDevelopmentKit 0.11.4（LLVM-On-iOS Swift 6.3.3，支持 arm64 原生类型检查、链接与未签名 IPA 导出）"
+        #else
+        let compilerLinked = false
+        let compilerSummary = "当前默认包未链接内置原生编译器（交互预览仍可用；需使用 -Nyxian 构建包以启用原生 Swift/Clang 编译与打包）"
+        #endif
+
+        return SimulatorCapabilityReport(
+            interactivePreviewSupported: true,
+            interactivePreviewScope: "支持工作区内 SwiftUI（App / View / @State / @Binding / 常用容器、按钮、输入、开关、滑块、步进器、选择器、列表、导航与标签页）与 UIKit（UIViewController / UILabel / UIButton / UITextField / UISwitch / UISlider / UIStepper / UISegmentedControl / UIStackView / #selector 动作）的沙盒交互预览；遇不支持语法或系统框架会显式报错或提示，不伪造成功。",
+            nativeCompilerLinked: compilerLinked,
+            nativeCompilerSummary: compilerSummary,
+            sdkState: sdkManager.inspectInstalled(),
+            signingStatus: certificateManager.inspect(now: now),
+            inAppNativeBinaryRunAllowed: false,
+            inAppNativeBinaryBoundary: "本机开发签名与原生应用启动已解耦：Sauger 可使用系统钥匙串 SecIdentity / SecKeyCreateSignature 在纯本机完成 Sauger 自产包的开发签名与独立验签（不导出私钥）；但受 iOS / iPadOS 无纯离线本地安装公开 API、AMFI 沙盒保护与 ExtensionKit 仅支持静态预签名 .appex 限制，无法在应用内直接启动新编译或刚签名的原生 Mach-O App。Sauger 绝不绕过系统保护，也不将交互预览、预检、已签/未签 IPA 导出或外部跳转算作已启动。",
+            nyxianPathComparison: "Nyxian 0.11.4 的 NXBuilder 区分两条路径：export 路径在设备本机编译并打包未签名 IPA（对应 Sauger 的 NativePlan / NativeBuild / NativePackage，现已进一步扩展支持纯本机钥匙串开发签名导出与独立验签）；run 路径依赖 AGPL-3.0-or-later 许可的 LiveContainer / ZSign（依赖 OpenSSL 读取原始 P12 私钥）与 LiveProcess 扩展（声明 com.apple.ar.viewer 与私有 XPCService 键，通过 MH_EXECUTE 改写为 MH_DYLIB、FoundationPrivate.h、litehook、dyld 内部配置指针改写与 TPRO 内存补丁执行）。Sauger 不引入 AGPL/EPSL 或无许可依赖、不导出私钥，将「交互预览」「原生编译」「手动未签名导出」「本机开发签名导出与验签」「本机启动平台阻塞」明确分离。",
+            checkedAt: now
+        )
+    }
+}

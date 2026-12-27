@@ -10,8 +10,11 @@ struct ChatHeader: View {
     let toggleTray: () -> Void
     var botPanelVisible: Bool = false
     var toggleBotPanel: () -> Void = {}
+    var terminalVisible: Bool = false
+    var openTerminal: () -> Void = {}
+    var simulatorVisible: Bool = false
+    var openSimulator: () -> Void = {}
     @State private var panel = false
-    @State private var terminal = false
     @State private var showPalette = false
     @State private var pendingPalette: PendingPaletteAction?
     @State private var paletteTask: Task<Void, Never>?
@@ -22,11 +25,15 @@ struct ChatHeader: View {
     }
 
     private var canOpenSplitChat: Bool {
-        app.folder != nil && app.currentID != nil && !app.busy && app.splitSession == nil
+        app.currentBot == nil && app.folder != nil && app.currentID != nil && !app.busy && app.splitSession == nil
     }
 
     private var canOpenTerminal: Bool {
-        !app.busy && app.folder != nil
+        app.canOpenSplitTerminal
+    }
+
+    private var canOpenSimulator: Bool {
+        app.canOpenSimulator
     }
 
     private var canOpenBrowser: Bool {
@@ -74,8 +81,10 @@ struct ChatHeader: View {
                             Text(app.isCurrentBotHomeChat() ? "主聊天" : app.currentTitle)
                                 .fontWeight(.semibold)
                         }.font(.system(size:15)).lineLimit(1)
-                        Text(verbatim:"\(bot.name) · \(app.busy ? "工作中" : (bot.enabled ? "空闲" : "已暂停"))")
-                            .font(.system(size:12)).foregroundStyle(muted).lineLimit(1)
+                        Text(verbatim:"\(bot.name) · \(app.botHeaderLocationBadge) · \(app.busy ? "工作中" : (bot.enabled ? "空闲" : "已暂停"))")
+                            .font(.system(size:12))
+                            .foregroundStyle(app.botWorkspaceResolution?.isBrokenBinding == true ? Color.orange : muted)
+                            .lineLimit(1)
                     } else {
                         HStack(spacing:5) {
                             ModelEmblem().frame(width:15,height:15)
@@ -89,7 +98,6 @@ struct ChatHeader: View {
             }.padding(.horizontal,app.currentBot != nil ? 118 : 82).accessibilityLabel("协作与变更 · " + app.currentTitle)
         }.frame(height:48).padding(.horizontal,3).buttonStyle(.plain)
         .sheet(isPresented:$panel) { Inspector().presentationDragIndicator(.visible) }
-        .sheet(isPresented:$terminal) { if let f = app.folder { Console(folder:f,author:app.author) } }
         .onChange(of:showPalette) { _,shown in
             if !shown, pendingPalette != nil {
                 paletteTask?.cancel()
@@ -115,7 +123,7 @@ struct ChatHeader: View {
 
     private var actions: some View {
         Button {
-            guard !terminal, !panel, !app.showControls, !app.showBots else { return }
+            guard !panel, !app.showControls, !app.showBots else { return }
             paletteTask?.cancel()
             paletteTask = nil
             pendingPalette = nil
@@ -128,6 +136,7 @@ struct ChatHeader: View {
             ChatActionPalette(
                 canNewChat:canOpenSplitChat,
                 canOpenTerminal:canOpenTerminal,
+                canOpenSimulator:canOpenSimulator,
                 canOpenBrowser:canOpenBrowser
             ) { action, url in
                 pendingPalette = PendingPaletteAction(action:action,url:url)
@@ -159,10 +168,19 @@ struct ChatHeader: View {
             guard canOpenSplitChat else { return }
             app.openSplitChat()
         case .terminal:
-            guard canOpenTerminal, !terminal, !panel, !app.showControls, !app.showBots else { return }
-            terminal = true
+            guard !panel, !app.showControls, !app.showBots else { return }
+            openTerminal()
+        case .simulator:
+            guard !panel, !app.showControls, !app.showBots else { return }
+            openSimulator()
         case .browser:
             #if canImport(WebKit) && os(iOS)
+            if let term = app.splitTerminal, !term.isRunning {
+                app.closeSplitTerminal()
+            }
+            if let sim = app.splitSimulator, !sim.isBuilding {
+                app.closeSplitSimulator()
+            }
             let browser = app.openBrowser()
             if let url = next.url {
                 do { try browser.navigate(url) }
@@ -175,6 +193,7 @@ struct ChatHeader: View {
 
 struct Chat: View {
     @EnvironmentObject var app: Session
+    var openBotWorkspaceSettings: () -> Void = {}
     @State private var showingReports = false
     @State private var paneWidth: CGFloat = 0
     @StateObject private var voice = DictationInput()
@@ -235,7 +254,9 @@ struct Chat: View {
                     }.font(.caption).padding(.horizontal,compact ? 10 : 20)
                 }.buttonStyle(.plain)
             }
-            if !app.agentStates.isEmpty {
+            if !app.currentConversationSubagents.isEmpty {
+                SubagentRunningBar(compact: compact)
+            } else if !app.agentStates.isEmpty {
                 ScrollView(.horizontal,showsIndicators:false) {
                     HStack {
                         ForEach(app.agentStates.keys.sorted(),id:\.self) { name in
@@ -272,15 +293,17 @@ struct Chat: View {
     private var welcome: some View {
         VStack(alignment:.leading,spacing:14) {
             if let bot = app.currentBot {
+                let resolution = app.botWorkspaceResolution ?? app.resolveBotWorkspace(for: bot.id)
                 HStack(spacing:12) {
                     BotAvatarView(avatar:bot.avatar,colorHex:bot.avatarColor,size:52,circular:false)
                     VStack(alignment:.leading,spacing:3) {
                         Text(verbatim:bot.name)
                             .font(.system(size:compact ? 20 : 24,weight:.semibold))
                             .accessibilityIdentifier("bot-chat-welcome")
-                        Text(verbatim:app.folder?.lastPathComponent ?? "未选择项目")
+                        Text(verbatim:resolution.displayLocation)
                             .font(.caption)
-                            .foregroundStyle(muted)
+                            .foregroundStyle(resolution.isBrokenBinding ? Color.orange : muted)
+                            .lineLimit(2)
                     }
                 }
                 if !bot.purpose.isEmpty {
@@ -290,37 +313,36 @@ struct Chat: View {
                         .lineLimit(4)
                 }
                 if !bot.enabled {
-                    SettingsNotice(tone:.warning,text:"该 Bot 当前已暂停，可在右上角设置中重新启用。")
+                    SettingsNotice(tone:.warning,text:"该 Bot 当前已暂停，可在右侧栏设置中重新启用。")
                 }
-                if app.folder == nil {
+                if resolution.isBrokenBinding {
                     VStack(alignment:.leading,spacing:10) {
-                        Text("选择或新建一个工作项目后，即可开始与 \(bot.name) 对话。")
-                            .font(.subheadline)
-                            .foregroundStyle(muted)
+                        SettingsNotice(tone:.warning,text:resolution.issueMessage ?? "绑定目录状态异常，已阻止自动访问且未静默回落。")
                         HStack(spacing:10) {
-                            if !app.projects.isEmpty {
-                                Menu {
-                                    ForEach(app.projects) { project in
-                                        Button(project.id) {
-                                            do { try app.select(project.id,preservingBot:bot) }
-                                            catch { app.error = error.localizedDescription }
-                                        }
-                                    }
-                                } label: {
-                                    Label("选择项目",systemImage:"folder")
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(Color(white:0.1))
-                                .foregroundStyle(.white)
+                            Button("管理工作空间",systemImage:"folder.badge.gearshape") {
+                                openBotWorkspaceSettings()
                             }
-                            Button("前往项目管理",systemImage:"plus.square") { app.tab = 1 }
-                                .buttonStyle(.bordered)
+                            .buttonStyle(.borderedProminent)
+                            .tint(Color(white:0.1))
+                            .foregroundStyle(.white)
+                            .accessibilityIdentifier("bot-broken-binding-settings")
+
+                            Button("解除绑定") {
+                                do { try app.unbindBot(bot.id) }
+                                catch { app.error = error.localizedDescription }
+                            }
+                            .buttonStyle(.bordered)
+                            .disabled(app.busy)
+                            .accessibilityIdentifier("bot-broken-binding-unbind")
                         }
                     }
                     .padding(14)
                     .background(surface,in:RoundedRectangle(cornerRadius:14,style:.continuous))
                 } else if bot.enabled {
-                    ForEach(["梳理当前项目的关键模块与近期改动","检查尚未提交的变更并列出风险","协助拆解下一步任务计划"],id:\.self) { prompt in
+                    let prompts: [String] = resolution.isBoundHealthy
+                        ? ["梳理绑定项目的关键模块与近期改动","检查尚未提交的变更并列出风险","协助拆解下一步任务计划"]
+                        : ["在我的独立工作空间列出当前文件并整理目录","帮我起草一份计划并保存到工作空间文件","拆解下一步任务并记录到待办事项"]
+                    ForEach(prompts,id:\.self) { prompt in
                         Button {
                             app.draft = prompt
                             typing = true
@@ -332,6 +354,24 @@ struct Chat: View {
                             }.font(.subheadline).padding(.vertical,9).contentShape(Rectangle())
                         }.buttonStyle(.plain)
                         Divider()
+                    }
+                    if resolution.isStandalone {
+                        Button {
+                            openBotWorkspaceSettings()
+                        } label: {
+                            HStack(spacing:8) {
+                                Image(systemName:"folder.badge.plus").foregroundStyle(muted)
+                                Text("可选：绑定本地项目或指定工作树")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(muted)
+                                Spacer()
+                                Image(systemName:"chevron.right").font(.caption2).foregroundStyle(muted)
+                            }
+                            .padding(.top,4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("bot-welcome-bind-optional")
                     }
                 }
             } else {
@@ -432,7 +472,7 @@ struct Chat: View {
         Button {
             voice.stop()
             if app.busy { app.stop() }
-            else if app.folder == nil { app.tab = 1 }
+            else if app.currentBot == nil && app.folder == nil { app.tab = 1 }
             else { typing = false; app.send() }
         } label: {
             Image(systemName:app.busy ? "stop.fill" : "arrow.up")
@@ -499,7 +539,7 @@ private struct ConversationControls: View {
                     Button("准备修复云构建",systemImage:"hammer") {
                         app.draft = "检查当前项目 origin 和当前分支的 GitHub Actions 构建。核实失败运行的提交与本地 HEAD 一致，读取失败日志，修复并测试。只暂存与本任务有关的文件，核对差异后提交和推送，按新提交追踪构建。最多修复两次，结果不明时不要重复触发。成功后给出产物链接。"
                         dismiss()
-                    }.disabled(app.busy || app.folder == nil || !app.draft.isEmpty || !app.attachments.isEmpty)
+                    }.disabled(app.busy || app.activeBoundProjectURL == nil || !app.draft.isEmpty || !app.attachments.isEmpty)
                     Button("清空当前会话",systemImage:"trash",role:.destructive) { clear = true }
                         .disabled(app.busy || app.entries.isEmpty)
                         .accessibilityIdentifier("clear-chat")

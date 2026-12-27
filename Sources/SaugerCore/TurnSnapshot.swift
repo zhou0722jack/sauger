@@ -19,6 +19,7 @@ struct TurnSnapshot: Sendable {
     let created: Date
     let changes: [Change]
     private let root: URL
+    private let mode: Workspace.Mode
     private let file: URL
     private static let fm = FileManager.default
     private static let lock = NSLock()
@@ -117,7 +118,7 @@ struct TurnSnapshot: Sendable {
         }
     }
 
-    static func begin(root: URL, conversation: String, directory: URL? = nil) throws -> Self {
+    static func begin(root: URL, conversation: String, mode: Workspace.Mode = .project, directory: URL? = nil) throws -> Self {
         lock.lock()
         defer { lock.unlock() }
         let folder = try storage(directory)
@@ -131,11 +132,11 @@ struct TurnSnapshot: Sendable {
         let id = UUID().uuidString
         let stamp = String(format: "%020lld", Int64(created.timeIntervalSince1970 * 1_000_000))
         let file = folder.appendingPathComponent(key + stamp + "-" + id + ".snapshot")
-        let original = try capture(root)
+        let original = try capture(root, mode: mode)
         guard try projectID(root) == project else { throw Failure("项目目录已被替换") }
         try prune(in: folder)
         try Record(id: id, created: created, project: project, original: original, changes: nil).save(to: file)
-        return Self(id: id, created: created, changes: [], root: root, file: file)
+        return Self(id: id, created: created, changes: [], root: root, mode: mode, file: file)
     }
 
     @discardableResult
@@ -145,7 +146,7 @@ struct TurnSnapshot: Sendable {
         let record = try Record.load(file)
         guard record.id == id, let before = record.original, try Self.projectID(root) == record.project
         else { throw Failure("项目已更换或快照已完成") }
-        let after = try Self.capture(root)
+        let after = try Self.capture(root, mode: mode)
         guard try Self.projectID(root) == record.project else { throw Failure("项目目录已被替换") }
         let edits = Set(before.keys).union(after.keys).sorted().compactMap { path -> Change? in
             let old = before[path], new = after[path]
@@ -193,7 +194,7 @@ struct TurnSnapshot: Sendable {
             guard let changes = record.changes else {
                 throw Failure("上轮快照未完成，无法安全撤销。请检查项目变更。")
             }
-            return Self(id: record.id, created: record.created, changes: changes, root: root, file: file)
+            return Self(id: record.id, created: record.created, changes: changes, root: root, mode: .project, file: file)
         }
         return nil
     }
@@ -214,8 +215,8 @@ struct TurnSnapshot: Sendable {
         }
     }
 
-    private static func capture(_ root: URL) throws -> [String: Image] {
-        let workspace = try Workspace(root)
+    private static func capture(_ root: URL, mode: Workspace.Mode = .project) throws -> [String: Image] {
+        let workspace = try Workspace(root, mode: mode)
         #if canImport(Darwin)
         // Foundation may represent /private/var as /var. Anchor relative reads
         // to the actual directory so the system alias is outside NOFOLLOW_ANY.

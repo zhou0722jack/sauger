@@ -13,6 +13,11 @@ struct BotIdentityEditor: View {
     @State private var loaded = false
     @State private var selectingModel = false
     @State private var selectingAvatar = false
+    @State private var selectingWorkspace = false
+    @State private var workspaceTarget: BotWorkspaceTarget?
+    @State private var initialWorkspaceFolderID: String?
+    @State private var workspaceResolution: BotWorkspaceResolution?
+    @State private var workspaceChanged = false
     @State private var deleting = false
     @State private var discarding = false
     @State private var issue = ""
@@ -40,7 +45,7 @@ struct BotIdentityEditor: View {
     }
 
     private var canSave: Bool {
-        loaded && !session.busy && (!editing || draft != initial)
+        loaded && !session.busy && (!editing || draft != initial || workspaceChanged)
             && !draft.name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
     }
 
@@ -48,6 +53,7 @@ struct BotIdentityEditor: View {
         NavigationStack {
             Form {
                 identity
+                workspaceSection
                 parameters
                 Section {
                     Toggle("启用 Bot",isOn:$draft.enabled)
@@ -68,7 +74,7 @@ struct BotIdentityEditor: View {
             .toolbar {
                 ToolbarItem(placement:.cancellationAction) {
                     Button("取消") {
-                        if initial != draft { discarding = true } else { dismiss() }
+                        if initial != draft || workspaceChanged { discarding = true } else { dismiss() }
                     }.accessibilityIdentifier("bot-cancel")
                 }
                 ToolbarItem(placement:.confirmationAction) {
@@ -76,7 +82,7 @@ struct BotIdentityEditor: View {
                         .disabled(!canSave).accessibilityIdentifier("bot-save")
                 }
             }
-            .interactiveDismissDisabled(draft != initial)
+            .interactiveDismissDisabled(draft != initial || workspaceChanged)
             .onAppear { load() }
             .sheet(isPresented:$selectingModel) {
                 ModelList(models:models,selected:draft.model) { draft.model = $0.id }
@@ -85,6 +91,28 @@ struct BotIdentityEditor: View {
                 BotAvatarPickerSheet(avatar:$draft.avatar,colorHex:$draft.avatarColor)
                     .presentationDetents([.medium,.large])
                     .presentationDragIndicator(.visible)
+            }
+            .sheet(isPresented:$selectingWorkspace) {
+                BotWorkspacePickerSheet(
+                    session: session,
+                    selectedFolderID: workspaceChanged ? workspaceTarget?.folderID : initialWorkspaceFolderID,
+                    brokenResolution: workspaceChanged ? nil : workspaceResolution,
+                    onSelect: { target in
+                        workspaceTarget = target
+                        workspaceChanged = target?.folderID != initialWorkspaceFolderID
+                    },
+                    onRebindReplaced: editing ? {
+                        do {
+                            try session.rebindReplacedBot(initial.id)
+                            let res = session.resolveBotWorkspace(for: initial.id)
+                            workspaceResolution = res
+                            initialWorkspaceFolderID = res.binding?.folderID
+                            workspaceChanged = false
+                        } catch { issue = error.localizedDescription }
+                    } : nil
+                )
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
             }
             .alert("删除“\(initial.name)”？",isPresented:$deleting) {
                 Button("取消",role:.cancel) {}
@@ -151,6 +179,35 @@ struct BotIdentityEditor: View {
         }
     }
 
+    private var workspaceSection: some View {
+        let label: String = {
+            if workspaceChanged {
+                return workspaceTarget?.displayLocation ?? "不绑定（独立空间）"
+            }
+            if let res = workspaceResolution {
+                return res.displayLocation
+            }
+            return "不绑定（独立空间）"
+        }()
+        return Section {
+            Button {
+                selectingWorkspace = true
+            } label: {
+                LabeledContent("工作空间", value: label)
+            }
+            .accessibilityIdentifier("bot-editor-workspace")
+            if !workspaceChanged, let res = workspaceResolution, res.isBrokenBinding {
+                Text(res.issueMessage ?? "绑定目录不可用")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        } header: {
+            Text("工作空间与绑定项目")
+        } footer: {
+            Text("可选绑定主工作树或指定工作树；不绑定时仅在 Bot 独立隔离目录中工作，不借用其他项目。")
+        }
+    }
+
     private var parameters: some View {
         Section {
             HStack {
@@ -186,6 +243,14 @@ struct BotIdentityEditor: View {
             let existing = try BotStore.shared.bots().first { $0.id == initial.id }
             guard existing == nil || existing == initial else { throw Failure("Bot 已更新，请重新打开编辑器") }
             editing = existing != nil
+            if editing {
+                let res = session.resolveBotWorkspace(for: initial.id)
+                workspaceResolution = res
+                initialWorkspaceFolderID = res.binding?.folderID
+            } else {
+                workspaceResolution = nil
+                initialWorkspaceFolderID = nil
+            }
             savedModels = ((try? RelayProfiles.list()) ?? []).filter { $0.endpoint == session.endpoint }.map(\.model)
             loaded = true
         } catch { issue = error.localizedDescription }
@@ -210,7 +275,18 @@ struct BotIdentityEditor: View {
                 try store.upsert(item)
                 return item
             }
-            if delete { onDelete(value.id) } else { onSave(value) }
+            if delete {
+                onDelete(value.id)
+            } else {
+                if workspaceChanged {
+                    if let target = workspaceTarget {
+                        try session.bindBot(value.id, to: target)
+                    } else {
+                        try session.unbindBot(value.id)
+                    }
+                }
+                onSave(value)
+            }
             dismiss()
         } catch { issue = error.localizedDescription }
     }

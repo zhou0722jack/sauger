@@ -52,7 +52,10 @@ enum Tools {
         specs.append(function("git_status","Read the current branch and changed paths in-process without Bash. Prefer this to shell git status."))
         specs.append(function("git_diff","Read local status, staged and unstaged patches without Bash. Prefer this to shell git diff."))
         #endif
-        if shellEnabled { specs.append(NativeBuild.spec) }
+        if shellEnabled {
+            specs.append(NativeBuild.spec)
+            specs.append(AppRuntimeTool.spec)
+        }
         if !shellEnabled {
             specs.removeAll { ["exec_command","write_stdin"].contains($0["name"] as? String ?? "") }
         }
@@ -144,6 +147,26 @@ struct LocalTools {
         }
     }
 
+    /// Always presents an explicit interactive user approval prompt (never auto-bypassed
+    /// by `fullAccess` or `needsText == false`) for sensitive signing, deployment, or stop actions.
+    private func requireExplicitUserApproval(_ title: String, _ detail: String) async throws {
+        try Task.checkCancellation()
+        let request = Review(
+            title: title,
+            detail: detail,
+            needsText: true,
+            options: ["允许本次操作", "拒绝"]
+        )
+        guard let answer = await review(request) else {
+            throw Failure("用户未授权本次敏感操作，已中止且未执行。")
+        }
+        try Task.checkCancellation()
+        let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty || ["拒绝", "取消", "deny", "reject", "no", "cancel"].contains(trimmed) {
+            throw Failure("用户拒绝了本次敏感操作，请勿重试。")
+        }
+    }
+
     func run(_ name: String, _ args: Object, callID: String = "") async throws -> Any {
         if let workerContext,let result = try await workerContext.run(name,args) { return result }
         if let runtime = features?.botRuntime {
@@ -203,11 +226,30 @@ struct LocalTools {
             return "已写入 " + changes.map(\.path).joined(separator:", ")
         case "native_build":
             try Tools.validate(args,against:NativeBuild.spec)
-            if str("action") != "probe" {
-                try await ask("原生构建 · " + str("action"),
+            let nbAction = str("action")
+            let nbSigning = (args["signing"] as? String ?? "unsigned").trimmingCharacters(in: .whitespacesAndNewlines)
+            let projectKey = workspace.root.standardizedFileURL.resolvingSymlinksInPath().path
+            let needsExplicitSigningApproval = nbAction == "package" && (
+                nbSigning == "signed" ||
+                (nbSigning == "auto" && ProjectSigningStore.shared.load(projectKey: projectKey).autoSignEnabled)
+            )
+            if needsExplicitSigningApproval {
+                try await requireExplicitUserApproval(
+                    "授权：本机开发签名并导出 IPA · " + (args["path"] as? String ?? "."),
+                    "使用本机钥匙串已授权签名身份与项目所选 .mobileprovision 对 Sauger 构建产出的开发包执行标准开发签名与独立验签。不导出私钥、不上传源码、不启动产物。"
+                )
+            } else if nbAction != "probe" {
+                try await ask("原生构建 · " + nbAction,
                     (args["path"] as? String ?? ".") + "\n读取项目源码、资源和依赖，编译或打包可能在项目内新建产物。诊断会发送给模型。不会执行、签名、安装或上传产物。")
             }
             return try await NativeBuild.run(args,workspace:workspace)
+        case AppRuntimeTool.name:
+            return try await AppRuntimeTool.run(
+                args,
+                workspace: workspace,
+                shellEnabled: shell.enabled,
+                approve: { title, detail in try await self.requireExplicitUserApproval(title, detail) }
+            )
         case "exec_command":
             if isolated { try Self.checkIsolatedCommand(str("cmd")) }
             let relative = args["workdir"] as? String ?? "."

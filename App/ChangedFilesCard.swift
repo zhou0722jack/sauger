@@ -101,11 +101,12 @@ private struct FileChangeDetails: View {
                 .toolbar {
                     ToolbarItem(placement:.cancellationAction) { Button("关闭") { dismiss() } }
                     ToolbarItem(placement:.primaryAction) {
-                        Button("查看 Git") { dismiss(); app.tab = 2; app.local("git") }.disabled(app.busy)
+                        Button("查看 Git") { dismiss(); app.tab = 2; app.local("git") }
+                            .disabled(app.busy || app.activeBoundProjectURL == nil)
                     }
                 }
         }.task {
-            guard let snapshotID, let root = app.folder, let conversation = app.currentID else {
+            guard let snapshotID, let root = app.activeWorkspaceRoot, let conversation = app.currentID else {
                 notice = "这里显示已应用的补丁统计。完整行差异需要本轮快照完成。"
                 return
             }

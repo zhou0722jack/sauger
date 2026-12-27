@@ -22,7 +22,8 @@ struct BotWakeView: View {
         }
     }
 
-    private var project: String? { session.folder?.lastPathComponent }
+    private var resolution: BotWorkspaceResolution { session.resolveBotWorkspace(for: bot.id) }
+    private var project: String? { resolution.scopeProjectID }
     private var targetReady: Bool { bot.enabled && project != nil && !session.endpoint.isEmpty }
     private var waiting: [BotWake.Event] {
         events.filter { $0.status == .pending || $0.status == .running }
@@ -48,9 +49,9 @@ struct BotWakeView: View {
                     Text("已绑定其他项目或中转站。要改用当前设置，请先关闭再开启。")
                         .font(.footnote).foregroundStyle(.orange)
                 } else if !targetReady {
-                    Text("请先启用 Bot、选择项目并连接模型。").font(.footnote).foregroundStyle(.secondary)
+                    Text(resolution.issueMessage ?? "请先启用 Bot 并连接 HTTPS 模型接口。").font(.footnote).foregroundStyle(.secondary)
                 } else if enabled {
-                    LabeledContent("项目",value:project ?? "")
+                    LabeledContent("工作范围",value:resolution.displayLocation)
                     Text(verbatim:session.endpoint).font(.caption).foregroundStyle(.secondary)
                 }
             } header: { Text(bot.name) }

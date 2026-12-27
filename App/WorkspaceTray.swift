@@ -21,17 +21,27 @@ struct WorkspaceTray: View {
     let closeTab: (String) -> Void
     let dismiss: () -> Void
 
-    private var project: String { app.folder?.lastPathComponent ?? "" }
+    private var project: String { app.activeWorkspaceScopeID ?? "" }
+    private var headerTitle: String {
+        if app.currentBot != nil { return app.activeWorkspaceTitle }
+        return app.folder?.lastPathComponent ?? "工作区"
+    }
+    private var headerSubtitle: String {
+        if let bot = app.currentBot {
+            return app.activeBranch ?? (bot.name + " · " + app.botHeaderLocationBadge)
+        }
+        return app.branch ?? (app.isActiveWorktreeDetached ? "分离 HEAD" : "本地项目")
+    }
     private func working(_ tab:Conversation) -> Bool {
-        (tab.id == app.currentID && app.busy) || status.isRunning(chatID:tab.id,project:project)
+        (tab.id == app.currentID && app.busy) || (!project.isEmpty && status.isRunning(chatID:tab.id,project:project))
     }
 
     var body: some View {
         VStack(alignment:.leading,spacing:0) {
             HStack(alignment:.top) {
                 VStack(alignment:.leading,spacing:4) {
-                    Text(verbatim:project.isEmpty ? "工作区" : project).font(.system(size:18,weight:.semibold))
-                    Text(verbatim:app.branch ?? (app.isActiveWorktreeDetached ? "分离 HEAD" : "本地项目")).font(.system(size:13)).foregroundStyle(muted)
+                    Text(verbatim:headerTitle).font(.system(size:18,weight:.semibold))
+                    Text(verbatim:headerSubtitle).font(.system(size:13)).foregroundStyle(muted)
                 }.lineLimit(1)
                 Spacer()
                 if compact {
@@ -41,6 +51,9 @@ struct WorkspaceTray: View {
             ScrollView {
                 LazyVStack(alignment:.leading,spacing:0) {
                     ForEach(WorkspaceTool.allCases) { item in
+                        let toolEnabled = item == .files
+                            ? app.activeWorkspaceRoot != nil
+                            : app.activeBoundProjectURL != nil
                         Button {
                             withAnimation(.easeInOut(duration:0.16)) { selection = selection == item ? nil : item }
                         } label: {
@@ -50,7 +63,7 @@ struct WorkspaceTray: View {
                                 Spacer()
                             }.padding(.horizontal,12).frame(height:43).contentShape(Rectangle())
                         }.background(selection == item ? Color(white:0.886) : .clear,in:RoundedRectangle(cornerRadius:12))
-                            .disabled(app.folder == nil).accessibilityIdentifier("workspace-" + item.rawValue)
+                            .disabled(!toolEnabled).accessibilityIdentifier("workspace-" + item.rawValue)
                     }
                     group("工作中",tabs.filter { working($0) },busy:true)
                     group("其他",tabs.filter { !working($0) },busy:false)
@@ -67,7 +80,7 @@ struct WorkspaceTray: View {
                         .padding(.horizontal,18).frame(height:46)
                         .foregroundStyle(.white).background(Color(white:0.09),in:Capsule())
                         .shadow(color:.black.opacity(0.19),radius:6,y:4)
-                }.disabled(app.busy || app.folder == nil).accessibilityIdentifier("workspace-new-tab")
+                }.disabled(app.busy || (app.currentBot == nil && app.folder == nil)).accessibilityIdentifier("workspace-new-tab")
             }.padding(.trailing,8).padding(.top,10).padding(.bottom,12)
         }.buttonStyle(.plain).font(.system(size:15)).padding(.horizontal,8)
             .background(surface.ignoresSafeArea()).accessibilityIdentifier("workspace-tray-content")
@@ -150,14 +163,24 @@ struct WorkspaceInspector: View {
     let close: () -> Void
 
     var body: some View {
-        if let root = app.folder {
-            switch tool {
-            case .files: WorkspaceFiles(root:root,close:close)
-            case .source,.checks:
-                WorkspaceSource(root:root,tool:tool,close:close)
+        switch tool {
+        case .files:
+            if let root = app.activeWorkspaceRoot {
+                WorkspaceFiles(root:root,close:close)
+            } else {
+                Button("关闭",action:close)
             }
-        } else {
-            Button("关闭",action:close)
+        case .source,.checks:
+            if let root = app.activeBoundProjectURL {
+                WorkspaceSource(root:root,tool:tool,close:close)
+            } else {
+                VStack(spacing:12) {
+                    WorkspacePanelHeader(title:"源代码控制",subtitle:app.activeWorkspaceTitle,close:close) { EmptyView() }
+                    Spacer()
+                    Text("当前工作空间未绑定 Git 项目").foregroundStyle(muted)
+                    Spacer()
+                }
+            }
         }
     }
 }

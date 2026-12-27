@@ -756,7 +756,7 @@ struct SettingsPage: View {
                 SettingsNavRowContent(
                     icon: "wrench.and.screwdriver",
                     title: "开发工具链",
-                    subtitle: "管理 iPhoneOS SDK 26.5 与 Swift、OC、Rust 离线环境",
+                    subtitle: "管理 iPhoneOS SDK 26.5、签名证书与离线工具链",
                     showsChevron: true
                 )
             }

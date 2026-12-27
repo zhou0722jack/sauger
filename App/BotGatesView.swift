@@ -95,7 +95,22 @@ private struct GateAnswerView: View {
     @State private var committed = false
     @State private var issue = ""
 
+    private var gateTargetScope: (project: String, label: String)? {
+        if let owner = try? BotRunBinding.owner(of: gate.runID) {
+            let label = BotWorkspace.isStandaloneScopeID(owner.project) ? "Bot 独立工作空间" : owner.project
+            return (owner.project, label)
+        }
+        if let run = try? BotRuns().load(gate.runID), let scope = run.scopeProject {
+            let label = BotWorkspace.isStandaloneScopeID(scope) ? "Bot 独立工作空间" : scope
+            return (scope, label)
+        }
+        let res = session.resolveBotWorkspace(for: bot.id)
+        guard let scope = res.scopeProjectID else { return nil }
+        return (scope, res.shortLocationBadge)
+    }
+
     var body: some View {
+        let targetScope = gateTargetScope
         Form {
             Section {
                 Text(verbatim:gate.question).textSelection(.enabled)
@@ -110,8 +125,8 @@ private struct GateAnswerView: View {
                     }
                     TextField("输入决定",text:$answer,axis:.vertical).lineLimit(2...10)
                         .accessibilityIdentifier("bot-gate-answer")
-                    if let root = session.folder, !session.endpoint.isEmpty {
-                        Toggle("通知 Bot 在「\(root.lastPathComponent)」中跟进",isOn:$notify)
+                    if let targetScope, !session.endpoint.isEmpty {
+                        Toggle("通知 Bot 在「\(targetScope.label)」中跟进",isOn:$notify)
                     }
                 }
                 Section {
@@ -120,7 +135,7 @@ private struct GateAnswerView: View {
                         .accessibilityIdentifier("bot-gate-resolve")
                     Button("取消此任务",role:.destructive) { submit(cancel:true) }
                 } footer: {
-                    Text("仅保留首次决定。答复后仍需满足其余前置条件。通知会排入唤醒队列，可能使用模型额度。")
+                    Text("仅保留首次决定。答复后仍需满足其余前置条件。通知按原任务范围排入唤醒队列，不会跨目录执行。")
                 }
             }
             if !issue.isEmpty { Text(issue).foregroundStyle(.orange) }
@@ -134,10 +149,10 @@ private struct GateAnswerView: View {
             try BotGates.resolve(botID:bot.id,runID:gate.runID,gateID:gate.id,
                                  answer:cancel ? "用户取消此任务" : answer,cancel:cancel)
             committed = true
-            if notify, !cancel, let root = session.folder, !session.endpoint.isEmpty {
+            if notify, !cancel, let targetScope = gateTargetScope, !session.endpoint.isEmpty {
                 try BotWake().enqueue(botID:bot.id,key:"gate:" + gate.id,kind:"gate",
                     prompt:"任务组 \(gate.runID) 的决策 \(gate.id) 已获答复。请核对决策记录与前置条件，按既有授权跟进。",
-                    project:root.lastPathComponent,endpoint:session.endpoint)
+                    project:targetScope.project,endpoint:session.endpoint)
             }
             dismiss()
         } catch {

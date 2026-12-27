@@ -174,7 +174,7 @@ private struct BotItemDetail: View {
                     Button(item.linkedChatID != nil ? "打开关联会话" : "准备交给 Bot") {
                         do { try open(owner) }
                         catch { issue = error.localizedDescription }
-                    }.disabled(session.busy || item.assignedToMe || session.folder == nil)
+                    }.disabled(session.busy || item.assignedToMe)
                         .accessibilityIdentifier("bot-item-chat")
                 }
             } footer: {
@@ -273,14 +273,14 @@ private struct BotItemDetail: View {
     }
 
     private func open(_ bot: BotIdentity) throws {
-        guard let journal = session.botJournal, !session.busy, session.folder != nil,
+        guard let journal = session.botJournal, !session.busy,
               try BotItems.find(item.id)?.revision == item.revision
-        else { throw Failure("无法打开任务，请检查当前项目并刷新任务。") }
+        else { throw Failure("无法打开任务，请刷新任务后重试。") }
         if let chat = item.linkedChatID {
             try session.openBot(bot,chatID:chat)
             return
         }
-        let chat = try BotChats.create(journal,base:session.baseScope,botID:bot.id,
+        let chat = try BotChats.create(journal,botID:bot.id,
                                        title:"任务 · " + String(item.title.prefix(70)))
         do {
             try journal.saveDraft([item.title,item.detail].filter { !$0.isEmpty }.joined(separator:"\n\n"),id:chat)

@@ -5,15 +5,35 @@ import os
 #endif
 
 enum NativeBuild {
+    struct SigningDependencies: Sendable {
+        let certificateManager: SigningCertificateManager
+        let profileStore: ProvisioningProfileStore
+        let projectSigningStore: ProjectSigningStore
+
+        static func live() -> SigningDependencies {
+            SigningDependencies(
+                certificateManager: .makeDefault(),
+                profileStore: .shared,
+                projectSigningStore: .shared
+            )
+        }
+    }
+
     static let help = """
     native_build is a separate local tool. action=probe | plan | typecheck | compile | link | package.
     path is a relative source file or directory (up to 8 Swift/C/ObjC/C++/ObjC++ files).
     package also accepts an existing unsigned iPhoneOS arm64 .app. Project Info.plist and Resources/ are optional for source packages.
     sdk=none (default for freestanding Clang) or iphoneos (automatic for Swift, required for Apple APIs).
-    Probe first. Native tools never run artifacts. Existing run/swift/objc use WASI. Check exit_code and artifact paths.
+    signing=unsigned (default) | auto | signed (only for action=package; uses authorized Keychain SecIdentity/SecKey without exporting private keys, enforces per-project opt-in, restricted entitlements, and mandatory independent verification).
+    Probe first. Native tools never launch artifacts. Existing run/swift/objc use WASI. Check exit_code, signed, signing_verified, and artifact paths.
     """
     static var spec: Object {
-        Tools.function("native_build",help,["action":"string","path":"string","sdk":"string"],optional:["path","sdk"])
+        Tools.function(
+            "native_build",
+            help,
+            ["action":"string","path":"string","sdk":"string","signing":"string"],
+            optional:["path","sdk","signing"]
+        )
     }
     private static let gate = NSLock()
     private static let fm = FileManager.default
@@ -26,10 +46,20 @@ enum NativeBuild {
            ProcessInfo.processInfo.systemUptime >= limit { throw Failure("原生构建超过 180 秒，已停止后续阶段") }
     }
 
-    static func run(_ args: Object, workspace: Workspace) async throws -> String {
+    static func run(
+        _ args: Object,
+        workspace: Workspace,
+        signingDeps: SigningDependencies = .live(),
+        now: Date = Date()
+    ) async throws -> String {
         try Tools.validate(args,against:spec)
+        let signingArg = (args["signing"] as? String ?? "unsigned").trimmingCharacters(in: .whitespacesAndNewlines)
         guard let action = NativePlan.Action(rawValue:args["action"] as? String ?? ""),
-              ["none","iphoneos"].contains(args["sdk"] as? String ?? "none") else { throw Failure(help) }
+              ["none","iphoneos"].contains(args["sdk"] as? String ?? "none"),
+              ["unsigned","auto","signed"].contains(signingArg) else { throw Failure(help) }
+        if signingArg != "unsigned" && action != .package {
+            throw Failure("signing=\(signingArg) 仅适用于 action=package。")
+        }
         let path = args["path"] as? String ?? "."
         _ = try workspace.url(path)
         guard path.utf8.count <= 512, path.rangeOfCharacter(from:.controlCharacters) == nil else {
@@ -43,7 +73,15 @@ enum NativeBuild {
             try await withCheckedThrowingContinuation { result in
                 worker.start {
                     do {
-                        let output = try execute(action,path:path,sdk:args["sdk"] as? String,workspace:workspace)
+                        let output = try execute(
+                            action,
+                            path:path,
+                            sdk:args["sdk"] as? String,
+                            signingMode:signingArg,
+                            workspace:workspace,
+                            signingDeps:signingDeps,
+                            now:now
+                        )
                         result.resume(returning:output)
                     } catch { result.resume(throwing:error) }
                 }
@@ -95,8 +133,15 @@ enum NativeBuild {
                                           with:"***",options:.regularExpression)
     }
 
-    private static func execute(_ action: NativePlan.Action, path: String, sdk: String?,
-                                workspace: Workspace) throws -> String {
+    private static func execute(
+        _ action: NativePlan.Action,
+        path: String,
+        sdk: String?,
+        signingMode: String,
+        workspace: Workspace,
+        signingDeps: SigningDependencies,
+        now: Date
+    ) throws -> String {
         try checkCancellation()
         guard gate.try() else { throw Failure("另一项原生构建正在运行，请待其结束后重试") }
         defer { gate.unlock() }
@@ -176,9 +221,67 @@ enum NativeBuild {
             }
             if let bundle {
                 let begin = ProcessInfo.processInfo.systemUptime
-                log.append("打包开始 · \(app ? "已有 .app" : "源码链接产物") · 未签名")
-                outputs = [try bundle.export(binary:outputs.last,directory:temp) { log.append($0) }]
-                log.append("打包完成 · \(elapsed(begin)) ms")
+                let projectKey = workspace.root.standardizedFileURL.resolvingSymlinksInPath().path
+                let signingConfig = signingDeps.projectSigningStore.load(projectKey: projectKey)
+                let shouldSign: Bool
+                switch signingMode {
+                case "signed":
+                    guard signingConfig.autoSignEnabled else {
+                        throw Failure("当前项目未启用自动签名，请先在模拟器中为本项目显式开启「自动签名」，或使用 signing=unsigned 执行手动未签名导出。")
+                    }
+                    shouldSign = true
+                case "auto":
+                    shouldSign = signingConfig.autoSignEnabled
+                default:
+                    shouldSign = false
+                }
+
+                if shouldSign {
+                    log.append("打包开始 · \(app ? "已有 .app" : "源码链接产物") · 本机开发签名（Keychain SecIdentity/SecKey，不导出私钥）")
+                    let certStatus = signingDeps.certificateManager.inspect(now: now)
+                    let profiles = signingDeps.profileStore.list()
+                    let detectedBundle = SigningPreflightValidator.detectProjectBundleID(
+                        workspace: workspace,
+                        folder: plan?.folder ?? path
+                    )
+                    let preflight = SigningPreflightValidator.validate(
+                        projectKey: projectKey,
+                        config: signingConfig,
+                        detectedBundleID: detectedBundle,
+                        certificateStatus: certStatus,
+                        profiles: profiles,
+                        now: now
+                    )
+                    guard preflight.allRequirementsMet,
+                          let profileID = signingConfig.selectedProfileID,
+                          let profile = profiles.first(where: { $0.id == profileID }) else {
+                        throw Failure("本机开发签名预检未通过（已中止且未回退为未签名或伪签名）：\(preflight.summary)")
+                    }
+                    let rawProfileData = try signingDeps.profileStore.rawProfileData(id: profile.id)
+                    let session = try signingDeps.certificateManager.openActiveSigningSession(now: now)
+                    let signReq = AppleBundleCodeSigner.Request(
+                        profile: profile,
+                        rawProfileData: rawProfileData,
+                        bundleIdentifier: preflight.effectiveBundleID,
+                        requestedEntitlements: signingConfig.requestedEntitlements,
+                        session: session,
+                        signingTime: now
+                    )
+                    let outcome = try AppleBundleCodeSigner.exportAndVerifySignedIPA(
+                        package: bundle,
+                        binary: outputs.last,
+                        directory: temp,
+                        request: signReq
+                    ) { log.append($0) }
+                    outputs = [outcome.ipaURL]
+                    log.append("signed=true signing_verified=true cdhash=\(outcome.verification.cdHashSHA256) team=\(outcome.verification.teamID) bundle_id=\(outcome.verification.bundleID) key_alg=\(outcome.verification.keyAlgorithm) frameworks_signed=\(outcome.diff.frameworksSigned.count) macho_delta=+\(outcome.diff.machOByteDelta)")
+                    log.append("签名与独立验签完成 · \(elapsed(begin)) ms · 注意：仅产出已签名 IPA，不直接在 iOS 上启动该二进制")
+                } else {
+                    log.append("打包开始 · \(app ? "已有 .app" : "源码链接产物") · 未签名")
+                    outputs = [try bundle.export(binary:outputs.last,directory:temp) { log.append($0) }]
+                    log.append("signed=false signing_verified=false")
+                    log.append("打包完成 · \(elapsed(begin)) ms")
+                }
             }
             guard !outputs.isEmpty else { return report(0) }
             let name = "NativeBuild-" + UUID().uuidString

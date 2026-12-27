@@ -3,6 +3,7 @@ import SwiftUI
 enum ChatPaletteAction: String, CaseIterable, Identifiable {
     case newChat
     case terminal
+    case simulator
     case browser
 
     var id: String { rawValue }
@@ -11,6 +12,7 @@ enum ChatPaletteAction: String, CaseIterable, Identifiable {
         switch self {
         case .newChat: return "打开新对话"
         case .terminal: return "打开终端"
+        case .simulator: return "模拟器"
         case .browser: return "打开内置浏览器"
         }
     }
@@ -19,6 +21,7 @@ enum ChatPaletteAction: String, CaseIterable, Identifiable {
         switch self {
         case .newChat: return "plus.message.fill"
         case .terminal: return "terminal.fill"
+        case .simulator: return "apps.iphone"
         case .browser: return "globe"
         }
     }
@@ -27,6 +30,7 @@ enum ChatPaletteAction: String, CaseIterable, Identifiable {
         switch self {
         case .newChat: return Color(red: 0.16, green: 0.50, blue: 0.96)
         case .terminal: return Color(red: 0.11, green: 0.66, blue: 0.42)
+        case .simulator: return Color(red: 0.44, green: 0.34, blue: 0.90)
         case .browser: return Color(red: 0.92, green: 0.52, blue: 0.12)
         }
     }
@@ -35,6 +39,7 @@ enum ChatPaletteAction: String, CaseIterable, Identifiable {
         switch self {
         case .newChat: return "palette-new-chat"
         case .terminal: return "palette-terminal"
+        case .simulator: return "palette-simulator"
         case .browser: return "palette-browser"
         }
     }
@@ -43,6 +48,7 @@ enum ChatPaletteAction: String, CaseIterable, Identifiable {
         switch self {
         case .newChat: return "palette-shortcut-new-chat"
         case .terminal: return "palette-shortcut-terminal"
+        case .simulator: return "palette-shortcut-simulator"
         case .browser: return "palette-shortcut-browser"
         }
     }
@@ -51,6 +57,7 @@ enum ChatPaletteAction: String, CaseIterable, Identifiable {
         switch self {
         case .newChat: return ["新对话", "对话", "聊天", "分屏", "chat", "new", "split"]
         case .terminal: return ["终端", "命令行", "控制台", "shell", "console", "terminal", "cli"]
+        case .simulator: return ["模拟器", "预览", "运行", "应用", "swiftui", "uikit", "simulator", "preview", "ios", "ipad", "ipa"]
         case .browser: return ["浏览器", "网页", "网址", "链接", "url", "http", "https", "browser", "web"]
         }
     }
@@ -69,6 +76,7 @@ struct ChatActionPalette: View {
 
     let canNewChat: Bool
     let canOpenTerminal: Bool
+    let canOpenSimulator: Bool
     let canOpenBrowser: Bool
     let select: (ChatPaletteAction, URL?) -> Void
 
@@ -230,6 +238,7 @@ struct ChatActionPalette: View {
         switch action {
         case .newChat: return canNewChat
         case .terminal: return canOpenTerminal
+        case .simulator: return canOpenSimulator
         case .browser: return canOpenBrowser
         }
     }

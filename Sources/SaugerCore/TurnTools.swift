@@ -13,7 +13,9 @@ struct TurnTools {
     let github: GitHubTools.Operations
 
     init(agent: Agent, tools: LocalTools, autonomous: Bool,
-         botRuntime:BotRuntime? = nil, memoryDirectory: URL? = nil, github: GitHubTools.Operations = .init(),
+         botRuntime:BotRuntime? = nil, originConversationID: String? = nil,
+         projectSubagentStore: ProjectSubagentStore = .shared,
+         memoryDirectory: URL? = nil, github: GitHubTools.Operations = .init(),
          builds: BuildTools = BuildTools(), token: @escaping () async throws -> String) throws {
         let memory = try ProjectMemory(root:tools.workspace.root,endpoint:agent.connection.endpoint,directory:memoryDirectory)
         let profile = try memory.load()
@@ -38,11 +40,38 @@ struct TurnTools {
         team = group
         let scope = try NestedWorkers.Scope.root(workspace:tools.workspace.root,canWrite:true,models:allowed,
             modelEfforts:modelEfforts,budget:.init(maxDepth:4,maxTotalAgents:24,maxTotalTasks:48,maxConcurrency:3))
+        let projectName = tools.workspace.root.lastPathComponent
+        let endpointString = agent.connection.endpoint.absoluteString
+        let leadModel = agent.connection.model
         pool = NestedWorkers(scope:scope,onUpdate:{ task,state,detail in
             if botRuntime == nil { tools.emit(.agent(task,state,detail)) }
         }) { request,next in
             if let botRuntime { return try await botRuntime.worker(request,parent:tools,team:group,scope:next) }
-            return try await agent.delegate(request,parent:tools,team:group,scope:next)
+            if let origin = originConversationID, !origin.isEmpty {
+                _ = try? projectSubagentStore.begin(
+                    id: request.id,
+                    originConversationID: origin,
+                    project: projectName,
+                    endpoint: endpointString,
+                    taskName: request.taskName,
+                    model: request.model ?? leadModel,
+                    effort: request.effort,
+                    writable: request.writable,
+                    message: request.message
+                )
+            }
+            do {
+                let history = try await agent.delegate(request,parent:tools,team:group,scope:next)
+                if let origin = originConversationID, !origin.isEmpty {
+                    try? projectSubagentStore.finish(id: request.id, originConversationID: origin, history: history)
+                }
+                return history
+            } catch {
+                if let origin = originConversationID, !origin.isEmpty {
+                    try? projectSubagentStore.fail(id: request.id, originConversationID: origin, error: error)
+                }
+                throw error
+            }
         }
     }
 
@@ -108,6 +137,16 @@ extension Agent {
     }
 
     func delegate(_ request:AgentPool.Request,parent:LocalTools,team:WorkerTeam? = nil,scope:NestedWorkers.Scope? = nil) async throws -> [Object] {
+        try await delegateWithProvenance(request, parent: parent, team: team, scope: scope, retainForBotAutoCommit: false).history
+    }
+
+    func delegateWithProvenance(
+        _ request: AgentPool.Request,
+        parent: LocalTools,
+        team: WorkerTeam? = nil,
+        scope: NestedWorkers.Scope? = nil,
+        retainForBotAutoCommit: Bool
+    ) async throws -> (history: [Object], provenance: ParallelWorkspace.AutoCommitProvenance?) {
         if let team,let scope {
             guard scope.workspaceRoot == parent.workspace.root, !request.writable || scope.canWrite else {
                 throw Failure("委托工作区或写入权限不匹配")
@@ -118,7 +157,13 @@ extension Agent {
             } else { _ = try await team.channel.updateActivity(id:request.id,activity:.running) }
         }
         do {
-            let result = try await performWorker(request,parent:parent,team:team,scope:scope)
+            let result = try await performWorker(
+                request,
+                parent: parent,
+                team: team,
+                scope: scope,
+                retainForBotAutoCommit: retainForBotAutoCommit
+            )
             if let team { _ = try? await team.channel.updateActivity(id:request.id,activity:.idle) }
             return result
         } catch {
@@ -127,13 +172,19 @@ extension Agent {
         }
     }
 
-    private func performWorker(_ request:AgentPool.Request,parent:LocalTools,team:WorkerTeam?,scope:NestedWorkers.Scope?) async throws -> [Object] {
+    private func performWorker(
+        _ request: AgentPool.Request,
+        parent: LocalTools,
+        team: WorkerTeam?,
+        scope: NestedWorkers.Scope?,
+        retainForBotAutoCommit: Bool
+    ) async throws -> (history: [Object], provenance: ParallelWorkspace.AutoCommitProvenance?) {
         try Task.checkCancellation()
         let agent = try configuredWorker(request)
-        let copy = request.writable ? try ParallelWorkspace(root:parent.workspace.root) : nil
+        let copy = request.writable ? try ParallelWorkspace(root:parent.workspace.root, mode:parent.workspace.mode) : nil
         defer { copy?.cleanup() }
-        let ws = try copy.map { try Workspace($0.root) } ?? parent.workspace
-        var child = LocalTools(workspace:ws,shell:Shell(root:ws.root,enabled:request.writable),
+        let ws = try copy.map { try Workspace($0.root, mode:parent.workspace.mode) } ?? parent.workspace
+        var child = LocalTools(workspace:ws,shell:Shell(root:ws.root,enabled:request.writable,workspaceMode:parent.workspace.mode),
             review:{ _ in nil },emit:{ event in
                 if case .tool(let name,_,_) = event { parent.emit(.agent(request.taskName,"running",name)) }
             },fullAccess:{ request.writable },readOnly:!request.writable,isolated:request.writable)
@@ -154,7 +205,7 @@ extension Agent {
             child.workerContext = WorkerContext(team:team,id:request.id,name:request.taskName,pool:pool)
         }
         var history = try await agent.turn(prompt,history:prior,tools:child)
-        guard let copy else { return history }
+        guard let copy else { return (history, nil) }
         try Task.checkCancellation()
         let plan = try copy.preview()
         var note = "副本未产生文件变更"
@@ -175,13 +226,17 @@ extension Agent {
             note = "已合并 " + plan.paths.joined(separator:"、")
             parent.emit(.activity(Entry("合并 · " + request.taskName,note,files:plan.summaries,kind:.activity)))
         }
+        var retainedProvenance: ParallelWorkspace.AutoCommitProvenance?
+        if retainForBotAutoCommit {
+            retainedProvenance = try? copy.retainForBotAutoCommit(plan: plan)
+        }
         if var last = history.popLast() {
             var content = last["content"] as? [Object] ?? []
             content.insert(["type":"output_text","text":note],at:0)
             last["content"] = content
             history.append(last)
         }
-        return history
+        return (history, retainedProvenance)
     }
 }
 

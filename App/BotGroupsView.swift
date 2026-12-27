@@ -142,12 +142,12 @@ struct BotGroupRoomSheet: View {
 
     var body: some View {
         NavigationStack {
-            if let folder = session.folder, !session.endpoint.isEmpty {
+            if !room.project.isEmpty, !session.endpoint.isEmpty {
                 BotGroupRoomView(
                     session: session,
                     room: room,
                     bots: session.bots,
-                    store: BotGroups(project: folder.lastPathComponent, endpoint: session.endpoint)
+                    store: BotGroups(project: room.project, endpoint: session.endpoint)
                 )
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) {
@@ -157,7 +157,7 @@ struct BotGroupRoomSheet: View {
                     }
                 }
             } else {
-                ContentUnavailableView("请先选择项目和模型接口", systemImage: "person.2")
+                ContentUnavailableView("请先配置 HTTPS 模型接口", systemImage: "person.2")
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
                             Button("关闭") { dismiss() }
@@ -270,14 +270,16 @@ struct BotGroupRoomView: View {
         catch { problem = error.localizedDescription; return }
         sending = true
         draft = ""
+        let roomProject = request.room.project
+        let activeSession = session
         session.task = Task {
             defer { sending = false; session.task = nil }
             await withTaskGroup(of:(String,String?).self) { group in
                 var pending = request.targets.makeIterator()
                 func enqueue(_ bot: BotIdentity) {
-                    group.addTask { [session] in
+                    group.addTask {
                         guard !Task.isCancelled else { return (bot.id,nil) }
-                        let result = try? await session.groupReply(bot:bot,prompt:request.prompt(for:bot))
+                        let result = try? await activeSession.groupReply(bot:bot,prompt:request.prompt(for:bot),project:roomProject)
                         return (bot.id,result)
                     }
                 }

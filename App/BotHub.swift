@@ -262,12 +262,12 @@ private struct BotHomeDashboard: View {
                 Button("打开主会话",systemImage:"bubble.left") {
                     do { try session.openBot(bot) }
                     catch { issue = error.localizedDescription }
-                }.disabled(session.busy || !bot.enabled || session.folder == nil)
+                }.disabled(session.busy || !bot.enabled)
                     .accessibilityIdentifier("bot-home-chat")
             } footer: {
-                if session.folder == nil { Text("请先选择一个项目，再开始会话。") }
-                else if !bot.enabled { Text("编辑并启用 Bot 后即可继续。") }
-                else if let folder = session.folder { Text("当前项目 · " + folder.lastPathComponent) }
+                let resolution = session.resolveBotWorkspace(for: bot.id)
+                if !bot.enabled { Text("编辑并启用 Bot 后即可继续。") }
+                else { Text("工作空间 · " + resolution.displayLocation) }
             }
             conversations
             orchestration

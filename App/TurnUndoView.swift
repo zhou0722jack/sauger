@@ -15,7 +15,7 @@ struct TurnUndoView: View {
         NavigationStack {
             List {
                 Section {
-                    LabeledContent("项目", value: session.folder?.lastPathComponent ?? "未选择")
+                    LabeledContent("工作空间", value: session.activeWorkspaceTitle)
                     LabeledContent("会话", value: session.currentTitle)
                     if let plan {
                         LabeledContent("快照时间", value: plan.snapshot.created.formatted(date: .abbreviated, time: .shortened))
@@ -86,7 +86,7 @@ struct TurnUndoView: View {
     }
 
     private func isCurrent(_ plan: TurnUndo) -> Bool {
-        session.folder == plan.root && session.currentID == plan.conversation
+        session.activeWorkspaceRoot == plan.root && session.currentID == plan.conversation
     }
 
     private func load() async {
@@ -96,16 +96,17 @@ struct TurnUndoView: View {
         plan = nil
         message = ""
         blocked = []
-        guard let root = session.folder, let id = session.currentID else {
-            message = "请先选择项目与会话。"
+        guard let root = session.activeWorkspaceRoot, let id = session.currentID else {
+            message = "请先选择可用工作空间与会话。"
             return
         }
+        let mode = session.activeWorkspaceMode
         do {
             let (preview, conflicts) = try await Task.detached(priority: .userInitiated) {
-                let item = try TurnUndo.latest(root: root, conversation: id)
+                let item = try TurnUndo.latest(root: root, conversation: id, mode: mode)
                 return (item, try item?.conflicts() ?? Set<String>())
             }.value
-            guard !Task.isCancelled, session.folder == root, session.currentID == id else { return }
+            guard !Task.isCancelled, session.activeWorkspaceRoot == root, session.currentID == id else { return }
             plan = preview
             blocked = conflicts
         } catch { message = error.localizedDescription }

@@ -16,9 +16,10 @@ struct BotMonitorView: View {
     @State private var notice = ""
     @State private var job: Task<Void,Never>?
 
-    private var project: String { session.folder?.lastPathComponent ?? "" }
+    private var resolution: BotWorkspaceResolution { session.resolveBotWorkspace(for: bot.id) }
+    private var project: String { resolution.binding?.folderID ?? "" }
     private var matches: Bool {
-        configured?.settings.project == project && configured?.settings.endpoint == session.endpoint
+        resolution.isBoundHealthy && configured?.settings.project == project && configured?.settings.endpoint == session.endpoint
     }
 
     var body: some View {
@@ -51,7 +52,7 @@ struct BotMonitorView: View {
             if !notice.isEmpty { Text(notice).font(.callout).textSelection(.enabled) }
             if !linked { Text("请先在此 Bot 的连接器中允许 GitHub。").foregroundStyle(.orange) }
             Section {
-                LabeledContent("绑定项目",value:project.isEmpty ? "请先选择项目" : project)
+                LabeledContent("绑定项目",value:resolution.isBoundHealthy ? project : "请先为该 Bot 绑定项目")
                 LabeledContent("中转站",value:session.endpoint.isEmpty ? "请先配置模型" : session.endpoint)
                 TextField("owner/repo 或 GitHub HTTPS 地址",text:$repository)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -62,7 +63,7 @@ struct BotMonitorView: View {
                 Toggle("拉取请求",isOn:$pulls)
                 Toggle("议题",isOn:$issues)
                 Button(configured == nil ? "开启监控" : "保存监控") { confirm = true }
-                    .disabled(job != nil || !linked || !bot.enabled || project.isEmpty ||
+                    .disabled(job != nil || !linked || !bot.enabled || !resolution.isBoundHealthy || project.isEmpty ||
                               session.endpoint.isEmpty || repository.isEmpty ||
                               !(failures || successes || pushes || pulls || issues))
                     .accessibilityIdentifier("monitor-save")
@@ -94,7 +95,7 @@ struct BotMonitorView: View {
                 pushes = config.pushes
                 pulls = config.pulls
                 issues = config.issues
-            } else if repository.isEmpty, let folder = session.folder {
+            } else if repository.isEmpty, let folder = resolution.boundProjectRoot {
                 repository = (try? GitHubProject(GitOperations.remote(folder,"origin")).slug) ?? ""
             }
         } catch { notice = error.localizedDescription }

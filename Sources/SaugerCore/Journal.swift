@@ -28,7 +28,7 @@ struct Entry: Identifiable {
     }
 }
 
-struct Conversation: Identifiable, Equatable {
+struct Conversation: Identifiable, Equatable, Sendable {
     let id: String
     let title: String
     let modified: Date
@@ -455,6 +455,89 @@ extension Journal {
 
     /// Nonmutating snapshot read for a scoped conversation. Does not change
     /// `active`, `pending`, `draft`, `entries`, `task_recovery`, or migrate legacy rows.
+    func listScopes(prefix: String) throws -> [String] {
+        var scopes = [String]()
+        try run("SELECT DISTINCT scope FROM conversations ORDER BY scope", []) { row in
+            let value = self.text(row, 0)
+            if prefix.isEmpty || value.hasPrefix(prefix) {
+                scopes.append(value)
+            }
+        }
+        return scopes
+    }
+
+    /// Losslessly clones a conversation (entries, presentation metadata, history,
+    /// draft, pinned, modified, and any recovery state) from `fromScope` into a
+    /// fresh conversation ID under `toScope` without modifying or deleting the source.
+    func cloneConversation(fromScope: String, id: String, toScope: String, newTitle: String) throws -> String {
+        try Self.validateDetachedIdentity(scope: fromScope, id: id)
+        guard !toScope.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !toScope.contains("\0") else {
+            throw Failure("目标会话作用域无效，未执行迁移")
+        }
+        let title = try Self.validateTitle(newTitle)
+        return try transaction {
+            var meta: (history: String, draft: String, pending: Bool, legacy: Bool, modified: Double, pinned: Bool)?
+            try run("SELECT history,draft,pending,legacy,modified,pinned FROM conversations WHERE id=? AND scope=?", [id, fromScope]) {
+                meta = (
+                    self.text($0, 0),
+                    self.text($0, 1),
+                    sqlite3_column_int($0, 2) != 0,
+                    sqlite3_column_int($0, 3) != 0,
+                    sqlite3_column_double($0, 4),
+                    sqlite3_column_int($0, 5) != 0
+                )
+            }
+            guard let meta else {
+                throw Failure("找不到原始历史会话，未执行迁移")
+            }
+            guard let parsed = try JSONSerialization.jsonObject(with: Data(meta.history.utf8)) as? [Object] else {
+                throw Failure("历史会话上下文格式无效，未执行迁移")
+            }
+            try TaskRecovery.validate(parsed)
+
+            var rawEntries = [(title: String, body: String, presentation: String)]()
+            try run("SELECT title,body,COALESCE(presentation,'') FROM entries WHERE scope=? ORDER BY rowid", [id]) {
+                rawEntries.append((self.text($0, 0), self.text($0, 1), self.text($0, 2)))
+            }
+            let existingRecovery = try recovery(id)
+
+            let clonedID = Foundation.UUID().uuidString
+            try run("""
+                INSERT INTO conversations(id,scope,title,modified,pinned,active,draft,history,pending,legacy)
+                VALUES(?,?,?,?,?,0,?,?,0,?)
+                """, [
+                    clonedID,
+                    toScope,
+                    title,
+                    String(meta.modified),
+                    meta.pinned ? "1" : "0",
+                    meta.draft,
+                    meta.history,
+                    meta.legacy ? "1" : "0"
+                ])
+            for row in rawEntries {
+                try run("INSERT INTO entries(scope,title,body,presentation) VALUES (?,?,?,?)",
+                        [clonedID, row.title, row.body, row.presentation])
+            }
+            if let existingRecovery {
+                try run("""
+                    INSERT OR REPLACE INTO task_recovery(conversation,prompt,reason,checkpoints)
+                    VALUES(?,?,?,?)
+                    """, [clonedID, existingRecovery.prompt, existingRecovery.reason.rawValue, String(existingRecovery.checkpoints)])
+            } else if meta.pending {
+                let fallbackPrompt = rawEntries.last(where: { $0.title == "你" })?.body ?? meta.draft
+                if !fallbackPrompt.isEmpty {
+                    try run("""
+                        INSERT OR REPLACE INTO task_recovery(conversation,prompt,reason,checkpoints)
+                        VALUES(?,?,?,0)
+                        """, [clonedID, fallbackPrompt, TaskRecovery.Reason.crash.rawValue])
+                }
+            }
+            return clonedID
+        }
+    }
+
     func inspectDetached(scope: String, id: String) throws -> ConversationState {
         try Self.validateDetachedIdentity(scope:scope,id:id)
         return try readSnapshot {

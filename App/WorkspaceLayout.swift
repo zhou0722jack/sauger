@@ -18,6 +18,9 @@ struct WorkspaceLayout: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var folded = Set<String>()
     @State private var expandedWorktrees = Set<String>()
+    @State private var expandedBotSubagents = Set<String>()
+    @State private var expandedChatSubagents = Set<String>()
+    @State private var inspectingSubagent: ConversationSubagent?
     @State private var relativeClock = Date()
     @State private var sidebarSheet: SidebarSheet?
 
@@ -51,8 +54,13 @@ struct WorkspaceLayout: View {
     }
 
     private func closeTab(_ id:String) {
-        guard !app.busy, let project = app.folder?.lastPathComponent,
-              !chatStatus.isRunning(chatID:id,project:project) else { return }
+        guard !app.busy else { return }
+        if app.currentBot != nil {
+            guard id != app.botSummaries[app.currentBot?.id ?? ""]?.homeID else { return }
+        } else {
+            guard let project = app.folder?.lastPathComponent,
+                  !chatStatus.isRunning(chatID:id,project:project) else { return }
+        }
         let scope = app.scope
         if id == app.currentID {
             if let next = tabs.first(where:{ $0.id != id && $0.id != app.splitSession?.currentID }) { app.switchChat(next.id) }
@@ -89,25 +97,83 @@ struct WorkspaceLayout: View {
         }
     }
 
-    var body: some View {
+    @ViewBuilder
+    private func chatWorkspaceArea(
+        metrics: WorkspaceLayoutMetrics,
+        inline: Bool,
+        inspector: CGFloat,
+        browserInline: Bool
+    ) -> some View {
+        ZStack {
+            HStack(spacing:0) {
+                Chat(openBotWorkspaceSettings:{
+                    guard app.currentBot != nil else { return }
+                    withAnimation(.easeInOut(duration:0.18)) {
+                        app.browserPresented = false
+                        tray = false
+                        tool = nil
+                        botPanelSettingsSubpage = .workspace
+                        botPanelInSettings = true
+                        botPanel = true
+                    }
+                }).id(app.currentID ?? app.currentBot?.id ?? "empty")
+                    .frame(minWidth:0,maxWidth:.infinity).clipped()
+                if let secondary = app.splitSession {
+                    Divider()
+                    SplitChatPane(session:secondary) { app.closeSplitChat() }
+                        .frame(minWidth:0,maxWidth:.infinity).clipped()
+                } else if let terminal = app.splitTerminal {
+                    Divider()
+                    SplitTerminalPane(controller:terminal) { app.closeSplitTerminal() }
+                        .frame(minWidth:0,maxWidth:.infinity).clipped()
+                } else if !metrics.simulatorFullScreenCompact, let simulator = app.splitSimulator {
+                    Divider()
+                    SplitSimulatorPane(controller:simulator,compactBackButton:false) { app.closeSplitSimulator() }
+                        .frame(minWidth:0,maxWidth:.infinity).clipped()
+                } else if browserInline, let browser = app.browser {
+                    Divider()
+                    BrowserWorkspace(browser:browser,close:{ app.browserPresented = false })
+                        .frame(minWidth:0,maxWidth:.infinity).clipped()
+                }
+                if inline, let tool {
+                    Divider()
+                    WorkspaceInspector(tool:tool) { self.tool = nil }
+                        .id(app.activeWorkspaceRoot).frame(width:inspector)
+                }
+            }
+            if metrics.simulatorFullScreenCompact, let simulator = app.splitSimulator {
+                SplitSimulatorPane(controller:simulator,compactBackButton:true) { app.closeSplitSimulator() }
+                    .frame(maxWidth:.infinity,maxHeight:.infinity)
+                    .background(Color.white)
+                    .transition(.move(edge:.trailing))
+            }
+        }
+    }
+
+    private var mainGeometryContent: some View {
         GeometryReader { proxy in
-            let wide = proxy.size.width >= 740
             let expanded = tray && app.tab == 0
             let botPanelWanted = botPanel && app.currentBot != nil && app.tab == 0
-            let rail = max(238,min(344,proxy.size.width * 0.227))
-            let inspector = max(284,min(415,proxy.size.width * 0.241))
-            let botPanelWidth = max(292,min(352,proxy.size.width * 0.275))
-            let split = app.splitSession != nil
-            let browserInline = app.browserPresented && !split && wide && !expanded && !botPanelWanted
-            let inline = expanded && wide && (!split || proxy.size.width >= 1024)
-            let botPanelInline = botPanelWanted && wide && !split && !browserInline && !expanded
-            let minimumChat: CGFloat = split || browserInline ? 640 : (botPanelInline ? 290 : 330)
-            let showRail = inline && (tool == nil || proxy.size.width >= rail + inspector + minimumChat)
-            let reserved = (showRail ? rail : 0)
-                + (inline && tool != nil ? inspector : 0)
-                + (botPanelInline ? botPanelWidth : 0)
-            let width = max(210,min(300,proxy.size.width * 0.205))
-            let shown = wide && !collapsed && proxy.size.width - reserved - width >= minimumChat
+            let metrics = WorkspaceLayoutMetrics.compute(
+                width: Double(proxy.size.width),
+                collapsed: collapsed,
+                trayWanted: expanded,
+                hasTool: tool != nil,
+                botPanelWanted: botPanelWanted,
+                browserWanted: app.browserPresented,
+                rightPane: app.currentRightPaneState
+            )
+            let wide = metrics.wide
+            let rail = CGFloat(metrics.railWidth)
+            let inspector = CGFloat(metrics.inspectorWidth)
+            let botPanelWidth = CGFloat(metrics.botPanelWidth)
+            let split = metrics.split
+            let browserInline = metrics.browserInline
+            let inline = metrics.trayInline
+            let botPanelInline = metrics.botPanelInline
+            let showRail = metrics.showRail
+            let width = CGFloat(metrics.sidebarWidth)
+            let shown = metrics.showSidebar
             HStack(spacing:0) {
                 if shown {
                     shelf.frame(width:width).transition(.move(edge:.leading))
@@ -139,25 +205,33 @@ struct WorkspaceLayout: View {
                                     botPanelSettingsSubpage = nil
                                 }
                             }
+                        },terminalVisible:app.splitTerminal != nil,openTerminal:{
+                            if app.openSplitTerminal() {
+                                withAnimation(.easeInOut(duration:0.18)) {
+                                    tray = false
+                                    tool = nil
+                                    botPanel = false
+                                    app.browserPresented = false
+                                    app.shelf = false
+                                }
+                            }
+                        },simulatorVisible:app.splitSimulator != nil,openSimulator:{
+                            if app.openSplitSimulator() {
+                                withAnimation(.easeInOut(duration:0.18)) {
+                                    tray = false
+                                    tool = nil
+                                    botPanel = false
+                                    app.browserPresented = false
+                                    app.shelf = false
+                                }
+                            }
                         })
-                        HStack(spacing:0) {
-                            Chat().id(app.currentID ?? app.currentBot?.id ?? "empty")
-                                .frame(minWidth:0,maxWidth:.infinity).clipped()
-                            if let secondary = app.splitSession {
-                                Divider()
-                                SplitChatPane(session:secondary) { app.closeSplitChat() }
-                                    .frame(minWidth:0,maxWidth:.infinity).clipped()
-                            } else if browserInline, let browser = app.browser {
-                                Divider()
-                                BrowserWorkspace(browser:browser,close:{ app.browserPresented = false })
-                                    .frame(minWidth:0,maxWidth:.infinity).clipped()
-                            }
-                            if inline, let tool {
-                                Divider()
-                                WorkspaceInspector(tool:tool) { self.tool = nil }
-                                    .id(app.folder).frame(width:inspector)
-                            }
-                        }
+                        chatWorkspaceArea(
+                            metrics: metrics,
+                            inline: inline,
+                            inspector: inspector,
+                            browserInline: browserInline
+                        )
                     } else {
                         if !shown {
                             VStack(spacing:0) {
@@ -189,7 +263,7 @@ struct WorkspaceLayout: View {
             .background(Color.white)
             .sheet(isPresented:Binding(get:{ expanded && !inline },set:{ if !$0 { tray = false; tool = nil } })) {
                 if let tool {
-                    WorkspaceInspector(tool:tool) { self.tool = nil }.id(app.folder)
+                    WorkspaceInspector(tool:tool) { self.tool = nil }.id(app.activeWorkspaceRoot)
                 } else { sideTray(compact:true) }
             }
             .sheet(isPresented:Binding(
@@ -217,6 +291,10 @@ struct WorkspaceLayout: View {
             .onChange(of:wide) { _,value in if value { app.shelf = false } }
         }
         .background(Color.white.ignoresSafeArea())
+    }
+
+    var body: some View {
+        mainGeometryContent
         .sheet(isPresented:$app.showBots,onDismiss:{ app.refreshBots(); app.focusedBotID = nil }) {
             BotHub(session:app)
         }
@@ -237,6 +315,9 @@ struct WorkspaceLayout: View {
         .sheet(item:$activeGroupRoom,onDismiss:{ app.refreshBotGroups() }) { room in
             BotGroupRoomSheet(session:app,room:room)
         }
+        .sheet(item:$inspectingSubagent,onDismiss:{ app.refreshSubagentBindings() }) { item in
+            SubagentDetailSheet(item:item,session:app)
+        }
         .onChange(of:app.currentBot?.id) { previous,current in
             if current == nil {
                 botPanel = false
@@ -253,6 +334,13 @@ struct WorkspaceLayout: View {
                 relativeClock = Date()
                 await app.tickBots()
                 do { try await Task.sleep(for:.seconds(30)) } catch { break }
+            }
+        }
+        .task(id:app.hasActiveAutoCommitCountdowns) {
+            guard app.hasActiveAutoCommitCountdowns else { return }
+            while !Task.isCancelled && app.hasActiveAutoCommitCountdowns {
+                app.processDueBotAutoCommits()
+                do { try await Task.sleep(for:.seconds(5)) } catch { break }
             }
         }
         .onAppear {
@@ -275,6 +363,12 @@ struct WorkspaceLayout: View {
         }
         .onChange(of:app.splitSession?.currentID) { _,id in
             if id != nil { tray = false; tool = nil; botPanel = false; app.browserPresented = false }
+        }
+        .onChange(of:app.splitTerminal?.id) { _,id in
+            if id != nil { tray = false; tool = nil; botPanel = false; app.browserPresented = false; app.shelf = false }
+        }
+        .onChange(of:app.splitSimulator?.id) { _,id in
+            if id != nil { tray = false; tool = nil; botPanel = false; app.browserPresented = false; app.shelf = false }
         }
         .onChange(of:app.scope) { _,_ in app.updateSidebar() }
         .onChange(of:app.projects.map(\.id)) { _,_ in app.updateSidebar() }
@@ -401,6 +495,7 @@ struct WorkspaceLayout: View {
                         if !folded.contains("bots") || !search.isEmpty {
                             ForEach(matchedBots) { bot in
                                 sidebarBotRow(bot)
+                                sidebarBotBoundSubagents(bot)
                             }
                             ForEach(matchedBotGroups) { room in
                                 sidebarBotGroupRow(room)
@@ -487,7 +582,9 @@ struct WorkspaceLayout: View {
                     .padding(.horizontal,11).frame(height:39).background(surface,in:Capsule())
                     .overlay(Capsule().stroke(Color.black.opacity(0.045),lineWidth:0.8))
                 Button {
-                    if app.folder == nil { go(1) } else { app.newChat() }
+                    if app.currentBot != nil { app.newChat() }
+                    else if app.folder == nil { go(1) }
+                    else { app.newChat() }
                 } label: {
                     Image(systemName:"plus").font(.system(size:16,weight:.medium))
                         .foregroundStyle(.white).frame(width:39,height:39).background(Color(white:0.09),in:Circle())
@@ -560,11 +657,13 @@ struct WorkspaceLayout: View {
         let isSelected = app.currentBot?.id == bot.id
         let isRunning = isSelected && app.busy
         let summary = app.botSummaries[bot.id]
+        let binding = app.botBindings[bot.id]
         let subtitle: String = {
             if isRunning { return app.activityPreview?.title ?? "正在回复..." }
             if !bot.enabled { return "已暂停" }
             if let preview = summary?.preview, !preview.isEmpty { return preview }
-            return bot.purpose.isEmpty ? "主聊天" : bot.purpose
+            if let binding { return "绑定 · \(binding.shortBadge)" }
+            return bot.purpose.isEmpty ? "独立工作空间" : bot.purpose
         }()
         let noticeCount = app.botNotices[bot.id] ?? 0
         return Button {
@@ -640,6 +739,90 @@ struct WorkspaceLayout: View {
             }
             .disabled(app.busy)
         }
+    }
+
+    @ViewBuilder
+    private func sidebarBotBoundSubagents(_ bot: BotIdentity) -> some View {
+        let grouped = app.subagents(forBotID: bot.id)
+        let totalCount = grouped.values.reduce(0) { $0 + $1.count }
+        if totalCount > 0 {
+            let isExpanded = expandedBotSubagents.contains(bot.id)
+            let runningCount = grouped.values.flatMap { $0 }.filter(\.isRunning).count
+            let homeID = app.botSummaries[bot.id]?.homeID
+            VStack(alignment: .leading, spacing: 2) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        if isExpanded { expandedBotSubagents.remove(bot.id) }
+                        else { expandedBotSubagents.insert(bot.id) }
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(muted)
+                            .frame(width: 12)
+                        Image(systemName: "person.2")
+                            .font(.system(size: 11))
+                            .foregroundStyle(runningCount > 0 ? Color.orange : muted)
+                        Text(runningCount > 0 ? "子代理 · \(runningCount) 个工作中（共 \(totalCount)）" : "子代理 · \(totalCount) 条")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(runningCount > 0 ? Color.orange : muted)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.leading, 56)
+                    .padding(.trailing, 14)
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("sidebar-bot-subagents-toggle-" + bot.id)
+
+                if isExpanded {
+                    ForEach(grouped.keys.sorted(), id: \.self) { convID in
+                        let items = grouped[convID] ?? []
+                        let label = (convID == homeID) ? "主聊天" : "任务会话 · \(convID.prefix(6))"
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(verbatim: label)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(muted)
+                                .padding(.leading, 68)
+                                .padding(.top, 2)
+                            ForEach(items) { item in
+                                sidebarSubagentItemRow(item, leadingIndent: 68)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.bottom, 4)
+        }
+    }
+
+    private func sidebarSubagentItemRow(_ item: ConversationSubagent, leadingIndent: CGFloat) -> some View {
+        Button {
+            inspectingSubagent = item
+        } label: {
+            HStack(spacing: 6) {
+                ModelFamilyIcon(modelID: item.model, accented: item.isRunning)
+                    .frame(width: 13, height: 13)
+                Text(verbatim: item.taskName)
+                    .font(.system(size: 12.5, weight: item.isRunning ? .semibold : .regular))
+                    .foregroundStyle(Color.primary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(verbatim: item.compactStatusLabel)
+                    .font(.system(size: 11))
+                    .foregroundStyle(item.isRunning || item.isRetainedWithNotice ? Color.orange : (item.isCountdownActive ? mint : muted))
+                    .lineLimit(1)
+            }
+            .padding(.leading, leadingIndent)
+            .padding(.trailing, 14)
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("sidebar-subagent-" + item.rawID)
     }
 
     private func sidebarBotGroupRow(_ room: BotGroup) -> some View {
@@ -991,7 +1174,21 @@ struct WorkspaceLayout: View {
                             modelID: effectiveModel,
                             selected: selected,
                             backgroundStatus: backgroundStatus,
-                            relativeClock: relativeClock
+                            relativeClock: relativeClock,
+                            boundSubagents: app.subagents(forProjectConversationID: item.id),
+                            subagentsExpanded: expandedChatSubagents.contains(item.id),
+                            toggleSubagents: {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    if expandedChatSubagents.contains(item.id) {
+                                        expandedChatSubagents.remove(item.id)
+                                    } else {
+                                        expandedChatSubagents.insert(item.id)
+                                    }
+                                }
+                            },
+                            onInspectSubagent: { subagent in
+                                inspectingSubagent = subagent
+                            }
                         )
                     }
                 }
@@ -1161,6 +1358,10 @@ private struct ConversationRow: View {
     let selected: Bool
     let backgroundStatus: ProjectChatStatus.Record?
     let relativeClock: Date
+    var boundSubagents: [ConversationSubagent] = []
+    var subagentsExpanded: Bool = false
+    var toggleSubagents: () -> Void = {}
+    var onInspectSubagent: (ConversationSubagent) -> Void = { _ in }
     @State private var title = ""
     @State private var renaming = false
     @State private var deleting = false
@@ -1170,50 +1371,105 @@ private struct ConversationRow: View {
         let targetBusy = backgroundStatus?.isRunning == true
         let displayDate = backgroundStatus?.updatedAt ?? item.modified
 
-        Button {
-            if selected { app.shelf = false; app.tab = 0 }
-            else if !app.busy && !targetBusy { app.openThread(project:project,id:item.id) }
-        } label: {
-            HStack(spacing:6) {
-                statusGlyph(isRunning: isRunning)
-                    .frame(width:14,height:14)
-                    .accessibilityHidden(true)
-                ModelFamilyIcon(modelID: modelID, accented: selected || item.count > 0)
-                    .frame(width:14,height:14)
-                Text(verbatim: item.title)
-                    .font(.system(size:13.5,weight: selected ? .medium : .regular))
-                    .foregroundStyle(Color.primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth:.infinity,alignment:.leading)
-                Text(verbatim: SidebarRelativeTime.format(displayDate, relativeTo: relativeClock))
-                    .font(.system(size:11.5))
-                    .foregroundStyle(muted)
-                    .fixedSize()
+        VStack(alignment: .leading, spacing: 2) {
+            Button {
+                if selected { app.shelf = false; app.tab = 0 }
+                else if !app.busy && !targetBusy { app.openThread(project:project,id:item.id) }
+            } label: {
+                HStack(spacing:6) {
+                    statusGlyph(isRunning: isRunning)
+                        .frame(width:14,height:14)
+                        .accessibilityHidden(true)
+                    ModelFamilyIcon(modelID: modelID, accented: selected || item.count > 0)
+                        .frame(width:14,height:14)
+                    Text(verbatim: item.title)
+                        .font(.system(size:13.5,weight: selected ? .medium : .regular))
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth:.infinity,alignment:.leading)
+                    Text(verbatim: SidebarRelativeTime.format(displayDate, relativeTo: relativeClock))
+                        .font(.system(size:11.5))
+                        .foregroundStyle(muted)
+                        .fixedSize()
+                }
+                .padding(.horizontal,8)
+                .padding(.vertical,6)
+                .frame(minHeight:32)
+                .contentShape(Rectangle())
+                .background(
+                    selected ? Color(white:0.935) : Color.clear,
+                    in: RoundedRectangle(cornerRadius:9,style:.continuous)
+                )
             }
-            .padding(.horizontal,8)
-            .padding(.vertical,6)
-            .frame(minHeight:32)
-            .contentShape(Rectangle())
-            .background(
-                selected ? Color(white:0.935) : Color.clear,
-                in: RoundedRectangle(cornerRadius:9,style:.continuous)
-            )
-        }
-        .padding(.leading,38)
-        .padding(.trailing,10)
-        .accessibilityIdentifier("thread-\(item.id)")
-        .accessibilityAddTraits(selected ? .isSelected : [])
-        .accessibilityValue(backgroundStatus?.accessibilityDescription ?? "")
-        .accessibilityHint(targetBusy ? "会话正在运行，完成后可切换" : (selected ? "当前会话" : "打开会话"))
-        .disabled(!selected && (app.busy || targetBusy))
-        .contextMenu {
-            Button(item.pinned ? "取消置顶" : "置顶",systemImage:"pin") { manage() }
-                .disabled(app.busy || targetBusy)
-            Button("重命名",systemImage:"pencil") { title = item.title; renaming = true }
-                .disabled(app.busy || targetBusy)
-            Button("删除会话",systemImage:"trash",role:.destructive) { deleting = true }
-                .disabled(app.busy || targetBusy)
+            .padding(.leading,38)
+            .padding(.trailing,10)
+            .accessibilityIdentifier("thread-\(item.id)")
+            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityValue(backgroundStatus?.accessibilityDescription ?? "")
+            .accessibilityHint(targetBusy ? "会话正在运行，完成后可打开" : (selected ? "当前会话" : "打开会话"))
+            .disabled(!selected && (app.busy || targetBusy))
+            .contextMenu {
+                Button(item.pinned ? "取消置顶" : "置顶",systemImage:"pin") { manage() }
+                    .disabled(app.busy || targetBusy)
+                Button("重命名",systemImage:"pencil") { title = item.title; renaming = true }
+                    .disabled(app.busy || targetBusy)
+                Button("删除会话",systemImage:"trash",role:.destructive) { deleting = true }
+                    .disabled(app.busy || targetBusy)
+            }
+
+            if !boundSubagents.isEmpty {
+                let runningCount = boundSubagents.filter(\.isRunning).count
+                Button(action: toggleSubagents) {
+                    HStack(spacing: 5) {
+                        Image(systemName: subagentsExpanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 9, weight: .semibold))
+                            .foregroundStyle(muted)
+                            .frame(width: 11)
+                        Image(systemName: "person.2")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(runningCount > 0 ? Color.orange : muted)
+                        Text(runningCount > 0 ? "\(runningCount) 个子代理工作中" : "子代理 · \(boundSubagents.count)")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(runningCount > 0 ? Color.orange : muted)
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.leading, 56)
+                    .padding(.trailing, 14)
+                    .padding(.vertical, 3)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("thread-subagents-toggle-\(item.id)")
+
+                if subagentsExpanded {
+                    ForEach(boundSubagents) { subagent in
+                        Button {
+                            onInspectSubagent(subagent)
+                        } label: {
+                            HStack(spacing: 6) {
+                                ModelFamilyIcon(modelID: subagent.model, accented: subagent.isRunning)
+                                    .frame(width: 12, height: 12)
+                                Text(verbatim: subagent.taskName)
+                                    .font(.system(size: 12, weight: subagent.isRunning ? .semibold : .regular))
+                                    .foregroundStyle(Color.primary)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Text(verbatim: subagent.compactStatusLabel)
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(subagent.isRunning ? Color.orange : muted)
+                                    .lineLimit(1)
+                            }
+                            .padding(.leading, 68)
+                            .padding(.trailing, 14)
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("thread-subagent-\(subagent.rawID)")
+                    }
+                }
+            }
         }
         .alert("重命名会话",isPresented:$renaming) {
             TextField("名称",text:$title)
