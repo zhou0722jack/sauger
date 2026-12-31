@@ -18,7 +18,7 @@ struct ChangedFilesCard: View {
                     Spacer()
                     Image(systemName:expanded ? "chevron.up" : "chevron.down")
                         .font(.system(size:10,weight:.medium)).foregroundStyle(muted)
-                }.padding(.horizontal,12).frame(minHeight:40).contentShape(Rectangle())
+                }.padding(.horizontal,12).frame(maxWidth:.infinity,minHeight:44,alignment:.leading).contentShape(Rectangle())
             }.accessibilityIdentifier("changed-files")
                 .accessibilityValue(expanded ? "已展开" : "已折叠")
             if expanded {
@@ -39,7 +39,7 @@ struct ChangedFilesCard: View {
                                     Counts(added:file.additions,deleted:file.deletions)
                                 }
                                 Image(systemName:"chevron.right").font(.system(size:10)).foregroundStyle(muted)
-                            }.padding(.horizontal,12).frame(minHeight:36).contentShape(Rectangle())
+                            }.padding(.horizontal,12).frame(maxWidth:.infinity,minHeight:44,alignment:.leading).contentShape(Rectangle())
                         }.accessibilityIdentifier("change-" + file.path)
                     }
                 }.padding(.vertical,4)

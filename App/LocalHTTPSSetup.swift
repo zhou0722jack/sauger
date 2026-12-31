@@ -103,36 +103,54 @@ struct LocalHTTPSSetup: View {
     @StateObject private var download = ProfileDownload()
     @State private var config: LoopbackIdentity?
     @State private var busy = false
+    @State private var loadFailed = false
     @State private var status = ""
     @State private var deleting = false
-    @State private var generating = false
 
     var body: some View {
         DisclosureGroup("本机安装 · HTTPS 设置") {
             VStack(alignment: .leading, spacing: 10) {
                 Toggle("使用已有 HTTPS P12", isOn: $external)
+                Text(InstallHost.names.joined(separator: "、")).font(.caption.monospaced()).textSelection(.enabled)
                 if external {
-                    Text("安装时选择服务器 P12 或 PFX，须含私钥、所需中间证书、服务器用途及 IP SAN 127.0.0.1，并受系统信任。开发者签名证书不能替代服务器证书。")
+                    Text("安装时选择受系统信任的服务器 P12 或 PFX，需含私钥、中间证书及服务器用途，并覆盖上列至少一个主机名。开发者签名证书不能替代服务器证书。")
                 } else {
                     Text("无需电脑。为此设备生成独立身份，根私钥签发后即释放，仅本机服务器私钥存入此设备的钥匙串。安装根证书会影响全系统信任，请仅信任自己生成、指纹相符的配置。")
                     if let config {
                         Text("\(config.name) · 服务器证书有效至 \(config.expires.formatted())")
                         Text("根证书 SHA-256\n" + NativeZip.digest(config.root).uppercased())
                             .font(.caption2.monospaced()).textSelection(.enabled)
-                        Button("下载本机公开描述文件") { download.open(config) }
-                        Text("1. 允许浏览器下载。建议使用 Safari。在「设置 → 已下载描述文件」核对名称、证书指纹与载荷，确认只有这一个根证书，再点安装。")
-                        Text("2. 在「设置 → 通用 → 关于本机 → 证书信任设置」为此根证书启用完全信任。返回这里检查后再安装 IPA。")
-                        Button("检查系统信任") {
-                            perform {
-                                _ = try InstallTLS.load(url: nil, password: "")
-                                return "本机 HTTPS 证书已受信任，安装时还将复测连接。"
+                        if config.needsRenewal {
+                            Text("旧版仅覆盖 IP 或证书已到期。请先在设置中移除上方名称的旧描述文件，然后点下方删除身份并重新生成、安装和信任新证书。原有开发签名不受影响。")
+                                .foregroundStyle(.orange)
+                        } else {
+                            Button("下载本机公开描述文件") { download.open(config) }
+                            Text("1. 允许浏览器下载。建议使用 Safari。在「设置 → 已下载描述文件」核对名称、证书指纹与载荷，确认只有这一个根证书，再点安装。")
+                            Text("2. 在「设置 → 通用 → 关于本机 → 证书信任设置」为此根证书启用完全信任。返回这里检查后再安装 IPA。")
+                            Button("检查证书与主机名信任") {
+                                perform {
+                                    _ = try InstallTLS.load(url: nil, password: "", after: nil)
+                                    return "本机 HTTPS 证书已受信任，安装时还将复测连接。"
+                                }
                             }
                         }
                         Text("3. 使用完毕或到期后，先到「设置 → 通用 → VPN 与设备管理」移除此描述文件，再删除本机身份。删除应用不会撤销系统信任。")
                         Button("删除本机 HTTPS 身份", role: .destructive) { deleting = true }
                     } else {
-                        Button("生成设备专用 HTTPS 身份") { generating = true }
+                        Text("服务器证书有效期 30 天。生成操作仅写入本机钥匙串，不会自动安装描述文件或更改系统信任。")
+                            .foregroundStyle(.secondary)
+                        Button("生成设备专用 HTTPS 身份") {
+                            perform {
+                                _ = try LoopbackIdentity.create()
+                                return "已生成。请下载并核对本机配置。"
+                            }
+                        }
+                        .disabled(busy)
+                        .accessibilityIdentifier("local-https-generate")
                     }
+                }
+                if loadFailed && !external {
+                    Button("清理损坏的本机 HTTPS 身份", role: .destructive) { deleting = true }
                 }
                 if busy { ProgressView() }
                 if !download.message.isEmpty { Text(download.message) }
@@ -144,10 +162,6 @@ struct LocalHTTPSSetup: View {
         }
         .task { perform { "" } }
         .onDisappear { download.stop() }
-        .alert("生成本机 HTTPS 身份？", isPresented: $generating) {
-            Button("生成") { perform { _ = try LoopbackIdentity.create(); return "已生成。请下载并核对本机配置。" } }
-            Button("取消", role: .cancel) {}
-        } message: { Text("服务器证书有效期 30 天。生成操作不会安装描述文件或更改系统信任。") }
         .alert("删除本机 HTTPS 身份？", isPresented: $deleting) {
             Button("删除", role: .destructive) {
                 download.stop()
@@ -168,7 +182,11 @@ struct LocalHTTPSSetup: View {
                 let result = try await Task.detached { (try work(), try LoopbackIdentity.load()) }.value
                 status = result.0
                 config = result.1
-            } catch { status = error.localizedDescription }
+                loadFailed = false
+            } catch {
+                loadFailed = config == nil
+                status = (error as? Failure)?.localizedDescription ?? "本机 HTTPS 配置无法读取，请解锁设备后重试。"
+            }
         }
     }
 }

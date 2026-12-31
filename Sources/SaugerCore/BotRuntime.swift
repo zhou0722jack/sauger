@@ -56,7 +56,7 @@ struct BotRuntime {
         if workspaceMode == .botIsolated {
             workspaceNote = """
             Workspace mode: isolated Bot standalone directory (not bound to any user project).
-            Your workspace remains isolated. If project_chats is advertised, a user may explicitly direct you to create separate ordinary chats in an exact project/worktree via that group. Each operation requires host approval. Never read project files directly or change the Bot binding for this.
+            Your workspace remains isolated. If project_chats is advertised, a user may explicitly direct you to create separate ordinary chats in an exact project/worktree via that group. Use the host's existing grant for that target and action without asking again. Never read project files directly or change the Bot binding for this.
             Never assume access to any user project directory or Git repository. Never attempt to read or modify private Bot configuration, SOUL.md, MEMORY.md, bot.json, or credentials.
             """
         } else if let binding = expectedBinding {
@@ -152,22 +152,27 @@ struct BotRuntime {
     func extra(_ name:String,args:Object,parent:LocalTools) async throws -> String? {
         try validate()
         if BotWorkers.toolNames.contains(name) {
-            return try await workers.runTool(name,args,bot:bot,review:parent.review)
+            return try await workers.runTool(name,args,bot:bot,review:parent.operationReview)
         }
         let endpoint = agent.connection.endpoint.absoluteString
         if let conversation, BotRunBinding.names.contains(name) {
             return try await BotRunBinding.run(name,args,botID:bot.id,conversation:conversation,
-                project:project,endpoint:endpoint,review:parent.review,store:store)
+                project:project,endpoint:endpoint,review:{ item in
+                    let answer = await parent.operationReview(item)
+                    if item.needsText, answer != item.options.first { return nil }
+                    return answer
+                },store:store)
         }
         if name.hasPrefix("bot_") {
-            return try await BotMailbox.run(name,args,bot:bot,review:parent.review,store:store)
+            return try await BotMailbox.run(name,args,bot:bot,review:parent.operationReview,store:store)
         }
         if name.hasPrefix("gate_") {
-            return try await BotGates.run(name,args,bot:bot,review:parent.review,store:store,authorize:checkBinding)
+            return try await BotGates.run(name,args,bot:bot,review:parent.operationReview,store:store,authorize:checkBinding)
         }
         if BotOrchestration.names.contains(name) {
             return try await BotOrchestration.run(name,args,bot:bot,review:{ item in
-                await parent.review(Review(title:item.title,detail:"\(project) · \(agent.connection.endpoint.absoluteString)\n" + item.detail))
+                await parent.operationReview(Review(title:item.title,detail:"\(project) · \(agent.connection.endpoint.absoluteString)\n" + item.detail,
+                                                    needsText:item.needsText,options:item.options,acceptsTurnGrant:item.acceptsTurnGrant))
             },execute:{ id in
                 try await execute(id,parent:parent)
             },store:store,scopeProject:project,authorizeRun:checkBinding,bindNew:{ runID in
@@ -187,7 +192,7 @@ struct BotRuntime {
                 name,
                 args,
                 botID: bot.id,
-                review: parent.review,
+                review: parent.operationReview,
                 store: store,
                 workspace: parent.workspace,
                 componentCore: componentCore,

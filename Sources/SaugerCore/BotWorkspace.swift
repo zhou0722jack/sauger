@@ -3,6 +3,13 @@ import Foundation
 import Darwin
 #elseif canImport(Glibc)
 import Glibc
+#if os(Linux)
+// Glibc's Swift overlay lacks statx. Foundation's creationDate on Linux is
+// ctime and changes on rename, so use the kernel's birth timestamp instead.
+@_silgen_name("statx")
+private func workspaceStatx(_ fd: Int32, _ path: UnsafePointer<CChar>, _ flags: Int32,
+                            _ mask: UInt32, _ output: UnsafeMutableRawPointer) -> Int32
+#endif
 #elseif os(Windows)
 import WinSDK
 #endif
@@ -348,47 +355,23 @@ enum BotWorkspace {
         }
     }
 
-    /// Updates pinned directory/Git fingerprints for Bots bound to a project (or its linked worktrees)
-    /// right after a verified safe legacy -> container migration. Preserves all Bot scope/chat/run bindings.
-    @discardableResult
-    static func refreshBindingsAfterMigration(
-        botIDs: [String],
-        projectStore: ProjectStore,
-        store: BotStore = .shared
-    ) throws -> Int {
-        guard !botIDs.isEmpty else { return 0 }
-        return try store.transaction {
-            var count = 0
-            for botID in botIDs {
-                guard let existing = try loadBinding(botID: botID, store: store) else { continue }
-                let url = try validatedProjectDirectory(folderID: existing.folderID, in: projectStore)
-                let dirFP = try directoryFingerprint(url)
-                let gitFP = try gitFingerprint(url)
-                let updated = try BotProjectBinding(
-                    folderID: existing.folderID,
-                    projectID: existing.projectID,
-                    isMainWorktree: existing.isMainWorktree,
-                    worktreeAdminName: existing.worktreeAdminName,
-                    branchHint: existing.branchHint,
-                    directoryFingerprint: dirFP,
-                    gitFingerprint: gitFP,
-                    boundAt: existing.boundAt
-                ).validated()
-                try store.save(updated, for: bindingKey(botID))
-                count += 1
-            }
-            return count
-        }
-    }
-
-    static func restoreBindingForMigration(
-        botID: String,
-        binding: BotProjectBinding,
-        store: BotStore = .shared
-    ) throws {
-        guard UUID(uuidString: botID) != nil else { return }
+    /// Only change fingerprints on a binding that still matches the pre-migration snapshot.
+    /// A replaced or rebound workspace must never be silently adopted by a migration.
+    static func setMigrationBinding(botID: String, from expected: BotProjectBinding,
+                                    to replacement: BotProjectBinding, store: BotStore) throws {
         try store.transaction {
-            try store.save(try binding.validated(), for: bindingKey(botID))
+            guard UUID(uuidString: botID) != nil, expected.folderID == replacement.folderID,
+                  let current = try loadBinding(botID: botID, store: store) else {
+                throw Failure("迁移时 Bot 绑定已移除")
+            }
+            if current == replacement { return }
+            guard current == expected, try !hasActiveWork(botID: botID, store: store) else {
+                throw Failure("迁移时 Bot 绑定已变更或正在执行任务")
+            }
+            try store.save(try replacement.validated(), for: bindingKey(botID))
+            guard try loadBinding(botID: botID, store: store) == replacement else {
+                throw Failure("Bot 绑定写入校验失败")
+            }
         }
     }
 
@@ -560,7 +543,7 @@ enum BotWorkspace {
 
     /// Returns a stable per-directory filesystem identity that changes if a directory
     /// is deleted and recreated with the exact same folder name.
-    static func directoryFingerprint(_ url: URL) throws -> String {
+    static func directoryFingerprint(_ url: URL, forMigration: Bool = false) throws -> String {
         guard url.isFileURL else { throw Failure("工作目录必须是本地文件目录") }
         guard !isSymbolicLink(url) else { throw Failure("不允许使用符号链接作为工作目录") }
         #if canImport(Darwin)
@@ -568,13 +551,16 @@ enum BotWorkspace {
         let rc = cleanFilePath(url).withCString { lstat($0, &st) }
         guard rc == 0 else { throw Failure("无法读取目录标识") }
         guard (st.st_mode & S_IFMT) == S_IFDIR else { throw Failure("目标不是本地文件夹") }
-        return "darwin:\(st.st_dev):\(st.st_ino)"
+        let id = "darwin:\(st.st_dev):\(st.st_ino)"
+        // Keep existing persisted Bot fingerprints readable. New transaction
+        // records additionally pin birth time to guard against inode reuse.
+        return forMigration ? "\(id):\(st.st_birthtimespec.tv_sec):\(st.st_birthtimespec.tv_nsec)" : id
         #elseif canImport(Glibc)
         var st = stat()
         let rc = cleanFilePath(url).withCString { lstat($0, &st) }
         guard rc == 0 else { throw Failure("无法读取目录标识") }
         guard (st.st_mode & S_IFMT) == S_IFDIR else { throw Failure("目标不是本地文件夹") }
-        return "linux:\(st.st_dev):\(st.st_ino)"
+        return "linux:\(st.st_dev):\(st.st_ino)" + birthTimeSuffix(url)
         #elseif os(Windows)
         return try windowsEntryFingerprint(url, expectDirectory: true)
         #else
@@ -587,7 +573,26 @@ enum BotWorkspace {
         #endif
     }
 
-    private static func regularFileFingerprint(_ url: URL) throws -> String {
+    #if canImport(Glibc)
+    private static func birthTimeSuffix(_ url: URL) -> String {
+        #if os(Linux)
+        // Linux UAPI struct statx is 256 bytes. stx_mask is at 0x00,
+        // stx_btime (seconds, nanoseconds) at 0x50, 0x58.
+        let birthTime: UInt32 = 0x800
+        return withUnsafeTemporaryAllocation(of: UInt64.self, capacity: 32) { buffer in
+            let raw = UnsafeMutableRawBufferPointer(buffer)
+            guard cleanFilePath(url).withCString({
+                workspaceStatx(AT_FDCWD, $0, AT_SYMLINK_NOFOLLOW, birthTime, raw.baseAddress!)
+            }) == 0, raw.load(as: UInt32.self) & birthTime != 0 else { return "" }
+            return ":\(raw.load(fromByteOffset: 0x50, as: Int64.self)):\(raw.load(fromByteOffset: 0x58, as: UInt32.self))"
+        }
+        #else
+        return ""
+        #endif
+    }
+    #endif
+
+    static func regularFileFingerprint(_ url: URL, forMigration: Bool = false) throws -> String {
         guard url.isFileURL, !isSymbolicLink(url) else { throw Failure("无效的 Git 元数据文件") }
         #if canImport(Darwin)
         var st = stat()
@@ -595,14 +600,15 @@ enum BotWorkspace {
         guard rc == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_nlink == 1 else {
             throw Failure("无效的 Git 元数据文件")
         }
-        return "darwin:\(st.st_dev):\(st.st_ino)"
+        let id = "darwin:\(st.st_dev):\(st.st_ino)"
+        return forMigration ? "\(id):\(st.st_birthtimespec.tv_sec):\(st.st_birthtimespec.tv_nsec)" : id
         #elseif canImport(Glibc)
         var st = stat()
         let rc = cleanFilePath(url).withCString { lstat($0, &st) }
         guard rc == 0, (st.st_mode & S_IFMT) == S_IFREG, st.st_nlink == 1 else {
             throw Failure("无效的 Git 元数据文件")
         }
-        return "linux:\(st.st_dev):\(st.st_ino)"
+        return "linux:\(st.st_dev):\(st.st_ino)" + birthTimeSuffix(url)
         #elseif os(Windows)
         return try windowsEntryFingerprint(url, expectDirectory: false)
         #else

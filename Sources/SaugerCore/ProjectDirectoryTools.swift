@@ -17,7 +17,7 @@ enum ProjectDirectoryTools {
                   let match = try store.projects().first(where:{ $0.id.utf8.elementsEqual(id.utf8) })
             else { throw Failure("目标项目不存在或名称无效") }
             url = try validatedDirectory(match.url,under:root)
-            identity = try directoryID(url)
+            identity = try BotWorkspace.directoryFingerprint(url)
         }
     }
 

@@ -174,16 +174,26 @@ struct SettingsBackButtonLabel: View {
 }
 
 private struct SettingsFormSurfaceModifier: ViewModifier {
+    @State private var containerWidth: CGFloat = 0
+
     func body(content: Content) -> some View {
-        GeometryReader { proxy in
-            let margin = SettingsPresentation.horizontalContentMargin(forWidth: Double(proxy.size.width)) ?? 0
-            content
-                .scrollContentBackground(.hidden)
-                .padding(.horizontal, CGFloat(margin))
-                .frame(width: proxy.size.width, height: proxy.size.height)
-                .background(surface)
-        }
-        .background(surface.ignoresSafeArea())
+        let margin = SettingsPresentation.horizontalContentMargin(forWidth: Double(containerWidth)) ?? 0
+        content
+            .scrollContentBackground(.hidden)
+            .padding(.horizontal, CGFloat(margin))
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(surface, ignoresSafeAreaEdges: .all)
+            .background {
+                GeometryReader { proxy in
+                    Color.clear
+                        .onChange(of: proxy.size.width, initial: true) { _, next in
+                            if next.isFinite, next > 0, abs(containerWidth - next) > 0.5 {
+                                containerWidth = next
+                            }
+                        }
+                }
+                .allowsHitTesting(false)
+            }
     }
 }
 

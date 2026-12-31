@@ -562,7 +562,7 @@ struct LocalAppRuntimeService: Sendable {
                             "picker_ipa_access_allowed": false,
                             "launched_native_binary": false,
                             "stage": lpCheck.allPassed ? "live_process_ready" : LocalRunStage.blockedByPlatform.rawValue,
-                            "boundary": "app_runtime 仅可尝试通过 LiveProcess 运行当前工作区源码。文件导入的 IPA 由用户在独立系统面板确认运行。容器启动不会安装到桌面。",
+                            "boundary": "app_runtime 的 native_run 仅处理当前工作区源码。导入的 IPA 需使用当前项目副本 ID 请求运行。容器启动不会安装到桌面。",
                             "nyxian_comparison": cap.nyxianPathComparison,
                             "blockers": lpCheck.allPassed ? ([] as [Object]) : NativeRunBlocker.iosOnDeviceBlockers.map { $0.toObject() }
                         ]
@@ -1250,7 +1250,7 @@ struct LocalAppRuntimeService: Sendable {
 /// honest native-run pipeline (reporting verified iOS install/launch blockers), live run status,
 /// redacted logs, and stop/cancel controls.
 ///
-/// Strictly isolated by workspace, permissions, and explicit user approval; zero Mac or remote
+/// Strictly isolated by workspace and live host permissions; zero Mac or remote
 /// dependency; never exports private keys, never allows arbitrary data signing, never fakes launch.
 /// Only the foreground workspace can consume panel commands. No UI means no
 /// deferred command, file access, synthetic success or cross-workspace fallback.
@@ -1287,7 +1287,7 @@ enum AppRuntimeTool {
     For export use export_unsigned_ipa or, when explicitly requested, signing_check then export_signed_ipa. Check signed, signing_verified, artifact_path and artifact_sha256. Pass the exported artifact_path as path to verify_signed_ipa and check verified.
     preview_validate checks compatibility only. Use panel_open, panel_status, device_list, device_set(device=iphone|ipad|custom id, orientation=portrait|landscape, zoom=25..100 percent of fit), entry_select(entry_id from capabilities), preview_run, preview_rerun, preview_stop, panel_close. The pane shows a single device. Rotation and resizing keep state. For native rerun stop the old run then repeat native_run.
     For a running supported preview only, use its run_id with preview_inspect, preview_tap(target=action ID), preview_input(target=binding ID, text=non-secret), preview_swipe(direction=up|down), preview_wait(text=expected visible model text, timeout_ms<=5000), preview_screenshot (workspace PNG). No native touch injection, inspection or screenshot. Do not send secrets. Use run_logs with offset and limit in bytes.
-    signing_config requests project settings and local certificate setup. import_request requests the system picker. ipa_manage opens the workspace library. ipa_list requires explicit approval to list metadata. ipa_run_request(ipa_id from that list) requires user confirmation in the app. Never pass external IPA paths to native_run. save_request, share_request and install_request take a successful export run_id. Only verified signed exports can request installation. All system requests need user interaction, including local HTTPS setup. A request never proves import, launch, saving, sharing or installation.
+    signing_config requests project settings and local certificate setup. import_request requests the system picker. ipa_manage opens the workspace library. ipa_list returns authorized project metadata. Use ipa_run_request only with an exact ipa_id from that list. Never pass external IPA paths to native_run. save_request, share_request and install_request take a successful export run_id. Only verified signed exports can request installation. Leave file selection, secrets, system prompts and trust settings to the user. A request never proves import, launch, saving, sharing or installation.
     """
 
     static func guidance(for specs: [Object]) -> String {
@@ -1300,7 +1300,7 @@ enum AppRuntimeTool {
     \(workflow)
     action = capabilities | signing_check | preview_validate | native_compile | export_unsigned_ipa | export_signed_ipa | verify_signed_ipa | native_run | run_status | run_logs | run_stop.
     Optional stage for native_compile = \(compileStages.joined(separator: " | ")) (default link), for native_run = \(runStages.joined(separator: " | ")) (default auto).
-    Optional sdk = iphoneos | none. On-device only, no source upload. Build, export, native_run and run_stop require explicit approval.
+    Optional sdk = iphoneos | none. On-device only, no source upload. Execute within the current host grant without asking again. Signing still requires configured project authorization.
     Never accesses, exports, or returns private keys or P12 passwords, never grants arbitrary data signing, never bypasses iOS protections, and never claims an app launched unless genuinely verified.
     """
 
@@ -1380,7 +1380,7 @@ enum AppRuntimeTool {
         if panelActions.contains(action) {
             let fingerprint = try BotWorkspace.directoryFingerprint(workspace.root)
             let command = args.mapValues { String(describing: $0) }
-            let scope = action.hasPrefix("ipa_") ? "涉及当前项目 IPA 库。列表会将名称、标识、摘要和副本 ID 提供给模型，运行必须在设备上再次确认。" :
+            let scope = action.hasPrefix("ipa_") ? "仅操作当前项目 IPA 库。列表会将名称、标识、摘要和副本 ID 提供给模型，运行需指定副本。" :
                 action == "preview_screenshot" ? "仅截取当前预览内容，在项目内新建 PNG，可能包含敏感界面信息。" :
                 "仅操作当前项目。预览界面和诊断结果可能返回模型，导入、分享、安装及签名设置须在设备上继续。"
             try await approve("模拟器 · \(projectName) · \(action)", scope + "\n" + (command["target"] ?? command["ipa_id"] ?? command["run_id"] ?? ""))

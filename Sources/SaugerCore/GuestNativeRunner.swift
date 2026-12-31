@@ -72,7 +72,7 @@ struct GuestRuntimePreflight: Equatable, Sendable {
     var summary: String {
         if allPassed {
             let team = hostTeamID ?? "未知"
-            return "LiveProcess 容器运行环境就绪（Team ID \(team) · get-task-allow 已启用）"
+            return "宿主预检通过（Team ID \(team)）。扩展加载、场景挂载和触控仍待验证。"
         }
         return blockingReasons.joined(separator: "；")
     }
@@ -90,7 +90,7 @@ struct GuestRuntimePreflight: Equatable, Sendable {
                 reasons.append("应用包内缺少完整的 PlugIns/LiveProcess.appex 扩展")
             }
             if !probe.extensionResolved {
-                let extra = probe.extensionResolveError.map { "：\($0)" } ?? ""
+                let extra = probe.extensionResolveError.map { "：\(GuestDiagnostic.clean($0))" } ?? ""
                 reasons.append("NSExtension 未能解析到 LiveProcess.appex\(extra)")
             }
             if probe.hostGetTaskAllow != true {
@@ -203,7 +203,7 @@ private final class GuestExitReceipt: @unchecked Sendable {
     }
     func message(_ id: String) -> String? {
         lock.withLock {
-            guard let (code, reason) = exits[id] ?? exits[""] else { return nil }
+            guard let (code, reason) = exits[id] ?? exits[""] ?? (id.isEmpty && exits.count == 1 ? exits.values.first : nil) else { return nil }
             return "进程提前退出（退出码 \(code)）：\(reason)"
         }
     }
@@ -395,6 +395,51 @@ final class LiveProcessBridgeBackend: GuestLaunchBackend, @unchecked Sendable {
 
 // MARK: - Incremental Log Reader
 
+/// Keep controller, tool error and retained logs on the same evidence. Extension
+/// output is untrusted. Only explicit loader messages can classify a load denial.
+enum GuestDiagnostic {
+    enum LoadFailure: String, Sendable {
+        case sandbox = "[扩展加载拒绝] iOS 文件系统沙盒阻止 mmap()，扩展无法执行此目录中的应用代码。宿主验签通过不代表扩展获准加载。可使用源码交互预览，或按开发签名流程单独安装应用。"
+        case signature = "[扩展加载拒绝] 扩展加载时系统拒绝了代码签名。请核对应用与扩展的正式签名和授权。"
+        case load = "[扩展加载失败] dlopen 未成功，尚未进入应用。"
+        case dataAccess = "[扩展数据访问失败] 扩展无法访问启动所需的数据目录。"
+        case entry = "[扩展入口失败] 未找到应用入口。"
+
+        static func detect(_ line: String) -> Self? {
+            let text = line.lowercased()
+            if text.contains("file system sandbox blocked mmap") { return .sandbox }
+            if text.contains("dlopen") && (text.contains("failed:") || text.contains("dlopen:")) {
+                if text.contains("code signature") || text.contains("library validation") { return .signature }
+                return .load
+            }
+            if text.contains("[saugerliveprocess] launch error: chdir(") { return .dataAccess }
+            if text.contains("[saugerliveprocess] sgbootstrapguestexecutable: failed to locate") { return .entry }
+            return nil
+        }
+    }
+
+    static func clean(_ text: String, workspace: URL? = nil) -> String {
+        // Scrub complete iOS paths (including spaces and /private aliases)
+        // before the general redactor can replace just their home prefix.
+        let paths = #"(?i)(?:file://)?/(?:private/)?(?:var|tmp|users|home|root|volumes|applications|library|system|opt|usr|mnt|documents|data|containers)/[^\n\r"'\)\],；。]*"#
+        let stripped = text.replacingOccurrences(of: paths, with: "<本机路径>", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)[a-z]:\\[^\n\r"'\)\],；。]*"#, with: "<本机路径>", options: .regularExpression)
+        return NativeRunRedactor.redact(stripped, workspaceRoot: workspace)
+    }
+
+    static func failure(load: LoadFailure?, fallback: String, exit: String?, workspace: URL?) -> String {
+        if let cause = load ?? LoadFailure.detect(fallback) ?? exit.flatMap(LoadFailure.detect) {
+            // Keep the exit code, not the bridge's speculative crash/signing explanation.
+            let detail = exit.map { String($0.prefix(while: { $0 != "：" })) } ?? ""
+            return cause.rawValue + (detail.isEmpty ? "" : " " + clean(detail, workspace: workspace))
+        }
+        // A bridge observer may report interruption without a reason. A code
+        // alone cannot identify a signature, entitlement or sandbox failure.
+        return clean(exit ?? fallback, workspace: workspace)
+            .replacingOccurrences(of: "（可能是签名、权限或崩溃）", with: "")
+    }
+}
+
 /// Non-blocking incremental UTF-8 file tailer for `<uuid>/Runtime/Data/tmp/guest-stdout.log`.
 final class GuestLogTailer: @unchecked Sendable {
     let fileURL: URL
@@ -408,37 +453,68 @@ final class GuestLogTailer: @unchecked Sendable {
         self.workspaceRoot = workspaceRoot
     }
 
-    /// Reads newly appended bytes since the previous call without blocking.
-    func readNewText() -> String? {
+    private var partial = Data()
+    private var droppingLine = false
+    private var failure: GuestDiagnostic.LoadFailure?
+    private var startup = true
+    var loadFailure: GuestDiagnostic.LoadFailure? { lock.withLock { failure } }
+    func didMount() { lock.withLock { startup = false } }
+
+    // A path, token, UTF-8 character or loader refusal can cross read boundaries.
+    // Redact complete lines only. Never emit a fragment of an oversized line.
+    func readNewText(final: Bool = false) -> String? {
         lock.lock()
         defer { lock.unlock() }
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            return nil
-        }
-        guard let handle = try? FileHandle(forReadingFrom: fileURL) else {
-            return nil
-        }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              (attrs[.referenceCount] as? NSNumber)?.intValue ?? 1 == 1,
+              let handle = try? FileHandle(forReadingFrom: fileURL) else { return nil }
         defer { try? handle.close() }
-        do {
-            let endPos = try handle.seekToEnd()
-            if endPos < offset {
-                // File was truncated or recreated.
-                offset = 0
+        var result = ""
+        func flush() {
+            let line = String(decoding: partial, as: UTF8.self)
+            if startup, let cause = GuestDiagnostic.LoadFailure.detect(line) {
+                if failure == nil || cause == .sandbox { failure = cause }
+                result += cause.rawValue + "\n"
+            } else if droppingLine {
+                result += "[超长日志行已省略]\n"
+            } else {
+                result += GuestDiagnostic.clean(line, workspace: workspaceRoot) + "\n"
             }
-            guard endPos > offset else {
-                return nil
-            }
-            try handle.seek(toOffset: offset)
-            let toRead = Int(min(UInt64(maxChunkBytes), endPos - offset))
-            guard let data = try handle.read(upToCount: toRead), !data.isEmpty else {
-                return nil
-            }
-            offset += UInt64(data.count)
-            let raw = String(decoding: data, as: UTF8.self)
-            return NativeRunRedactor.redact(raw, workspaceRoot: workspaceRoot)
-        } catch {
-            return nil
+            partial.removeAll(keepingCapacity: true)
+            droppingLine = false
         }
+        do {
+            let end = try handle.seekToEnd()
+            if end < offset { offset = 0; partial.removeAll(); droppingLine = false }
+            if final && end - offset > 1_048_576 {
+                offset = end - 1_048_576
+                partial.removeAll()
+                droppingLine = true
+                result += "[已跳过过早的输出，保留末尾诊断]\n"
+            }
+            if end > offset {
+                try handle.seek(toOffset: offset)
+                let size = min(Int(end - offset), final ? 1_048_576 : maxChunkBytes)
+                if let data = try handle.read(upToCount: size) {
+                    offset += UInt64(data.count)
+                    for byte in data {
+                        if byte == 10 { flush() }
+                        else if partial.count < 65_536 { partial.append(byte) }
+                        else { droppingLine = true }
+                    }
+                }
+            }
+            if final && !partial.isEmpty {
+                flush()
+            } else if startup && !partial.isEmpty {
+                // Do not report a launch while a loader refusal is buffered
+                // without its terminating newline.
+                if let cause = GuestDiagnostic.LoadFailure.detect(String(decoding: partial, as: UTF8.self)),
+                   failure == nil || cause == .sandbox { failure = cause }
+            }
+        } catch { return nil }
+        return result.isEmpty ? nil : result
     }
 }
 
@@ -533,13 +609,13 @@ actor GuestNativeRunner {
             setStage(.idle)
             throw CancellationError()
         } catch {
-            let msg = "源码编译打包失败：\(error.localizedDescription)"
+            let msg = "源码编译打包失败：\(GuestDiagnostic.clean(error.localizedDescription, workspace: workspace.root))"
             emitLog("[编译失败] \(msg)")
             setStage(.failed(msg))
             throw Failure(msg)
         }
 
-        let redactedBuildLog = NativeRunRedactor.redact(rawBuildOutput, workspaceRoot: workspace.root)
+        let redactedBuildLog = GuestDiagnostic.clean(rawBuildOutput, workspace: workspace.root)
         emitLog(redactedBuildLog)
 
         let parsed = Self.parseBuildOutput(rawBuildOutput)
@@ -576,7 +652,7 @@ actor GuestNativeRunner {
             setStage(.idle)
             throw CancellationError()
         } catch {
-            let msg = "准备 IPA 失败：\(error.localizedDescription)"
+            let msg = "准备 IPA 失败：\(GuestDiagnostic.clean(error.localizedDescription, workspace: workspace.root))"
             emitLog("[准备失败] \(msg)")
             setStage(.failed(msg))
             throw Failure(msg)
@@ -606,7 +682,7 @@ actor GuestNativeRunner {
         )
     }
 
-    /// Entry A: Runs any imported IPA container (auto-prepares if unprepared or if Team ID changed).
+    /// Entry A: Verify the exact selected archive and the private preparation receipt before reuse.
     func launchContainer(
         _ record: IPAContainer,
         in workspace: Workspace,
@@ -623,10 +699,22 @@ actor GuestNativeRunner {
 
         await stopActiveSession(quiet: true)
 
-        try await containerStore.verify(record, in: workspace)
-        var prepared: PreparedGuestRuntime? = forceReprepare
-            ? nil
-            : (try await containerStore.preparedRuntime(for: record, in: workspace))
+        emitLog("[宿主预检通过] 选定 IPA 副本 \(record.id.uuidString) · SHA-256 \(record.sha256.prefix(12))")
+        var prepared: PreparedGuestRuntime?
+        do {
+            try await containerStore.verify(record, in: workspace)
+            if !forceReprepare {
+                prepared = try await containerStore.preparedRuntime(for: record, in: workspace,
+                    certificateFingerprint: check.certificateStatus.record?.sha256Fingerprint)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            let message = "[副本复核失败] " + GuestDiagnostic.clean(error.localizedDescription, workspace: workspace.root)
+            emitLog(message)
+            setStage(.failed(message))
+            throw Failure(message)
+        }
 
         let needsPrepare: Bool = {
             guard let existing = prepared else { return true }
@@ -636,6 +724,14 @@ actor GuestNativeRunner {
             #endif
             let existingTeam = LiveProcessProbe.normalizeTeamID(existing.runtimeState.resignedTeamID)
             if let hostTeam = check.hostTeamID, existingTeam != hostTeam { return true }
+            let report = AppleCodeSignatureVerifier.verifyResignedGuestBundle(
+                at: existing.appBundleURL, expectedTeamID: existingTeam,
+                context: .from(certificateManager), now: now)
+            guard report.verified, report.bundleID == record.bundleID,
+                  report.cdHashSHA256 == existing.runtimeState.resignedCDHashSHA256 else {
+                emitLog("[缓存失效] 私有运行副本独立验签未通过，需从已核对的原包重新准备。")
+                return true
+            }
             return false
         }()
 
@@ -654,7 +750,7 @@ actor GuestNativeRunner {
                 setStage(.idle)
                 throw CancellationError()
             } catch {
-                let msg = "准备 IPA 运行容器失败：\(error.localizedDescription)"
+                let msg = "准备 IPA 运行容器失败：\(GuestDiagnostic.clean(error.localizedDescription, workspace: workspace.root))"
                 emitLog("[准备失败] \(msg)")
                 setStage(.failed(msg))
                 throw Failure(msg)
@@ -664,7 +760,7 @@ actor GuestNativeRunner {
                 emitLog("[准备完成] Dylib 化与重签通过 · Team=\(rt.resignedTeamID ?? "未知") · CDHash=\(cdShort)")
             }
         } else {
-            emitLog("[复用容器] \(record.name) 已完成 Dylib 化与同 Team ID（\(check.hostTeamID ?? "未知")）重签，直接拉起。")
+            emitLog("[复用容器] \(record.name) 已完成 Dylib 化与同 Team ID（\(check.hostTeamID ?? "未知")）重签。宿主检查与扩展实际加载分开判定。")
         }
 
         guard let ready = prepared else {
@@ -726,9 +822,19 @@ actor GuestNativeRunner {
 
         // Ensure tmp directory & fresh real-time stdout/stderr log file exist.
         let tmpDir = prepared.dataRootURL.appendingPathComponent("tmp", isDirectory: true)
-        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        guard !ProjectLayout.isSymbolicLink(prepared.dataRootURL), !ProjectLayout.isSymbolicLink(tmpDir) else {
+            throw Failure("运行数据目录包含链接，已停止启动。")
+        }
+        if !ProjectLayout.entryExists(tmpDir) {
+            try IPAStage.run("准备扩展数据目录") {
+                try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: false)
+            }
+        }
         let logFileURL = tmpDir.appendingPathComponent("guest-stdout.log")
-        try Data().write(to: logFileURL, options: .atomic)
+        guard !ProjectLayout.isSymbolicLink(logFileURL) else { throw Failure("运行日志文件已被替换。") }
+        try IPAStage.run("创建扩展诊断日志") {
+            try Data().write(to: logFileURL, options: .atomic)
+        }
 
         let token = UUID()
         launchToken = token
@@ -753,7 +859,13 @@ actor GuestNativeRunner {
             arguments: [prepared.executableURL.path]
         )
 
-        setStage(.activatingScene)
+        func startupFailure(_ fallback: String, exit: String? = nil) -> Failure {
+            let cause = finishLogs()
+            let message = GuestDiagnostic.failure(load: cause, fallback: fallback, exit: exit, workspace: workspace.root)
+            emitLog("[原生启动失败] " + message)
+            setStage(.failed(message))
+            return Failure(message)
+        }
         let result: GuestLaunchResult
         do {
             result = try await backend.launch(request: request) { [weak self] sid, code, reason in
@@ -766,26 +878,32 @@ actor GuestNativeRunner {
             setStage(.idle)
             throw CancellationError()
         } catch {
-            let msg = "拉起 LiveProcess 扩展失败：\(error.localizedDescription)"
-            emitLog("[启动失败] \(msg)")
-            setStage(.failed(msg))
-            throw Failure(msg)
+            guard launchToken == token, !Task.isCancelled else { throw CancellationError() }
+            throw startupFailure("[扩展拉起失败] " + error.localizedDescription, exit: receipt.message(""))
         }
 
+        guard launchToken == token, !Task.isCancelled else {
+            if !result.sessionID.isEmpty { backend.terminate(sessionID: result.sessionID) }
+            throw CancellationError()
+        }
+        if let tailer = activeLogTailer { pollLog(tailer) }
         // Strict honesty invariant: must have ok == true, valid PID, AND activated scene.
-        guard launchToken == token, !Task.isCancelled, receipt.message(result.sessionID) == nil, result.ok, result.pid > 0, result.sceneActivated, !result.sessionID.isEmpty,
+        guard receipt.message(result.sessionID) == nil, activeLogTailer?.loadFailure == nil,
+              result.ok, result.pid > 0, result.sceneActivated, !result.sessionID.isEmpty,
               backend.isRunning(sessionID: result.sessionID) else {
             let exitMessage = receipt.message(result.sessionID)
             if !result.sessionID.isEmpty {
                 backend.terminate(sessionID: result.sessionID)
             }
             guard launchToken == token, !Task.isCancelled else { throw CancellationError() }
-            let msg = exitMessage ?? result.error ?? "LiveProcess 进程拉起或原生 FBScene 激活未成功（pid=\(result.pid), sceneActivated=\(result.sceneActivated)）。"
-            emitLog("[激活失败] \(msg)")
-            setStage(.failed(msg))
-            throw Failure(msg)
+            let stage: String
+            if result.pid > 0 && result.sceneActivated && result.ok { stage = "[进程提前退出]" }
+            else if result.pid > 0 && !result.sceneActivated { stage = "[场景激活失败]" }
+            else { stage = "[扩展启动失败]" }
+            throw startupFailure(stage + " " + (result.error ?? "未能确认进程存活和场景激活。"), exit: exitMessage)
         }
 
+        setStage(.activatingScene)
         let session = GuestActiveSession(
             sessionID: result.sessionID,
             containerID: container.id,
@@ -811,6 +929,10 @@ actor GuestNativeRunner {
                 await Self.notify(session, root: rootPath, state: "attach")
             }
             let state = await backend.windowState(sessionID: session.sessionID)
+            if let tailer = activeLogTailer {
+                pollLog(tailer)
+                if tailer.loadFailure != nil { break }
+            }
             if previous != state { emitLog("[窗口] " + state.rawValue) }
             if state == .interactive && previous == .interactive { mounted = true; break }
             previous = state
@@ -818,27 +940,25 @@ actor GuestNativeRunner {
         }
         guard mounted, !Task.isCancelled, launchToken == token, receipt.message(session.sessionID) == nil,
               backend.isRunning(sessionID: session.sessionID) else {
-            let reason = receipt.message(session.sessionID) ?? (backend.isRunning(sessionID: session.sessionID)
-                ? (previous == .interactive ? "原生场景触控未稳定" : (previous ?? .detached).rawValue) : "进程提前退出")
+            let exit = receipt.message(session.sessionID)
+            let reason = backend.isRunning(sessionID: session.sessionID)
+                ? (previous == .interactive ? "原生场景触控未稳定" : (previous ?? .detached).rawValue) : "进程提前退出"
             backend.terminate(sessionID: session.sessionID)
             await Self.notify(session, root: rootPath, state: "failed")
             guard launchToken == token, !Task.isCancelled else { throw CancellationError() }
-            let message = "启动失败 · " + NativeRunRedactor.redact(reason, workspaceRoot: workspace.root)
-            emitLog(message)
-            setStage(.failed(message))
-            throw Failure(message)
+            throw startupFailure("启动失败 · " + reason, exit: exit)
         }
         await Self.notify(session, root: rootPath, state: "mounted")
-        guard launchToken == token, !Task.isCancelled, receipt.message(session.sessionID) == nil,
+        if let tailer = activeLogTailer { pollLog(tailer) }
+        guard launchToken == token, !Task.isCancelled, activeLogTailer?.loadFailure == nil, receipt.message(session.sessionID) == nil,
               backend.isRunning(sessionID: session.sessionID) else {
-            let reason = receipt.message(session.sessionID) ?? "原生场景挂载后进程已退出"
+            let exit = receipt.message(session.sessionID)
             backend.terminate(sessionID: session.sessionID)
             await Self.notify(session, root: rootPath, state: "failed")
             guard launchToken == token, !Task.isCancelled else { throw CancellationError() }
-            emitLog(reason)
-            setStage(.failed(reason))
-            throw Failure(reason)
+            throw startupFailure("原生场景挂载后进程已退出", exit: exit)
         }
+        activeLogTailer?.didMount()
         activeSession = session
         setStage(.running)
         emitLog("[4/4 · 原生运行中] \(session.appName) 已激活原生场景（PID \(session.pid) · 分支 \(session.iosBranch)）。")
@@ -853,16 +973,13 @@ actor GuestNativeRunner {
                                         userInfo: ["root": root, "state": state])
     }
 
-    private func finishLogs() {
+    @discardableResult private func finishLogs() -> GuestDiagnostic.LoadFailure? {
         logTailerTask?.cancel()
         logTailerTask = nil
-        if let tailer = activeLogTailer {
-            for _ in 0..<32 {
-                guard let text = tailer.readNewText() else { break }
-                emitLog(text)
-            }
-        }
+        guard let tailer = activeLogTailer else { return nil }
+        if let text = tailer.readNewText(final: true) { emitLog(text) }
         activeLogTailer = nil
+        return tailer.loadFailure
     }
 
     private func pollLog(_ tailer: GuestLogTailer) {
@@ -890,15 +1007,17 @@ actor GuestNativeRunner {
               sessionID.isEmpty || current.sessionID == sessionID else {
             return
         }
-        finishLogs()
+        let cause = finishLogs()
+        let safeReason = GuestDiagnostic.failure(load: cause, fallback: reason, exit: nil,
+                                                 workspace: sessionRoot.map { URL(fileURLWithPath: $0) })
         activeSession = nil
 
-        let note = reason.isEmpty
+        let note = safeReason.isEmpty
             ? "[进程退出] \(current.appName)（PID \(current.pid)）已退出，退出码 \(exitCode)。"
-            : "[进程退出] \(current.appName)（PID \(current.pid)）退出码 \(exitCode)：\(reason)"
+            : "[进程退出] \(current.appName)（PID \(current.pid)）退出码 \(exitCode)：\(safeReason)"
         emitLog(note)
         setStage(.exited(code: exitCode))
-        eventSink?(.sessionExited(sessionID: current.sessionID, exitCode: exitCode, reason: reason))
+        eventSink?(.sessionExited(sessionID: current.sessionID, exitCode: exitCode, reason: safeReason))
         await Self.notify(current, root: sessionRoot, state: "exited")
     }
 
@@ -909,7 +1028,7 @@ actor GuestNativeRunner {
 
     private func emitLog(_ text: String) {
         guard !text.isEmpty else { return }
-        eventSink?(.logAppended(NativeRunRedactor.redact(text, workspaceRoot: sessionRoot.map { URL(fileURLWithPath: $0) })))
+        eventSink?(.logAppended(GuestDiagnostic.clean(text, workspace: sessionRoot.map { URL(fileURLWithPath: $0) })))
     }
 
     private struct ParsedBuild {

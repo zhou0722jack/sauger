@@ -280,6 +280,14 @@ static void sg_apply_arguments(NSString *executablePath,
 
 static int SaugerLiveProcessMain(int argc, char *argv[])
 {
+    /* Preserve the extension's own sandbox container path before HOME is
+     * repointed at the Guest data container. The dyld mmap workaround uses
+     * LP_HOME_PATH as the scratch directory dyld is allowed to map from. */
+    const char *originalHome = NSHomeDirectory().fileSystemRepresentation;
+    if (originalHome && originalHome[0]) {
+        setenv("LP_HOME_PATH", originalHome, 1);
+    }
+
     /* Wait on the main run loop for SaugerLiveProcessHandler to receive a `launch` payload.
      * `ping` requests are answered inline on the run loop without calling CFRunLoopStop. */
     while (gPendingLaunchPayload == nil) {

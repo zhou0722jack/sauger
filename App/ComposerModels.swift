@@ -21,7 +21,8 @@ struct ComposerModels: View {
             }
             .frame(minHeight:36)
             .background(presented ? surface : Color.clear,in:Capsule())
-            .contentShape(Capsule())
+            .frame(minWidth:44,minHeight:44)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("选择模型和思考强度")
@@ -118,13 +119,22 @@ private struct ComposerModelList: View {
                 Text("选择模型").font(.system(size:16,weight:.semibold))
                 Text("\(models.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 Spacer()
-                if loading { ProgressView().controlSize(.small).frame(width:34,height:40) }
+                if loading { ProgressView().controlSize(.small).frame(width:44,height:44) }
                 else {
                     Button(action:refresh) {
-                        Image(systemName:"arrow.clockwise").frame(width:34,height:40)
+                        Image(systemName:"arrow.clockwise")
+                            .frame(width:44,height:44)
+                            .contentShape(Rectangle())
                     }.accessibilityLabel("拉取模型").accessibilityIdentifier("composer-refresh-models")
                 }
-                Button("完成") { dismiss() }.font(.subheadline.weight(.semibold)).frame(minHeight:40)
+                Button {
+                    dismiss()
+                } label: {
+                    Text("完成")
+                        .font(.subheadline.weight(.semibold))
+                        .frame(minWidth:44,minHeight:44)
+                        .contentShape(Rectangle())
+                }
             }.padding(.horizontal,18).padding(.top,10)
             HStack(spacing:8) {
                 Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
@@ -132,10 +142,15 @@ private struct ComposerModelList: View {
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                     .submitLabel(.done).onSubmit { searching = false }
                 if !query.isEmpty {
-                    Button { query = "" } label: { Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary) }
+                    Button { query = "" } label: {
+                        Image(systemName:"xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width:36,height:38)
+                            .contentShape(Rectangle())
+                    }
                         .accessibilityLabel("清除搜索")
                 }
-            }.font(.subheadline).padding(.horizontal,12).frame(height:38)
+            }.font(.subheadline).padding(.leading,12).padding(.trailing, query.isEmpty ? 12 : 4).frame(height:38)
                 .background(surface,in:RoundedRectangle(cornerRadius:12)).padding(.horizontal,14).padding(.vertical,6)
             if !issue.isEmpty {
                 Text(verbatim:issue).font(.caption).foregroundStyle(.red).lineLimit(3).padding(.horizontal,16)

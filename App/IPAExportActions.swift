@@ -14,7 +14,10 @@ private struct IPAActivitySheet: UIViewControllerRepresentable {
 
 struct IPAExportActions: View {
     @ObservedObject var controller: SplitSimulatorController
-    @StateObject private var installer = LocalIPAInstaller()
+    @ObservedObject private var installer = LocalIPAInstaller.shared
+    @State private var mode = InstallMode.local
+    @State private var pendingRecordID: String?
+    @State private var verification: Task<Void, Never>?
     @State private var saveFile: IPAExportSnapshot?
     @State private var shareFile: IPAExportSnapshot?
     @State private var preparing = false
@@ -24,7 +27,8 @@ struct IPAExportActions: View {
     @State private var password = ""
     @State private var externalIdentity = false
     @State private var identity: URL?
-    @State private var confirming = false
+    @State private var enteringPassword = false
+    @State private var pendingRequest: SplitSimulatorController.PanelRequest?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -35,7 +39,7 @@ struct IPAExportActions: View {
             }
             .accessibilityIdentifier("simulator-export-signed-ipa")
             .buttonStyle(.borderedProminent)
-            .disabled(busy || !controller.signingPreflight.allRequirementsMet)
+            .disabled(busy || installer.active || controller.selectedEntry == nil || !controller.signingPreflight.allRequirementsMet)
             Button("导出未签名 IPA", systemImage: "archivebox") {
                 notice = ""
                 buildProgress = "正在启动编译器…"
@@ -43,13 +47,13 @@ struct IPAExportActions: View {
             }
             .accessibilityIdentifier("simulator-export-unsigned-ipa")
             .buttonStyle(.bordered)
-            .disabled(busy)
+            .disabled(busy || installer.active || controller.selectedEntry == nil)
             if let operation = controller.activeNativeOp {
                 ProgressView(buildProgress.isEmpty ? operation.rawValue : buildProgress)
             } else if preparing {
                 ProgressView("复核构建记录和 IPA 内容…")
             }
-            LocalHTTPSSetup(external: $externalIdentity).disabled(preparing || installer.active)
+            installSettings.disabled(preparing || installer.active)
             if let record = controller.exportResult {
                 Divider()
                 Text(record.signingVerified ? "已签名并通过独立验签" : "未签名 IPA").font(.headline)
@@ -60,20 +64,17 @@ struct IPAExportActions: View {
                     Button("分享", systemImage: "square.and.arrow.up") { export(record, share: true) }
                 }.buttonStyle(.bordered).disabled(busy)
                 if record.mode == .signedExport && record.signed && record.signingVerified {
-                    Button("安装到本机…", systemImage: "iphone.and.arrow.forward") {
+                    Button(installTitle(record), systemImage: "iphone.and.arrow.forward") {
                         beginInstall(record)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(busy)
+                    .disabled(busy || installer.active)
                     .accessibilityIdentifier("simulator-install-local")
-                    Text("需先配置受本机信任的 HTTPS 身份。开发签名还需设备在描述文件内、开启开发者模式，系统可能拒绝无线安装。")
+                    Text("开发签名还需设备在描述文件内、开启开发者模式，系统可能拒绝无线安装。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
-            if installer.active {
-                Button("停止本机服务", role: .destructive) { installer.stop() }
-            }
-            if !installer.status.isEmpty { Text(installer.status).font(.footnote) }
+            installState
             if !notice.isEmpty { Text(notice).font(.footnote).textSelection(.enabled) }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -83,13 +84,15 @@ struct IPAExportActions: View {
             buildProgress = title
         }
         .task {
+            if installer.active, installer.recordID == controller.exportResult?.id { mode = installer.currentMode }
             guard let request = controller.pendingRequest, let record = controller.exportResult else { return }
             controller.pendingRequest = nil
             do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-            guard controller.exportResult?.id == record.id, !busy else { return }
-            switch request {
-            case "save_request", "share_request": export(record, share: request == "share_request")
-            case "install_request": beginInstall(record)
+            guard request.isCurrent(), controller.detail == .signing, controller.workspaceIsCurrent,
+                  controller.exportResult == record, !busy else { return }
+            switch request.action {
+            case "save_request", "share_request": export(record, share: request.action == "share_request", request: request)
+            case "install_request" where !installer.active: beginInstall(record, request: request)
             default: break
             }
         }
@@ -100,64 +103,126 @@ struct IPAExportActions: View {
             }
         }
         .sheet(item: $shareFile) { file in IPAActivitySheet(snapshot: file) }
-        .alert("确认提交给 iOS 安装？", isPresented: $confirming) {
-            if externalIdentity { SecureField("本机 HTTPS 身份密码", text: $password) }
+        .alert("本机 HTTPS 身份密码", isPresented: $enteringPassword) {
+            SecureField("P12 或 PFX 密码", text: $password)
             Button("取消", role: .cancel) { clearPending() }
-            Button("确认安装") {
-                defer { clearPending() }
-                if let package, !externalIdentity || identity != nil {
-                    installer.start(package: package, url: identity, password: password)
-                }
-            }
+            Button("使用此身份安装") { submitInstall() }
         } message: {
             if let package {
-                Text("\(package.name) · \(package.bundleID) · \(package.kind.displayTitle)\n将通过临时本机 HTTPS 提供清单和 IPA，最多两分钟。此操作仅提交安装请求，最终由 iOS 决定。")
+                Text("\(package.name) · \(package.bundleID) · \(package.version)\n密码只用于读取所选 HTTPS 身份。安装结果由 iOS 决定。")
             }
         }
-        .onDisappear {
-            clearPending()
-            if installer.active { installer.stop() }
+        .onDisappear { clearPending() }
+    }
+
+    private var modeExplanation: String {
+        mode == .local
+            ? "清单与 IPA 仅在本机通过 HTTPS 提供。系统可能联网查询回环主机名，不会改用外部清单。"
+            : "需要联网。点按外部清单安装后，系统会向 https://api.palera.in/genPlist 提交应用名、包名、版本和含随机令牌的本机临时 URL。该第三方生成并控制安装清单，可能记录这些信息，请核对系统提示。IPA 仅由本机 HTTP 回环服务提供，不上传 IPA、证书或密钥。"
+    }
+
+    private var installSettings: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("安装方式", selection: $mode) {
+                Text("一键安装").tag(InstallMode.oneTap)
+                Text("本机证书").tag(InstallMode.local)
+            }.pickerStyle(.segmented)
+            Text(modeExplanation).font(.caption).foregroundStyle(.secondary)
+            if mode == .local {
+                Text("旧版 IP 证书请先在下方 HTTPS 设置中更新。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if mode == .local { LocalHTTPSSetup(external: $externalIdentity) }
+        }
+    }
+
+    private func installTitle(_ record: LocalRunRecord) -> String {
+        if installer.recordID == record.id && !installer.active {
+            return mode == .local ? "重新核验并重试本机安装…" : "重新核验并请求外部清单…"
+        }
+        return mode == .local ? "使用本机证书安装" : "使用外部清单安装"
+    }
+
+    @ViewBuilder private var installState: some View {
+        if installer.active, installer.recordID == controller.exportResult?.id {
+            Button("停止本机服务", role: .destructive) { installer.stop() }
+        }
+        if installer.active && installer.recordID != controller.exportResult?.id {
+            Text("另一个安装会话正在使用本机服务，最长三分钟。").font(.footnote)
+        } else if installer.recordID != nil, installer.recordID == controller.exportResult?.id {
+            Text(installer.status).font(.footnote)
+            if installer.total > 0 {
+                ProgressView(value: Double(installer.transferred), total: Double(installer.total)) {
+                    Text("IPA 已发送 \(installer.transferred) / \(installer.total) B").font(.caption)
+                }
+            }
+            DisclosureGroup("本机服务诊断") {
+                Text(installer.diagnostics.joined(separator: "\n"))
+                    .font(.caption.monospaced()).textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Text("提交后的回环请求不含自检，无法确认请求方身份或最终安装结果。停止后可重试，本机证书模式会优先尝试其他受信回环主机名。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
         }
     }
 
     private var busy: Bool {
-        preparing || installer.active || controller.isBuilding || controller.scanning || controller.selectedEntry == nil
+        preparing || controller.isBuilding || controller.scanning
     }
 
     private func clearPending() {
+        enteringPassword = false
+        verification?.cancel()
+        verification = nil
+        pendingRecordID = nil
+        pendingRequest = nil
         identity = nil
         package = nil
         password = ""
         preparing = false
     }
 
-    private func export(_ record: LocalRunRecord, share: Bool) {
+    private func export(_ record: LocalRunRecord, share: Bool, request: SplitSimulatorController.PanelRequest? = nil) {
+        guard !busy, controller.workspaceIsCurrent, controller.exportResult == record else { return }
         preparing = true
         notice = ""
-        Task {
-            defer { preparing = false }
+        verification = Task {
+            defer { preparing = false; verification = nil }
             do {
                 let workspace = try Workspace(controller.root, mode: controller.workspaceMode)
                 let snapshot = try await IPAContainerStore.shared.snapshot(record, in: workspace)
+                guard !Task.isCancelled, request?.isCurrent() != false, controller.detail == .signing,
+                      controller.workspaceIsCurrent, controller.exportResult == record else { return }
                 if share { shareFile = snapshot } else { saveFile = snapshot }
             } catch { notice = NativeRunRedactor.redact(error.localizedDescription, workspaceRoot: controller.root) }
         }
     }
 
-    private func beginInstall(_ record: LocalRunRecord) {
+    private func beginInstall(_ record: LocalRunRecord, request: SplitSimulatorController.PanelRequest? = nil) {
+        guard !busy, !installer.active, controller.workspaceIsCurrent, controller.exportResult == record else { return }
+        let step = IPAInstallAuthorization.next(mode:mode,externalIdentity:externalIdentity,userInitiated:request == nil)
+        guard step != .requireUserSelection else {
+            notice = "外部清单涉及第三方服务，请本人选择安装方式并发起安装。"
+            return
+        }
         preparing = true
         notice = ""
-        Task {
+        pendingRecordID = record.id
+        pendingRequest = request
+        verification = Task {
             do {
                 let workspace = try Workspace(controller.root, mode: controller.workspaceMode)
                 let verified = try await LocalInstallPackage.verified(record, in: workspace)
-                guard preparing, controller.exportResult?.id == record.id else { clearPending(); return }
+                guard !Task.isCancelled else { return }
+                guard preparing, request?.isCurrent() != false, controller.detail == .signing,
+                      controller.workspaceIsCurrent, controller.exportResult == record else { clearPending(); return }
                 package = verified
-                if !externalIdentity {
-                    confirming = true
+                if step == .submit {
+                    submitInstall()
                     return
                 }
                 ToolchainSystemFilePicker.present(contentTypes: [.item], asCopy: false, onPick: { url in
+                    guard preparing, pendingRecordID == record.id, package != nil else { return }
                     guard ["p12", "pfx"].contains(url.pathExtension.lowercased()) else {
                         notice = "请为本机 HTTPS 选择 .p12 或 .pfx 身份。"
                         clearPending()
@@ -170,17 +235,31 @@ struct IPAExportActions: View {
                     clearPending()
                 })
             } catch {
+                guard !Task.isCancelled else { return }
                 notice = NativeRunRedactor.redact(error.localizedDescription, workspaceRoot: controller.root)
                 clearPending()
             }
         }
     }
 
+    private func submitInstall() {
+        defer { clearPending() }
+        guard !Task.isCancelled, !installer.active, controller.detail == .signing, controller.workspaceIsCurrent,
+              let package, let id = pendingRecordID, let record = controller.exportResult, record.id == id,
+              (try? LocalRunSessionRegistry.shared.record(runID:id,workspaceRoot:controller.root)) == record,
+              pendingRequest?.isCurrent() != false, mode != .oneTap || pendingRequest == nil,
+              mode != .local || !externalIdentity || identity != nil else {
+            notice = "项目、导出记录或安装身份已变化，未提交安装。"
+            return
+        }
+        installer.start(package: package, recordID: id, mode: mode, url: identity, password: password)
+    }
+
     private func presentAfterPicker(_ attempts: Int = 15) {
-        guard package != nil else { return }
+        guard package != nil, identity != nil, mode == .local, externalIdentity else { return }
         if ToolchainSystemFilePicker.isModalTransitionInProgress() {
             guard attempts > 0 else { notice = "文件选择器尚未关闭，请重试。"; clearPending(); return }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { presentAfterPicker(attempts - 1) }
-        } else { confirming = true }
+        } else { enteringPassword = true }
     }
 }

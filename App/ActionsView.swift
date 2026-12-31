@@ -185,9 +185,8 @@ private struct ActionRunDetail: View {
     @State private var loading = false
     @State private var error: String?
     @State private var notice: String?
-    @State private var confirm = false
+    @State private var confirmCancel = false
     private var completed: Bool { run.status == "completed" }
-    private var action: String { completed ? "重新运行" : "取消运行" }
 
     var body: some View {
         List {
@@ -196,14 +195,28 @@ private struct ActionRunDetail: View {
                 if let url = URL(string: "https://github.com/\(repository)/actions/runs/\(run.id)") {
                     Link("在 GitHub 查看", destination: url)
                 }
-                Button(action, role: completed ? nil : .destructive) { confirm = true }
+                if completed {
+                    Button("重新运行") {
+                        trigger(.rerun)
+                    }
                     .disabled(loading)
-                    .confirmationDialog("\(action) #\(run.runNumber)？", isPresented: $confirm, titleVisibility: .visible) {
-                        Button(action, role: completed ? nil : .destructive) {
-                            let operation: GitHubActions.Operation = completed ? .rerun : .cancel
-                            Task { await reload(operation) }
-                        }
-                    } message: { Text("\(repository) · \(run.name ?? "工作流")") }
+                    .accessibilityIdentifier("action-run-rerun")
+                } else {
+                    Button("取消运行", role: .destructive) { confirmCancel = true }
+                        .disabled(loading)
+                        .accessibilityIdentifier("action-run-cancel")
+                        .confirmationDialog("取消运行 #\(run.runNumber)？", isPresented: $confirmCancel, titleVisibility: .visible) {
+                            Button("取消运行", role: .destructive) {
+                                trigger(.cancel)
+                            }
+                        } message: { Text("\(repository) · \(run.name ?? "工作流")") }
+                }
+            } footer: {
+                if completed {
+                    Text("重新运行将在 \(repository) 再次触发 #\(run.runNumber)（\(run.name ?? "工作流")），可能消耗 GitHub Actions 额度。")
+                } else {
+                    Text("取消运行会中止远端正在进行的 #\(run.runNumber) 任务。")
+                }
             }
             if loading { ProgressView() }
             if let notice { Text(notice).foregroundStyle(.secondary) }
@@ -245,9 +258,17 @@ private struct ActionRunDetail: View {
         .refreshable { await reload() }
     }
 
-    @MainActor private func reload(_ operation: GitHubActions.Operation? = nil) async {
+    @MainActor private func trigger(_ operation: GitHubActions.Operation) {
         guard !loading else { return }
         loading = true
+        Task { await reload(operation, alreadyLocked: true) }
+    }
+
+    @MainActor private func reload(_ operation: GitHubActions.Operation? = nil, alreadyLocked: Bool = false) async {
+        if !alreadyLocked {
+            guard !loading else { return }
+            loading = true
+        }
         defer { loading = false }
         error = nil
         notice = nil

@@ -14,6 +14,7 @@ struct GitHubSyncView: View {
     @State private var report = ""
     @State private var error = ""
     @State private var progress = ""
+    @State private var submitting = false
     @State private var picking = false
     private var project: GitHubProject? { try? GitHubProject(input) }
 
@@ -56,11 +57,17 @@ struct GitHubSyncView: View {
                     Button(Operation.clone.title,systemImage:"arrow.down.to.line") { execute(.clone) }
                         .disabled(project == nil).accessibilityIdentifier("github-checkout")
                 } else if origin == nil || project != origin {
-                    Button(Operation.bind.title) { pending = .bind }.disabled(project == nil)
+                    Button(Operation.bind.title) {
+                        if origin == nil { execute(.bind) }
+                        else { pending = .bind }
+                    }.disabled(project == nil)
                 }
             } header: { Text(cloning ? "克隆 GitHub 仓库" : "关联现有仓库") }
               footer: {
-                  if let project { Text(project.url).textSelection(.enabled) }
+                  if let project {
+                      Text(origin != nil && project != origin ? "\(project.url)（替换已有 origin 需二次确认）" : project.url)
+                          .textSelection(.enabled)
+                  }
                   else if !input.isEmpty { Text("请核对仓库名，仅支持 github.com。") }
               }
             if !progress.isEmpty { ProgressView(progress) }
@@ -69,15 +76,17 @@ struct GitHubSyncView: View {
             if !cloning, let origin, origin == project {
                 Section {
                     Button(Operation.fetch.title,systemImage:"arrow.down.circle") { execute(.fetch) }
-                    Button(Operation.pull.title,systemImage:"arrow.down.to.line") { pending = .pull }
+                    Button(Operation.pull.title,systemImage:"arrow.down.to.line") { execute(.pull) }
                         .disabled(branch.isEmpty)
-                    Button(Operation.push.title,systemImage:"arrow.up.to.line") { pending = .push }
+                    Button(Operation.push.title,systemImage:"arrow.up.to.line") { execute(.push) }
                         .disabled(login == nil || branch.isEmpty)
                     NavigationLink {
                         LocalGitView(session:session)
                     } label: { Label("分支、合并与储藏",systemImage:"arrow.triangle.branch") }
                 } header: { Text("同步") }
-                  footer: { Text("获取只更新远端引用。拉取仅快进到远端同名分支，若历史分叉，请手动合并或变基。") }
+                  footer: {
+                      Text("目标：\(origin.slug) · 分支 \(branch.isEmpty ? "未检出" : branch)。获取只更新远端引用；拉取仅快进本地同名分支（若历史分叉需手动合并或变基）；推送会将本地当前分支提交发至远端同名分支（不会强制推送），可能触发 Actions 构建。")
+                  }
             }
             if let project {
                 NavigationLink {
@@ -88,13 +97,13 @@ struct GitHubSyncView: View {
             }
         }
         .autocorrectionDisabled().textInputAutocapitalization(.never)
-        .disabled(session.busy)
+        .disabled(session.busy || submitting)
         .navigationTitle(cloning ? "从 GitHub 克隆" : "GitHub 同步")
         .navigationBarTitleDisplayMode(.inline)
         .navigationBarBackButtonHidden(!progress.isEmpty)
         .toolbar {
             if !cloning {
-                Button("刷新",systemImage:"arrow.clockwise") { reload() }.disabled(session.busy)
+                Button("刷新",systemImage:"arrow.clockwise") { reload() }.disabled(session.busy || submitting)
             }
         }
         .sheet(isPresented:$picking) { RepositoryPicker { input = $0 } }
@@ -103,19 +112,13 @@ struct GitHubSyncView: View {
                presenting:pending) { op in
             Button("取消",role:.cancel) {}
             Button("确认") { execute(op) }
-        } message: { op in
-            if op == .bind {
-                Text("将 \(session.activeProjectID ?? "") 的 origin 设置为 \(project?.url ?? "")。已有地址会被替换。")
-            } else if op == .push {
-                Text("将本地 \(branch) 的提交和历史推送至 \(project?.slug ?? "") 的同名分支。可能触发 Actions 构建。不会强制推送。")
-            } else {
-                Text("从 \(project?.slug ?? "") 拉取 \(branch) 并更新本地工作区。")
-            }
+        } message: { _ in
+            Text("将 \(session.activeProjectID ?? "") 的 origin 替换为 \(project?.url ?? "")。原有远端地址将被覆盖。")
         }
     }
 
     private func reload() {
-        guard !session.busy else { return }
+        guard !session.busy, !submitting else { return }
         do { login = try GitHubAccount.login() } catch { self.error = error.localizedDescription }
         guard !cloning, let root = session.folder else { return }
         branch = (try? GitOperations.run(root,"current")) ?? ""
@@ -124,18 +127,24 @@ struct GitHubSyncView: View {
     }
 
     private func execute(_ op: Operation) {
-        guard !session.busy, let project else { return }
+        guard !session.busy, !submitting, let project else { return }
+        if op == .push {
+            guard login != nil, !branch.isEmpty, origin == project else { return }
+        } else if op == .pull {
+            guard !branch.isEmpty, origin == project else { return }
+        }
         let root = session.folder
         let ref = op == .pull || op == .push ? branch : ""
         let name = destination.isEmpty ? project.name : destination
         let key: String
         do { key = op == .bind || login == nil ? "" : try GitHubAccount.token() }
         catch { self.error = error.localizedDescription; return }
+        submitting = true
         progress = op.title + "…"
         report = ""
         error = ""
         session.task = Task {
-            defer { session.task = nil; progress = ""; reload() }
+            defer { submitting = false; session.task = nil; progress = ""; reload() }
             do {
                 if op == .clone {
                     let docs = try FileManager.default.url(for:.documentDirectory,in:.userDomainMask,appropriateFor:nil,create:true)

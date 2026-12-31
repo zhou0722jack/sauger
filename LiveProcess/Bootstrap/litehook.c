@@ -51,6 +51,7 @@
 #include <dlfcn.h>
 #include <dispatch/dispatch.h>
 #include <ptrauth.h>
+#include <libkern/OSCacheControl.h>
 
 #if defined(__arm64__)
 #define _COMM_PAGE_START_ADDRESS (0x0000000FFFFFC000ULL)
@@ -145,6 +146,66 @@ static inline kern_return_t litehook_unprotect(vm_address_t addr, vm_size_t size
 {
     return litehook_vm_protect(mach_task_self(), addr, size, false,
                                VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+}
+
+static inline kern_return_t litehook_protect(vm_address_t addr, vm_size_t size)
+{
+    return litehook_vm_protect(mach_task_self(), addr, size, false,
+                               VM_PROT_READ | VM_PROT_EXECUTE);
+}
+
+#if defined(__arm64__)
+static uint32_t _lth_arm64_gen_movk(uint8_t x, uint16_t val, uint16_t lsl)
+{
+    uint32_t base = 0xF2800000u; /* movk xN, #imm16, LSL #shift */
+    uint32_t hw = 0;
+    if (lsl == 16) {
+        hw = 0x1u << 21;
+    } else if (lsl == 32) {
+        hw = 0x2u << 21;
+    } else if (lsl == 48) {
+        hw = 0x3u << 21;
+    }
+    return base | hw | ((uint32_t)val << 5) | (x & 0x1Fu);
+}
+
+static uint32_t _lth_arm64_gen_br(uint8_t x)
+{
+    return 0xD61F0000u | (((uint32_t)x & 0x1Fu) << 5); /* br xN */
+}
+#endif
+
+kern_return_t litehook_hook_function(void *source, void *target)
+{
+    if (!source || !target) {
+        return KERN_INVALID_ARGUMENT;
+    }
+#if defined(__arm64__)
+    uint32_t *toHook = (uint32_t *)ptrauth_strip(source, ptrauth_key_function_pointer);
+    uint64_t targetAddr = (uint64_t)ptrauth_strip(target, ptrauth_key_function_pointer);
+
+    kern_return_t kr = litehook_unprotect((vm_address_t)toHook, 5 * sizeof(uint32_t));
+    if (kr != KERN_SUCCESS) {
+        return kr;
+    }
+
+    toHook[0] = _lth_arm64_gen_movk(16, (uint16_t)(targetAddr >> 0), 0);
+    toHook[1] = _lth_arm64_gen_movk(16, (uint16_t)(targetAddr >> 16), 16);
+    toHook[2] = _lth_arm64_gen_movk(16, (uint16_t)(targetAddr >> 32), 32);
+    toHook[3] = _lth_arm64_gen_movk(16, (uint16_t)(targetAddr >> 48), 48);
+    toHook[4] = _lth_arm64_gen_br(16);
+    uint32_t hookSize = 5 * sizeof(uint32_t);
+
+    kr = litehook_protect((vm_address_t)toHook, hookSize);
+    if (kr != KERN_SUCCESS) {
+        return kr;
+    }
+
+    sys_icache_invalidate(toHook, hookSize);
+    return KERN_SUCCESS;
+#else
+    return KERN_NOT_SUPPORTED;
+#endif
 }
 
 const char *litehook_locate_dsc(void)

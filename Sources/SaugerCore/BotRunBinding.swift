@@ -405,6 +405,13 @@ enum BotRunBinding {
         let bindings = try readBindings(store: store)
         let coordBinding = bindings.first { $0.coordinator == coordinator }
         let targetOwner = bindings.first { $0.runID == targetRunID }
+        if let project = targetRun.scopeProject, !project.utf8.elementsEqual(coordinator.project.utf8) {
+            throw Failure("目标任务组属于其他工作空间，无法接管")
+        }
+        if let owner = targetOwner,
+           !owner.project.utf8.elementsEqual(coordinator.project.utf8) || owner.endpoint != coordinator.endpoint {
+            throw Failure("目标任务组绑定于其他工作空间或中转站，无法接管")
+        }
         var oldRunState: RunState?
         if let existing = coordBinding, existing.runID != targetRunID {
             let state = runState(id: existing.runID, botID: coordinator.botID, in: runs)
@@ -477,12 +484,15 @@ enum BotRunBinding {
             }
         }
         lines.append("")
-        lines.append("注意：运行记录不包含项目或中转站信息，请确认该任务组属于当前项目与中转站；批准后仅本会话可修改或执行该任务组。")
+        lines.append("绑定后仅本会话可修改或执行该任务组。历史记录缺少工作空间信息时，请先核对目标范围。")
         let detail = lines.joined(separator: "\n")
         guard detail.utf8.count <= maxReviewBytes else {
             throw Failure("审批内容超过 128 KiB，无法展示完整接管信息")
         }
-        return Review(title: title, detail: detail)
+        // Only the user can place a legacy unbound run in a new workspace.
+        let needsTarget = target.scopeProject == nil && snapshot.targetOwner == nil
+        return Review(title: title, detail: detail, needsText: needsTarget,
+                      options: needsTarget ? ["绑定到当前工作空间", "拒绝"] : [])
     }
 
     // MARK: - Persistence & Validation

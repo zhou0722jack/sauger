@@ -28,15 +28,28 @@ struct IPAExportPicker: UIViewControllerRepresentable {
     func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
 }
 
+/// Resolve the presenting window from the library sheet, not a different
+/// foreground window when iPad multitasking is in use.
+private struct IPAPickerAnchor: UIViewRepresentable {
+    final class Reference { weak var view: UIView? }
+    let reference: Reference
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        view.isUserInteractionEnabled = false
+        reference.view = view
+        return view
+    }
+    func updateUIView(_ view: UIView, context: Context) { reference.view = view }
+}
+
 struct IPAContainerPane: View {
     @ObservedObject var controller: SplitSimulatorController
     private let store = IPAContainerStore.shared
     @State private var records = [IPAContainer]()
     @State private var products = [IPAContainerStore.Product]()
     @State private var selected: UUID?
-    @State private var pendingDelete: IPAContainer?
     @State private var picking = false
-    @State private var pendingLaunch: IPAContainer?
+    @State private var anchor = IPAPickerAnchor.Reference()
     @State private var exportSnapshot: IPAExportSnapshot?
     @State private var operation: Task<Void, Never>?
     @State private var progress = ""
@@ -65,6 +78,7 @@ struct IPAContainerPane: View {
         }
         .background(Color.white)
         .font(.subheadline)
+        .background(IPAPickerAnchor(reference: anchor))
         .safeAreaInset(edge: .bottom) {
             if operation != nil || !message.isEmpty {
                 HStack(spacing: 8) {
@@ -103,39 +117,16 @@ struct IPAContainerPane: View {
             guard let request = controller.pendingRequest else { return }
             controller.pendingRequest = nil
             do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
-            if request == "ipa_run_request" { pendingLaunch = controller.requestedIPA }
-            if request == "import_request" { pickIPA() }
+            if let operation { await operation.value }
+            guard !Task.isCancelled, request.isCurrent(), controller.workspaceIsCurrent, controller.detail == .library else { return }
+            if request.action == "import_request" { pickIPA(request:request) }
         }
         .onDisappear { operation?.cancel() }
-        .alert("运行此 IPA？", isPresented: Binding(
-            get: { pendingLaunch != nil },
-            set: { if !$0 { pendingLaunch = nil } }
-        ), presenting: pendingLaunch) { item in
-            Button("运行") { controller.launchIPAContainer(item) }
-            Button("仅保留副本", role: .cancel) {}
-        } message: { item in
-            Text("\(item.name) · \(item.bundleID)\n只运行可信来源的应用。将自动解包、转换、本机重签并验签，然后尝试在分屏启动。")
-        }
         .sheet(item: $exportSnapshot) { snapshot in
             IPAExportPicker(snapshot: snapshot) { saved in
                 exportSnapshot = nil
                 if saved { failed = false; message = "已重新导出原始 IPA" }
             }
-        }
-        .alert("删除应用副本？", isPresented: Binding(
-            get: { pendingDelete != nil },
-            set: { if !$0 { pendingDelete = nil } }
-        ), presenting: pendingDelete) { item in
-            Button("删除此副本", role: .destructive) {
-                perform("正在删除副本") { workspace in
-                    try await store.delete(item.id, in: workspace)
-                    selected = nil
-                    return "已删除副本，原文件未更改"
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: { item in
-            Text("仅删除 \(item.name) \(item.version) (\(item.build)) 于 \(item.importedAt.formatted()) 导入的副本。原 IPA、源码及签名资料将保留。")
         }
     }
 
@@ -146,7 +137,7 @@ struct IPAContainerPane: View {
             #if SAUGER_LIVE_PROCESS
             if let preflight = controller.liveProcessPreflight {
                 if preflight.allPassed {
-                    Label("支持本机容器运行 · LiveProcess", systemImage: "play.rectangle.on.rectangle.fill")
+                    Label("LiveProcess 宿主预检通过", systemImage: "play.rectangle.on.rectangle.fill")
                         .font(.subheadline.bold())
                         .foregroundStyle(.green)
                     Text(verbatim: preflight.summary)
@@ -222,20 +213,28 @@ struct IPAContainerPane: View {
         .background(cardBackground, in: RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous))
     }
 
-    private func pickIPA() {
+    private func pickIPA(request: SplitSimulatorController.PanelRequest? = nil) {
+        guard !picking, operation == nil, controller.detail == .library else { return }
+        guard let window = anchor.view?.window else {
+            showError(Failure("项目窗口尚未就绪，请重试。"))
+            return
+        }
         picking = true
         ToolchainSystemFilePicker.present(
-            contentTypes: [.item], asCopy: true,
+            contentTypes: [.item], asCopy: true, window: window,
             onPick: { url in
                 picking = false
+                guard controller.detail == .library, request?.isCurrent() != false, controller.workspaceIsCurrent else { return }
                 perform("正在导入并复核 IPA") { workspace in
                     let item = try await store.importPickedFile(url, in: workspace)
                     selected = item.id
-                    if LiveProcessProbe.isCompiledIn { pendingLaunch = item }
-                    return "已保存 IPA 副本"
+                    return "已保存 IPA 副本，未运行"
                 }
             },
-            onCancel: { picking = false; reload() },
+            onCancel: {
+                picking = false
+                if controller.detail == .library { reload() }
+            },
             onError: { reason in picking = false; showError(Failure(reason)) }
         )
     }
@@ -286,8 +285,7 @@ struct IPAContainerPane: View {
                                 perform("正在校验项目产物") { workspace in
                                     let item = try await store.add(product, in: workspace)
                                     selected = item.id
-                                    if LiveProcessProbe.isCompiledIn { pendingLaunch = item }
-                                    return "已保存项目副本"
+                                    return "已保存项目副本，未运行"
                                 }
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
@@ -368,13 +366,14 @@ struct IPAContainerPane: View {
                         Text(verbatim: item.bundleID)
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        Text("\(item.version) (\(item.build)) · \(item.importedAt.formatted())")
+                        Text("\(item.version) (\(item.build)) · \(item.importedAt.formatted()) · \(item.id.uuidString.prefix(8))")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 4)
                     #if SAUGER_LIVE_PROCESS
                     Button {
+                        selected = item.id
                         controller.launchIPAContainer(item)
                     } label: {
                         Label("运行", systemImage: "play.fill")
@@ -386,7 +385,7 @@ struct IPAContainerPane: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(operation != nil || controller.isBuilding)
-                    .accessibilityIdentifier("simulator-ipa-quick-run")
+                    .accessibilityIdentifier("simulator-ipa-quick-run-\(item.id.uuidString)")
                     #endif
                 }
             }
@@ -417,6 +416,7 @@ struct IPAContainerPane: View {
         VStack(alignment: .leading, spacing: 8) {
             #if SAUGER_LIVE_PROCESS
             Button {
+                selected = item.id
                 controller.launchIPAContainer(item)
             } label: {
                 Label("运行原生 App", systemImage: "play.fill")
@@ -463,15 +463,27 @@ struct IPAContainerPane: View {
                 .disabled(operation != nil)
 
                 Button(role: .destructive) {
-                    pendingDelete = item
+                    perform("正在删除副本") { workspace in
+                        guard controller.activeGuestSession?.containerID != item.id, !controller.isBuilding,
+                              try await store.list(in:workspace).contains(where:{ $0.id == item.id && $0.sha256 == item.sha256 })
+                        else { throw Failure("此副本已变化或正在使用，无法删除。") }
+                        try Task.checkCancellation()
+                        guard controller.workspaceIsCurrent, controller.activeGuestSession?.containerID != item.id,
+                              !controller.isBuilding else { throw Failure("工作区或运行状态已变化。") }
+                        try await store.delete(item.id, in: workspace)
+                        selected = nil
+                        return "已删除副本，原文件未更改"
+                    }
                 } label: {
-                    Label("删除副本", systemImage: "trash")
+                    Label("删除此副本", systemImage: "trash")
                         .font(.caption.weight(.medium))
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(operation != nil)
+                .disabled(operation != nil || controller.isBuilding || controller.activeGuestSession?.containerID == item.id)
             }
+            Text("删除此副本会同时移除其运行数据，原始 IPA、源码与签名资料保留。")
+                .font(.caption2).foregroundStyle(.secondary)
         }
     }
 
@@ -479,7 +491,7 @@ struct IPAContainerPane: View {
         Divider()
         if let rt = item.runtime, rt.patchedToDylib {
             VStack(alignment: .leading, spacing: 4) {
-                Label("运行容器已准备（已转为 Dylib）", systemImage: "checkmark.seal")
+                Label("上次宿主准备记录", systemImage: "doc.text")
                     .font(.footnote.bold())
                     .foregroundStyle(.green)
                 Text("重签 Team ID：\(rt.resignedTeamID ?? "未知") · 嵌套重签：\(rt.nestedBinariesSigned) 项")
@@ -489,16 +501,16 @@ struct IPAContainerPane: View {
                         .font(.caption.monospaced())
                 }
                 if let lv = rt.kernelLVVerified {
-                    Text("内核 F_CHECK_LV：\(lv ? "通过" : "未通过")")
+                    Text("宿主 F_CHECK_LV：\(lv ? "通过" : "未通过")")
                         .font(.caption)
                         .foregroundStyle(lv ? Color.green : Color.orange)
                 } else {
-                    Text("内核 F_CHECK_LV：未评估")
+                    Text("宿主 F_CHECK_LV：未评估")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 #if SAUGER_LIVE_PROCESS
-                Text("容器已准备完成，可直接点击「运行原生 App」在右侧分屏拉起。")
+                Text("以上为宿主检查结果。扩展能否加载此应用仍由系统决定。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                 #else
@@ -526,7 +538,8 @@ struct IPAContainerPane: View {
         operation = Task { @MainActor in
             defer { operation = nil }
             do {
-                guard try BotWorkspace.directoryFingerprint(controller.root) == controller.directoryFingerprint else {
+                try Task.checkCancellation()
+                guard controller.workspaceIsCurrent, controller.detail == .library else {
                     throw Failure("项目目录已更换，请重新打开模拟器。")
                 }
                 let workspace = try Workspace(controller.root, mode: controller.workspaceMode)
@@ -540,7 +553,7 @@ struct IPAContainerPane: View {
 
     private func showError(_ error: Error) {
         failed = true
-        message = NativeRunRedactor.redact(error.localizedDescription, workspaceRoot: controller.root)
+        message = GuestDiagnostic.clean(error.localizedDescription, workspace: controller.root)
     }
 
     #if SAUGER_LIVE_PROCESS
@@ -554,12 +567,12 @@ struct IPAContainerPane: View {
         if let probe = liveProcessProbe {
             let teamCheck = probe.compareTeamID(certificateStatus: cap.signingStatus)
             Text("LiveProcess.appex：\(probe.isExtensionPresent ? "已内嵌" : "缺失")\(probe.extensionBundleID.isEmpty ? "" : " · \(probe.extensionBundleID)")")
-            Text("NSExtension 解析：\(probe.extensionResolved ? "已解析" : "未解析")\(probe.extensionResolveError.map { "（\($0)）" } ?? "")")
+            Text("NSExtension 解析：\(probe.extensionResolved ? "已解析" : "未解析")\(probe.extensionResolveError.map { "（\(GuestDiagnostic.clean($0))）" } ?? "")")
             Text("get-task-allow：宿主 \(Self.boolBadge(probe.hostGetTaskAllow)) · 扩展 \(Self.boolBadge(probe.extensionGetTaskAllow))")
             Text("Team ID 校验：\(teamCheck.summary)")
                 .foregroundStyle(teamCheck.status == .mismatched ? Color.orange : Color.primary)
             if let ping = liveProcessPingResult {
-                Text(ping.summaryLine)
+                Text(GuestDiagnostic.clean(ping.summaryLine))
                     .foregroundStyle(ping.ok ? Color.green : Color.red)
             }
         } else {

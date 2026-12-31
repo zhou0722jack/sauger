@@ -531,7 +531,9 @@ enum GitWorktrees {
         if meta.lastPathComponent == ".git" {
             return parent
         }
-        if meta.lastPathComponent == ProjectLayout.containerGitName {
+        // A linked worktree admin may itself be named "git".
+        if meta.lastPathComponent == ProjectLayout.containerGitName,
+           ProjectLayout.descriptor(for: root).layout == .containerGit {
             return parent.appendingPathComponent(ProjectLayout.containerMainName, isDirectory: true)
         }
         // Linked worktree admin dir: <main>/.git/worktrees/<adminName> OR <container>/git/worktrees/<adminName>

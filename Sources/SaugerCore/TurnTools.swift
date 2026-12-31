@@ -146,19 +146,19 @@ struct TurnTools {
                 projectKey: ComponentCore.projectKey(for: tools.workspace),
                 botID: botRuntime?.bot.id,
                 localExecutor: tools.localMCPExecutor,
-                review: tools.review
+                review: tools.operationReview
             )
         }
         if name == "web_search" || name == "read_webpage" {
-            return try await WebTools.run(name,args,review:tools.review)
+            return try await WebTools.run(name,args,review:tools.operationReview)
         }
-        if name == "propose_memory" { return try await memory.run(name,args,review:tools.review) }
+        if name == "propose_memory" { return try await memory.run(name,args,review:tools.operationReview) }
         #if SAUGER_NATIVE_GIT
         if name.hasPrefix("github_") {
-            return try await GitHubTools.run(name,args,workspace:tools.workspace,token:token,review:tools.review,git:github)
+            return try await GitHubTools.run(name,args,workspace:tools.workspace,token:token,review:tools.operationReview,git:github)
         }
         if name.hasPrefix("actions_") {
-            return try await builds.run(name,args,workspace:tools.workspace,token:token,review:tools.review)
+            return try await builds.run(name,args,workspace:tools.workspace,token:token,review:tools.operationReview)
         }
         #endif
         throw Failure("未提供此工具")
@@ -217,15 +217,18 @@ extension Agent {
         scope: NestedWorkers.Scope?,
         retainForBotAutoCommit: Bool
     ) async throws -> (history: [Object], provenance: ParallelWorkspace.AutoCommitProvenance?) {
-        try Task.checkCancellation()
+        try await parent.validateAccess()
+        guard !request.writable || !parent.readOnly else { throw Failure("只读上下文不能委派写入") }
         let agent = try configuredWorker(request)
         let copy = request.writable ? try ParallelWorkspace(root:parent.workspace.root, mode:parent.workspace.mode) : nil
         defer { copy?.cleanup() }
         let ws = try copy.map { try Workspace($0.root, mode:parent.workspace.mode) } ?? parent.workspace
-        var child = LocalTools(workspace:ws,shell:Shell(root:ws.root,enabled:request.writable,workspaceMode:parent.workspace.mode),
+        var child = LocalTools(workspace:ws,shell:Shell(root:ws.root,enabled:request.writable && parent.shell.enabled,
+                                                        workspaceMode:parent.workspace.mode,workerCopy:copy),
             review:{ _ in nil },emit:{ event in
                 if case .tool(let name,_,_) = event { parent.emit(.agent(request.taskName,"running",name)) }
             },fullAccess:{ request.writable },readOnly:!request.writable,isolated:request.writable)
+        child.validateTarget = parent.validateTarget
         let mode = request.writable
             ? "You have a fresh isolated text copy. Edit only assigned paths with apply_patch. Use simple local run/test commands. Conflict-free changes merge automatically. Re-read current files on every follow-up."
             : "Read-only investigation. Never claim to have edited or tested."
@@ -248,7 +251,7 @@ extension Agent {
         let plan = try copy.preview()
         var note = "副本未产生文件变更"
         if !plan.isEmpty {
-            let auto = await parent.fullAccess()
+            let auto = await parent.hasAutomaticAccess()
             if !auto, let team {
                 let approval = WorkerApprovals.mergeRequest(project:WorkerApprovals.projectID(for:parent.workspace.root),
                     worker:request,paths:plan.paths,summary:plan.summary)
@@ -256,9 +259,9 @@ extension Agent {
                 guard decision.isApproved else { throw Failure(decision.denialMessage) }
             } else if !auto {
                 let item = Review(title:"合并子代理 \(request.taskName) 的修改？",detail:plan.summary)
-                guard await parent.review(item) != nil else { throw Failure("未批准合并，项目未写入此副本") }
+                guard Review.permitsOperation(await parent.review(item)) else { throw Failure("未批准合并，项目未写入此副本") }
             }
-            try Task.checkCancellation()
+            try await parent.validateAccess()
             try team?.validate()
             try parent.validateWorkerMerge?()
             try copy.merge(plan)
@@ -289,6 +292,10 @@ extension LocalTools {
 
     static let isolatedTools = workerTools.union(["apply_patch","exec_command","write_stdin"])
     static func checkIsolatedCommand(_ text: String) throws {
+        if LinuxTerminal.script(text) != nil {
+            try RestrictedLinux.validate(text)
+            return
+        }
         let plan = try CommandLine(text)
         guard plan.steps.count == 1,let step = plan.steps.first,step.pipeline.count == 1,
               let command = step.pipeline.first, command.input == nil, command.output == nil,

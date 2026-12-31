@@ -578,6 +578,17 @@ final class ProjectContainerLayoutTests: XCTestCase {
 
         let preStatus = try runGit(["status", "--porcelain"], in: legacyURL)
         let preWTGitFile = try Data(contentsOf: linkedWTURL.appendingPathComponent(".git"))
+        func scope(_ root: URL) -> String {
+            ProjectChatCommands.ordinaryScope(folderID: ProjectLayout.projectID(for: root),
+                                              endpoint: endpoint.absoluteString, globalModel: "fixture")
+        }
+        let preScope = scope(legacyURL)
+        #if canImport(SQLite3)
+        let journal = try Journal(directory: support)
+        let chat = try journal.create(scope: preScope)
+        try journal.begin("legacy chat", id: chat)
+        let recovery = try journal.interrupt(id: chat, draft: "keep draft", reason: .cancelled)
+        #endif
 
         // Part B: Deterministic Rollback at every failure injection stage
         for stage in [
@@ -622,6 +633,16 @@ final class ProjectContainerLayoutTests: XCTestCase {
         XCTAssertEqual(migrated.updatedWorktrees, ["LegacyApp-wt"])
         XCTAssertEqual(migrated.updatedBotBindings, 2)
         XCTAssertTrue(migrated.signingPreserved)
+        XCTAssertEqual(scope(migrated.worktreeURL), preScope)
+        #if canImport(SQLite3)
+        let restored = try journal.restore(scope: scope(migrated.worktreeURL))
+        XCTAssertEqual(restored.id, chat)
+        XCTAssertEqual(restored.draft, "keep draft")
+        XCTAssertEqual(restored.recovery, recovery)
+        #endif
+        XCTAssertTrue(ProjectLayout.isDirectory(migrated.backupURL.appendingPathComponent("legacy-project/.git")))
+        XCTAssertTrue(ProjectLayout.entryExists(migrated.backupURL.appendingPathComponent("committed.json")))
+        XCTAssertEqual(try ProjectStore(documents: docs).project(named: "LegacyApp").layout, .containerGit)
 
         // Verify new container structure and complete Git + file preservation
         XCTAssertEqual(ProjectLayout.inspectContainer(legacyURL).layout, .containerGit)
@@ -812,5 +833,230 @@ final class ProjectContainerLayoutTests: XCTestCase {
         try await ipaStore.delete(importedNew.id, in: ws)
         let remainingIPAs = try await ipaStore.list(in: ws)
         XCTAssertEqual(remainingIPAs.map(\.id), [importedLegacy.id])
+    }
+
+    // MARK: - Recovery after interruption, including failures while rolling back
+
+    private func legacyFixture() throws -> (ProjectStore, URL, URL) {
+        let store = try ProjectStore(documents: docs, botStore: nil, signingStore: nil)
+        let legacy = store.root.appendingPathComponent("Original", isDirectory: true)
+        let linked = store.root.appendingPathComponent("Sibling", isDirectory: true)
+        try fm.createDirectory(at: legacy, withIntermediateDirectories: false)
+        _ = try runGit(["init", "-b", "topic/keep"], in: legacy)
+        try Data("committed".utf8).write(to: legacy.appendingPathComponent("note"))
+        _ = try runGit(["add", "note"], in: legacy)
+        _ = try runGit(["commit", "-m", "first"], in: legacy)
+        _ = try runGit(["worktree", "add", "-b", "sibling", linked.path], in: legacy)
+        _ = try runGit(["config", "core.worktree", ".."], in: legacy)
+        try Data("staged".utf8).write(to: legacy.appendingPathComponent("note"))
+        _ = try runGit(["add", "note"], in: legacy)
+        try Data("dirty".utf8).write(to: legacy.appendingPathComponent("note"))
+        try Data("hidden".utf8).write(to: legacy.appendingPathComponent(".untracked"))
+        try Data("sibling".utf8).write(to: linked.appendingPathComponent("dirty"))
+        return (store, legacy, linked)
+    }
+
+    func testMigrationBeforeFirstMoveAndInsufficientSpaceNeverReplaceOriginals() throws {
+        let (store, original, linked) = try legacyFixture()
+        let directory = try BotWorkspace.directoryFingerprint(original)
+        let git = try BotWorkspace.gitFingerprint(original)
+        let pointer = try BotWorkspace.gitFingerprint(linked)
+        let config = try Data(contentsOf: original.appendingPathComponent(".git/config"))
+        for hooks in [
+            ProjectMigration.Hooks(availableBytes: { 8 }),
+            ProjectMigration.Hooks(injectFailure: { stage in
+                if stage == .beforeFirstMove { throw Failure("before rename") }
+            }),
+            ProjectMigration.Hooks(injectFailure: { stage in
+                if stage == .afterBackupCopy {
+                    let base = try ProjectMigration.Backup.base(store.root)
+                    let copies = try FileManager.default.contentsOfDirectory(at: base, includingPropertiesForKeys: nil)
+                    for dir in copies where !ProjectLayout.entryExists(dir.appendingPathComponent("not-started.json")) {
+                        try Data("bad".utf8).write(to: dir.appendingPathComponent("legacy-project/.untracked"))
+                    }
+                }
+            })
+        ] {
+            XCTAssertThrowsError(try ProjectMigration.migrate(projectID: "Original", in: store,
+                botStore: nil, signingStore: nil, hooks: hooks)) {
+                XCTAssertFalse($0.localizedDescription.contains("已自动回滚"))
+            }
+            XCTAssertEqual(try BotWorkspace.directoryFingerprint(original), directory)
+            XCTAssertEqual(try BotWorkspace.gitFingerprint(original), git)
+            XCTAssertEqual(try BotWorkspace.gitFingerprint(linked), pointer)
+            XCTAssertEqual(try Data(contentsOf: original.appendingPathComponent(".git/config")), config)
+            XCTAssertEqual(try Data(contentsOf: original.appendingPathComponent(".untracked")), Data("hidden".utf8))
+            XCTAssertTrue(try ProjectMigration.pendingTransactions(root: store.root).isEmpty)
+        }
+    }
+
+    func testMigrationCrashAndRestartReplaysEveryRenameAndPartialBotUpdates() throws {
+        let (store, original, linked) = try legacyFixture()
+        let bots = BotStore(directory: support)
+        let signing = ProjectSigningStore(directory: support)
+        let key = ProjectLayout.stableSigningKey(for: original)
+        try signing.save(ProjectSigningConfig(projectKey: original.path, autoSignEnabled: true))
+        var originals = [String: BotProjectBinding]()
+        for folder in ["Original", "Sibling"] {
+            let bot = BotIdentity(name: folder, avatar: "mascot:A1")
+            try bots.upsert(bot)
+            originals[bot.id] = try BotWorkspace.bind(botID: bot.id,
+                target: BotWorkspaceTarget(folderID: folder, projectID: "Original", isMainWorktree: folder == "Original",
+                                           worktreeAdminName: folder == "Original" ? nil : folder, isRepository: true),
+                projectStore: store, store: bots)
+        }
+        let config = try Data(contentsOf: original.appendingPathComponent(".git/config"))
+        let index = try Data(contentsOf: original.appendingPathComponent(".git/index"))
+        let pointer = try BotWorkspace.gitFingerprint(linked)
+        let mainID = try BotWorkspace.directoryFingerprint(original)
+        let gitID = try BotWorkspace.gitFingerprint(original)
+        for stage in [ProjectMigration.FailureStage.beforeFirstMove, .afterGitMove, .afterMainMove,
+                      .afterStageAssembly, .afterOriginalParked, .afterLinkedRewrite, .afterSwapBeforeVerification,
+                      .afterBotWrite, .duringMetadataUpdate, .beforeRollback, .afterUnpublish,
+                      .afterReplacementParked, .afterGitRestored] {
+            let hooks = ProjectMigration.Hooks(injectFailure: { current in
+                if current == stage { throw ProjectMigration.Interrupted() }
+                if current == .duringMetadataUpdate { throw Failure("begin rollback") }
+            })
+            XCTAssertThrowsError(try ProjectMigration.migrate(projectID: "Original", in: store,
+                botStore: bots, signingStore: signing, hooks: hooks)) {
+                XCTAssertFalse($0.localizedDescription.contains("已自动回滚"), stage.rawValue)
+            }
+            let tx = try XCTUnwrap(ProjectMigration.pendingTransactions(root: store.root).first, stage.rawValue)
+            XCTAssertEqual(try Data(contentsOf: tx.backup.appendingPathComponent(".git/index")), index)
+            XCTAssertEqual(try Data(contentsOf: tx.backup.appendingPathComponent(".untracked")), Data("hidden".utf8))
+            let restarted = try ProjectStore(documents: docs, botStore: bots, signingStore: signing)
+            XCTAssertEqual(restarted.migrationRecoveryIssues, [], stage.rawValue)
+            XCTAssertTrue(try ProjectMigration.pendingTransactions(root: store.root).isEmpty, stage.rawValue)
+            XCTAssertEqual(try BotWorkspace.directoryFingerprint(original), mainID)
+            XCTAssertEqual(try BotWorkspace.gitFingerprint(original), gitID)
+            XCTAssertEqual(try BotWorkspace.gitFingerprint(linked), pointer)
+            XCTAssertEqual(try Data(contentsOf: original.appendingPathComponent(".git/config")), config)
+            XCTAssertEqual(try Data(contentsOf: original.appendingPathComponent(".git/index")), index)
+            XCTAssertEqual(try Data(contentsOf: original.appendingPathComponent("note")), Data("dirty".utf8))
+            XCTAssertEqual(try Data(contentsOf: linked.appendingPathComponent("dirty")), Data("sibling".utf8))
+            XCTAssertNil(signing.explicitConfig(projectKey: key))
+            XCTAssertTrue(signing.load(projectKey: original.path).autoSignEnabled)
+            for (id, before) in originals {
+                XCTAssertEqual(try BotWorkspace.loadBinding(botID: id, store: bots), before)
+                XCTAssertTrue(BotWorkspace.resolve(botID: id, store: bots, projectStore: restarted).isBoundHealthy)
+            }
+        }
+        XCTAssertEqual(try runGit(["show", ":note"], in: original), "staged")
+        XCTAssertEqual(try runGit(["branch", "--show-current"], in: linked), "sibling")
+    }
+
+    func testMigrationSameNameConflictKeepsBothDirectoriesUntilRetry() throws {
+        let (store, original, _) = try legacyFixture()
+        let originalID = try BotWorkspace.directoryFingerprint(original)
+        try fm.createDirectory(at: store.root.appendingPathComponent("Other"), withIntermediateDirectories: false)
+        let hooks = ProjectMigration.Hooks(injectFailure: { stage in
+            if stage == .afterMainMove {
+                try FileManager.default.createDirectory(at: original, withIntermediateDirectories: false)
+                try Data("new owner".utf8).write(to: original.appendingPathComponent("keep"))
+            }
+        })
+        XCTAssertThrowsError(try ProjectMigration.migrate(projectID: "Original", in: store,
+            botStore: nil, signingStore: nil, hooks: hooks)) {
+            XCTAssertTrue($0.localizedDescription.contains("恢复未完成"), $0.localizedDescription)
+            XCTAssertFalse($0.localizedDescription.contains("已自动回滚"))
+        }
+        let tx = try XCTUnwrap(ProjectMigration.pendingTransactions(root: store.root).first)
+        let blocked = try ProjectStore(documents: docs, botStore: nil, signingStore: nil)
+        XCTAssertEqual(blocked.migrationRecoveryIssues.count, 1)
+        XCTAssertEqual(try blocked.projects().map(\.id), ["Other"])
+        XCTAssertEqual(try Data(contentsOf: original.appendingPathComponent("keep")), Data("new owner".utf8))
+        XCTAssertEqual(try BotWorkspace.directoryFingerprint(tx.stage.appendingPathComponent("main")), originalID)
+        try ProjectMigration.Backup.compare(tx.stage.appendingPathComponent("main"), tx.backup)
+        try fm.moveItem(at: original, to: store.root.appendingPathComponent("NewOwner"))
+        let restarted = try ProjectStore(documents: docs, botStore: nil, signingStore: nil)
+        XCTAssertTrue(restarted.migrationRecoveryIssues.isEmpty)
+        XCTAssertEqual(try BotWorkspace.directoryFingerprint(original), originalID)
+        XCTAssertEqual(try runGit(["show", ":note"], in: original), "staged")
+        XCTAssertEqual(try Data(contentsOf: store.root.appendingPathComponent("NewOwner/keep")), Data("new owner".utf8))
+    }
+
+    func testMigrationRejectsReplacedLinkedPointerAndRetainsParkedOriginal() throws {
+        let (store, original, linked) = try legacyFixture()
+        let pointer = linked.appendingPathComponent(".git")
+        let before = try BotWorkspace.gitFingerprint(linked)
+        let hooks = ProjectMigration.Hooks(injectFailure: { stage in
+            if stage == .afterLinkedRewrite {
+                try Data("external edit".utf8).write(to: pointer, options: .atomic)
+                throw Failure("stop")
+            }
+        })
+        XCTAssertThrowsError(try ProjectMigration.migrate(projectID: "Original", in: store,
+            botStore: nil, signingStore: nil, hooks: hooks)) {
+            XCTAssertTrue($0.localizedDescription.contains("恢复未完成"), $0.localizedDescription)
+        }
+        XCTAssertEqual(try Data(contentsOf: pointer), Data("external edit".utf8))
+        let tx = try XCTUnwrap(ProjectMigration.pendingTransactions(root: store.root).first)
+        XCTAssertTrue(ProjectLayout.isDirectory(tx.stage.appendingPathComponent("git")))
+        XCTAssertTrue(ProjectLayout.isDirectory(tx.backup.appendingPathComponent(".git")))
+        try fm.moveItem(at: pointer, to: linked.appendingPathComponent("saved"))
+        XCTAssertTrue(try ProjectMigration.recoverPending(root: store.root, botStore: nil, signingStore: nil).isEmpty)
+        XCTAssertEqual(try BotWorkspace.gitFingerprint(linked), before)
+        XCTAssertEqual(try runGit(["show", ":note"], in: original), "staged")
+    }
+
+    func testMigrationPublishedContainerReplacedByAnotherProjectDoesNotTouchIt() throws {
+        let (store, original, _) = try legacyFixture()
+        let movedAside = support.appendingPathComponent("moved")
+        let mainID = try BotWorkspace.directoryFingerprint(original)
+        let hooks = ProjectMigration.Hooks(injectFailure: { stage in
+            if stage == .afterSwapBeforeVerification {
+                try FileManager.default.moveItem(at: original, to: movedAside)
+                try FileManager.default.createDirectory(at: original, withIntermediateDirectories: false)
+                try Data("other".utf8).write(to: original.appendingPathComponent("note"))
+            }
+        })
+        XCTAssertThrowsError(try ProjectMigration.migrate(projectID: "Original", in: store, botStore: nil,
+                                                         signingStore: nil, hooks: hooks)) {
+            XCTAssertTrue($0.localizedDescription.contains("恢复未完成"), $0.localizedDescription)
+        }
+        XCTAssertEqual(try Data(contentsOf: original.appendingPathComponent("note")), Data("other".utf8))
+        XCTAssertEqual(try BotWorkspace.directoryFingerprint(movedAside.appendingPathComponent("main")), mainID)
+        let tx = try XCTUnwrap(ProjectMigration.pendingTransactions(root: store.root).first)
+        XCTAssertEqual(try Data(contentsOf: tx.backup.appendingPathComponent("note")), Data("dirty".utf8))
+        try fm.moveItem(at: original, to: support.appendingPathComponent("other"))
+        try fm.moveItem(at: movedAside, to: original)
+        XCTAssertTrue(try ProjectMigration.recoverPending(root: store.root, botStore: nil, signingStore: nil).isEmpty)
+        XCTAssertEqual(try BotWorkspace.directoryFingerprint(original), mainID)
+    }
+
+    func testMigrationSigningAndBotRecoveryConflictsAreReportedWithoutOverwritingNewValues() throws {
+        let (store, original, _) = try legacyFixture()
+        let bots = BotStore(directory: support)
+        let signing = ProjectSigningStore(directory: support)
+        let key = ProjectLayout.stableSigningKey(for: original)
+        try signing.save(ProjectSigningConfig(projectKey: original.path, autoSignEnabled: true))
+        let bot = BotIdentity(name: "Keeper", avatar: "mascot:A1")
+        try bots.upsert(bot)
+        let old = try BotWorkspace.bind(botID: bot.id, target: BotWorkspaceTarget(
+            folderID: "Original", projectID: "Original", isMainWorktree: true, isRepository: true),
+            projectStore: store, store: bots)
+        let hooks = ProjectMigration.Hooks(injectFailure: { stage in
+            if stage == .duringMetadataUpdate {
+                try signing.save(ProjectSigningConfig(projectKey: key, bundleIdentifierOverride: "com.example.new"))
+                try BotWorkspace.unbind(botID: bot.id, store: bots)
+                throw Failure("simulated conflicting writes")
+            }
+        })
+        XCTAssertThrowsError(try ProjectMigration.migrate(projectID: "Original", in: store, botStore: bots,
+                                                         signingStore: signing, hooks: hooks)) {
+            XCTAssertTrue($0.localizedDescription.contains("恢复未完成"))
+            XCTAssertTrue($0.localizedDescription.contains("签名"))
+            XCTAssertTrue($0.localizedDescription.contains("Bot"))
+            XCTAssertFalse($0.localizedDescription.contains("已自动回滚"))
+        }
+        let restarted = try ProjectStore(documents: docs, botStore: bots, signingStore: signing)
+        XCTAssertEqual(restarted.migrationRecoveryIssues.count, 1)
+        XCTAssertEqual(signing.load(projectKey: key).bundleIdentifierOverride, "com.example.new")
+        XCTAssertNil(try BotWorkspace.loadBinding(botID: bot.id, store: bots))
+        let tx = try XCTUnwrap(ProjectMigration.pendingTransactions(root: store.root).first)
+        XCTAssertEqual(tx.record.bots[bot.id], old)
+        XCTAssertEqual(tx.record.signing?.config.autoSignEnabled, true)
+        try ProjectMigration.Backup.compare(original, tx.backup)
     }
 }

@@ -176,7 +176,7 @@ struct ContextBar: View {
 private struct ContextDetails: View {
     @EnvironmentObject private var app: Session
     @Environment(\.dismiss) private var dismiss
-    @State private var confirm = false
+    @State private var triggeringCompact = false
     var body: some View {
         NavigationStack {
             List {
@@ -202,24 +202,33 @@ private struct ContextDetails: View {
                     if app.compacting {
                         Button("取消压缩",role:.destructive) { app.stop() }
                     } else {
-                        Button("立即压缩",systemImage:"arrow.down.right.and.arrow.up.left") { confirm = true }
-                            .disabled(!app.canCompact || app.busy)
+                        Button("立即压缩",systemImage:"arrow.down.right.and.arrow.up.left") { triggerCompact() }
+                            .disabled(!app.canCompact || app.busy || app.compacting || triggeringCompact)
                             .accessibilityIdentifier("manual-compact")
                     }
                     Button("调整上下文设置") { dismiss(); app.tab = 3 }.disabled(app.busy)
                 } footer: {
-                    Text("压缩会用摘要替换发送给模型的旧上下文，本地消息保留。")
+                    Text("立即压缩会调用\(app.activeModel.isEmpty ? "当前模型" : "当前模型（\(app.activeModel)）")生成摘要，用摘要替换发送给模型的旧上下文，本地消息保留，可能产生额外费用。")
                 }
             }
             .settingsFormSurface()
             .navigationTitle("上下文管理").navigationBarTitleDisplayMode(.inline)
             .toolbar { Button("完成") { dismiss() }.accessibilityIdentifier("dismiss-context") }
-            .confirmationDialog("调用当前模型压缩历史？可能产生额外费用。",isPresented:$confirm,titleVisibility:.visible) {
-                Button("生成摘要") { app.compress() }
-                Button("取消",role:.cancel) {}
+            .onAppear { triggeringCompact = false }
+            .onChange(of: app.busy) { _, busy in
+                if !busy { triggeringCompact = false }
+            }
+            .onChange(of: app.compacting) { _, compacting in
+                if !compacting { triggeringCompact = false }
             }
         }
         .settingsTheme()
         .presentationDetents([.medium,.large])
+    }
+
+    private func triggerCompact() {
+        guard !triggeringCompact, app.canCompact, !app.busy, !app.compacting else { return }
+        triggeringCompact = true
+        app.compress()
     }
 }

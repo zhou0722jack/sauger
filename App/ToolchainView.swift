@@ -1186,6 +1186,8 @@ struct ToolchainView: View {
 @MainActor
 final class ToolchainSystemFilePicker: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
     private static var activeSession: ToolchainSystemFilePicker?
+    private weak var targetWindow: UIWindow?
+    private var requiresTarget = false
 
     private let onPick: (URL) -> Void
     private let onCancel: () -> Void
@@ -1205,6 +1207,7 @@ final class ToolchainSystemFilePicker: NSObject, UIDocumentPickerDelegate, UIAda
     static func present(
         contentTypes: [UTType],
         asCopy: Bool,
+        window: UIWindow? = nil,
         onPick: @escaping (URL) -> Void,
         onCancel: @escaping () -> Void = {},
         onError: @escaping (String) -> Void
@@ -1214,6 +1217,8 @@ final class ToolchainSystemFilePicker: NSObject, UIDocumentPickerDelegate, UIAda
             return
         }
         let session = ToolchainSystemFilePicker(onPick: onPick, onCancel: onCancel, onError: onError)
+        session.requiresTarget = window != nil
+        session.targetWindow = window
         activeSession = session
         session.presentWithRetry(contentTypes: contentTypes, asCopy: asCopy, attemptsRemaining: 5)
     }
@@ -1231,11 +1236,18 @@ final class ToolchainSystemFilePicker: NSObject, UIDocumentPickerDelegate, UIAda
 
     private func presentWithRetry(contentTypes: [UTType], asCopy: Bool, attemptsRemaining: Int) {
         guard !completed else { return }
-        guard let presenter = Self.topViewController() else {
+        let host: UIViewController?
+        if requiresTarget {
+            host = targetWindow?.rootViewController.map { Self.deepestPresenter(from: $0) }
+        } else {
+            host = Self.topViewController()
+        }
+        guard let presenter = host else {
             finishWithError("无法定位当前界面以打开系统文件选择器，请返回重试。")
             return
         }
-        if presenter.isBeingPresented || presenter.isBeingDismissed || presenter.presentedViewController != nil {
+        if presenter is UIDocumentPickerViewController || presenter.isBeingPresented || presenter.isBeingDismissed ||
+            presenter.presentedViewController != nil || presenter.viewIfLoaded?.window?.windowScene?.activationState != .foregroundActive {
             if attemptsRemaining > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
                     self?.presentWithRetry(contentTypes: contentTypes, asCopy: asCopy, attemptsRemaining: attemptsRemaining - 1)
@@ -1259,35 +1271,30 @@ final class ToolchainSystemFilePicker: NSObject, UIDocumentPickerDelegate, UIAda
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-        guard !completed else { return }
-        completed = true
-        Self.activeSession = nil
-        if let first = urls.first {
-            onPick(first)
-        } else {
-            onCancel()
-        }
+        finish(selection: urls.first)
     }
 
     func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
-        guard !completed else { return }
-        completed = true
-        Self.activeSession = nil
-        onCancel()
+        finish(selection: nil)
     }
 
     func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
-        guard !completed else { return }
-        completed = true
-        Self.activeSession = nil
-        onCancel()
+        finish(selection: nil)
     }
 
     private func finishWithError(_ message: String) {
-        guard !completed else { return }
+        finish(selection: nil, error: message)
+    }
+
+    private func finish(selection: URL?, error: String? = nil) {
+        // UIKit can deliver both delegate cancellation and interactive dismissal.
+        // A late callback from a previous picker must not clear a retry.
+        guard !completed, Self.activeSession === self else { return }
         completed = true
         Self.activeSession = nil
-        onError(message)
+        if let error { onError(error) }
+        else if let selection { onPick(selection) }
+        else { onCancel() }
     }
 
     private static func topViewController() -> UIViewController? {

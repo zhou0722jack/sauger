@@ -1,23 +1,39 @@
 /*
  * SPDX-License-Identifier: AGPL-3.0-or-later
  *
- * Dyld image-table isolation and Guest Mach-O header presentation for Sauger
- * LiveProcess. Streamlined from LiveContainer / Nyxian 0.11.4 (AGPL-3.0-or-later)
- * with all external syscall/patchcache dependencies removed.
+ * Dyld image-table isolation, Guest Mach-O header presentation, and the
+ * JIT-less dyld mmap workaround for Sauger LiveProcess.
+ *
+ * Streamlined from LiveContainer / Nyxian 0.11.4 (AGPL-3.0-or-later).
+ * The `jitless_hook_dlopen` / `jitless_hook_mmap` / Mach exception server path
+ * is ported from LiveContainer commit e852c6481882be5454e22e22cb58dfbb13cfa7ef
+ * (LiveContainer/Tweaks/Dyld.m, LiveContainer/Tweaks/mach_excServer.{c,h}).
  */
 
 #import "LCBootstrap.h"
 #import "DyldHook.h"
 #import "SGUtils.h"
 #include "litehook.h"
+#include "dyld_bypass_validation.h"
+#include "mach_excServer.h"
 
 #include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <libgen.h>
+#include <limits.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <mach-o/ldsyms.h>
+#include <pthread.h>
+#include <ptrauth.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/clonefile.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 typedef struct {
     uint32_t platform;
@@ -29,6 +45,17 @@ void *sgAppExecutableHandle = NULL;
 
 static uint32_t gGuestAppSdkVersion = 0;
 static uint32_t gGuestAppSdkVersionSet = 0;
+
+/* Original dlopen captured before any global rebind is installed. */
+static void *(*gOrigDlopen)(const char *path, int mode) = dlopen;
+static bool gHookedDlopen = false;
+
+/* Mach exception port used to intercept the dyld_mmap hardware breakpoint. */
+static mach_port_t gExcPort = MACH_PORT_NULL;
+static volatile unsigned long gTmpFileSeq = 0;
+
+static void *sg_exception_handler(void *arg);
+static void *sg_jitless_hook_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset);
 
 static bool sg_is_host_image_path(const char *path)
 {
@@ -211,14 +238,14 @@ static sg_dyld_build_version_t sg_get_image_build_version(const struct mach_head
 static bool hook_dyld_program_sdk_at_least(void *dyldApiInstancePtr, sg_dyld_build_version_t version)
 {
     (void)dyldApiInstancePtr;
-    switch (version.platform) {
-        case 0xFFFFFFFFu:
-            return version.version <= gGuestAppSdkVersionSet;
-        case 2: /* PLATFORM_IOS */
-            return version.version <= gGuestAppSdkVersion;
-        default:
-            return false;
+    if (version.platform == 0xFFFFFFFFu) {
+        return version.version <= gGuestAppSdkVersionSet;
     }
+    if (version.platform == 1) {
+        /* PLATFORM_MACOS: never claim macOS support inside an iOS process. */
+        return false;
+    }
+    return version.version <= gGuestAppSdkVersion;
 }
 
 static uint32_t hook_dyld_get_program_sdk_version(void *dyldApiInstancePtr)
@@ -308,26 +335,500 @@ static bool sg_init_guest_sdk_version_info(void)
     return true;
 }
 
-void DyldHooksInit(void)
+#pragma mark - JIT-less dyld mmap workaround (`file system sandbox blocked mmap()`)
+
+static void sg_ensure_breakpoint_exception_handler(void)
 {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        DO_HOOK_GLOBAL(dlsym);
-        DO_HOOK_GLOBAL(_dyld_image_count);
-        DO_HOOK_GLOBAL(_dyld_get_image_header);
-        DO_HOOK_GLOBAL(_dyld_get_image_vmaddr_slide);
-        DO_HOOK_GLOBAL(_dyld_get_image_name);
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    if (gExcPort != MACH_PORT_NULL) {
+        return;
+    }
 
-        const struct mach_header *guestHeader = ORIG_FUNC(_dyld_get_image_header)(sgAppMainImageIndex);
-        gGuestAppSdkVersion = sg_get_image_build_version(guestHeader).version;
+    pthread_mutex_lock(&lock);
+    if (gExcPort == MACH_PORT_NULL) {
+        mach_port_t port = MACH_PORT_NULL;
+        kern_return_t kr = mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &port);
+        if (kr == KERN_SUCCESS) {
+            kr = mach_port_insert_right(mach_task_self(), port, port, MACH_MSG_TYPE_MAKE_SEND);
+        }
+        if (kr == KERN_SUCCESS) {
+            pthread_t thread;
+            if (pthread_create(&thread, NULL, sg_exception_handler, (void *)(uintptr_t)port) == 0) {
+                pthread_detach(thread);
+                gExcPort = port;
+            } else {
+                SGLog("[DyldLVBypass] pthread_create for exception handler failed");
+                mach_port_deallocate(mach_task_self(), port);
+            }
+        } else {
+            SGLog("[DyldLVBypass] mach_port setup failed (%d)", kr);
+        }
+    }
+    pthread_mutex_unlock(&lock);
+}
 
-        if (gGuestAppSdkVersion != 0 && sg_init_guest_sdk_version_info()) {
-            if (!performHookDyldApi("dyld_program_sdk_at_least", 0, NULL, (void *)hook_dyld_program_sdk_at_least)) {
+static bool sg_ensure_directory(const char *path)
+{
+    if (!path || !path[0]) {
+        return false;
+    }
+    struct stat st;
+    if (stat(path, &st) == 0) {
+        return S_ISDIR(st.st_mode);
+    }
+    if (mkdir(path, 0755) == 0) {
+        return true;
+    }
+    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* Directory inside the extension's own sandbox container that dyld is allowed
+ * to mmap executable pages from. Never returns NULL unless HOME is missing. */
+static const char *sg_scratch_directory(void)
+{
+    static char dir[PATH_MAX];
+    const char *home = getenv("LP_HOME_PATH");
+    if (!home || !home[0]) {
+        home = getenv("HOME");
+    }
+    if (!home || !home[0]) {
+        return NULL;
+    }
+
+    int n = snprintf(dir, sizeof(dir), "%s/Documents", home);
+    if (n > 0 && (size_t)n < sizeof(dir) && sg_ensure_directory(dir)) {
+        return dir;
+    }
+    n = snprintf(dir, sizeof(dir), "%s/tmp", home);
+    if (n > 0 && (size_t)n < sizeof(dir) && sg_ensure_directory(dir)) {
+        return dir;
+    }
+    n = snprintf(dir, sizeof(dir), "%s", home);
+    if (n > 0 && (size_t)n < sizeof(dir) && sg_ensure_directory(dir)) {
+        return dir;
+    }
+    return NULL;
+}
+
+static bool sg_copy_file(const char *srcPath, const char *dstPath)
+{
+    int src = open(srcPath, O_RDONLY | O_CLOEXEC);
+    if (src < 0) {
+        return false;
+    }
+    int dst = open(dstPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
+    if (dst < 0) {
+        close(src);
+        return false;
+    }
+
+    bool ok = true;
+    char buffer[65536];
+    for (;;) {
+        ssize_t n = read(src, buffer, sizeof(buffer));
+        if (n == 0) {
+            break;
+        }
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        ssize_t written = 0;
+        while (written < n) {
+            ssize_t w = write(dst, buffer + written, (size_t)(n - written));
+            if (w < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                ok = false;
+                break;
+            }
+            written += w;
+        }
+        if (!ok) {
+            break;
+        }
+    }
+
+    close(src);
+    if (close(dst) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        unlink(dstPath);
+    }
+    return ok;
+}
+
+/* Called on the faulting thread with the original mmap argument registers. */
+static void *sg_jitless_hook_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset)
+{
+    void *map = __mmap(addr, len, prot, flags, fd, offset);
+    if (map != MAP_FAILED || !(prot & PROT_EXEC) || fd < 0) {
+        return map;
+    }
+
+    char filePath[PATH_MAX];
+    if (fcntl(fd, F_GETPATH, filePath) != 0) {
+        SGLog("[DyldLVBypass] mmap failed (errno=%d) and F_GETPATH failed", errno);
+        return map;
+    }
+
+    const char *scratch = sg_scratch_directory();
+    if (!scratch) {
+        SGLog("[DyldLVBypass] mmap failed and no writable scratch directory is available");
+        return map;
+    }
+
+    unsigned long seq = __sync_fetch_and_add(&gTmpFileSeq, 1);
+    char tmpPath[PATH_MAX];
+    int n = snprintf(tmpPath, sizeof(tmpPath), "%s/.sauger-lp-%d-%lu.dylib",
+                     scratch, (int)getpid(), seq);
+    if (n <= 0 || (size_t)n >= sizeof(tmpPath)) {
+        return map;
+    }
+
+    /* Fast path: rename the existing vnode into the permitted container, map
+     * through the same fd (signature stays attached), then rename it back. */
+    if (rename(filePath, tmpPath) == 0) {
+        map = __mmap(addr, len, prot, flags, fd, offset);
+        int savedErrno = errno;
+        if (rename(tmpPath, filePath) != 0) {
+            SGLog("[DyldLVBypass] failed to restore %s (errno=%d)", filePath, errno);
+        }
+        errno = savedErrno;
+        if (map != MAP_FAILED) {
+            SGLog("[DyldLVBypass] mmap recovered via rename: %s", filePath);
+            return map;
+        }
+        unlink(tmpPath);
+    }
+
+    /* Read-only bundle directory (Sauger's read-only bundle sandbox token):
+     * clone or copy the file into the permitted container and map the copy. */
+    if (clonefile(filePath, tmpPath, 0) == 0 || sg_copy_file(filePath, tmpPath)) {
+        int copyFd = open(tmpPath, O_RDONLY | O_CLOEXEC);
+        if (copyFd >= 0) {
+            map = __mmap(addr, len, prot, flags, copyFd, offset);
+            int savedErrno = errno;
+            close(copyFd);
+            unlink(tmpPath);
+            errno = savedErrno;
+            if (map != MAP_FAILED) {
+                SGLog("[DyldLVBypass] mmap recovered via staged copy: %s", filePath);
+                return map;
+            }
+        } else {
+            SGLog("[DyldLVBypass] failed to open staged copy (errno=%d)", errno);
+            unlink(tmpPath);
+        }
+    } else {
+        SGLog("[DyldLVBypass] failed to stage %s into %s (errno=%d)", filePath, scratch, errno);
+    }
+
+    /* Last resort (JIT-enabled hosts only): load into anonymous memory. */
+    void *fallback = SGDyldBypassMmapExecFallback(addr, len, prot, flags, fd, offset);
+    if (fallback != MAP_FAILED) {
+        SGLog("[DyldLVBypass] mmap recovered via anonymous fallback: %s", filePath);
+        return fallback;
+    }
+    return map;
+}
+
+static void *sg_exception_handler(void *arg)
+{
+    mach_port_t port = (mach_port_t)(uintptr_t)arg;
+    mach_msg_server(mach_exc_server,
+                    sizeof(union __RequestUnion__catch_mach_exc_subsystem),
+                    port,
+                    MACH_MSG_OPTION_NONE);
+    SGLog("[DyldLVBypass] mach_msg_server exited unexpectedly");
+    abort();
+}
+
+static void *sg_resolve_loader_path(const char *path, char *buffer, size_t bufferSize, void *callerAddr)
+{
+    if (!path || strncmp(path, "@loader_path/", 13) != 0) {
+        return (void *)path;
+    }
+    Dl_info info;
+    memset(&info, 0, sizeof(info));
+    if (dladdr(callerAddr, &info) == 0 || !info.dli_fname) {
+        return (void *)path;
+    }
+    char callerCopy[PATH_MAX];
+    snprintf(callerCopy, sizeof(callerCopy), "%s", info.dli_fname);
+    char *dir = dirname(callerCopy);
+    int n = snprintf(buffer, bufferSize, "%s/%s", dir, path + 13);
+    if (n <= 0 || (size_t)n >= bufferSize) {
+        return (void *)path;
+    }
+    return buffer;
+}
+
+void *jitless_hook_dlopen(const char *path, int mode)
+{
+    void *callerAddr = __builtin_return_address(0);
+    searchDyldFunctions();
+    if (!orig_dyld_mmap) {
+        SGLog("[DyldLVBypass] orig_dyld_mmap unavailable; falling back to plain dlopen");
+        return gOrigDlopen(path, mode);
+    }
+
+    sg_ensure_breakpoint_exception_handler();
+    if (gExcPort == MACH_PORT_NULL) {
+        return gOrigDlopen(path, mode);
+    }
+
+    mach_port_t thread = mach_thread_self();
+    exception_mask_t savedMasks[32];
+    mach_msg_type_number_t savedMaskCount = 0;
+    exception_handler_t savedHandlers[32];
+    exception_behavior_t savedBehaviors[32];
+    thread_state_flavor_t savedFlavors[32];
+    memset(savedMasks, 0, sizeof(savedMasks));
+    memset(savedHandlers, 0, sizeof(savedHandlers));
+    memset(savedBehaviors, 0, sizeof(savedBehaviors));
+    memset(savedFlavors, 0, sizeof(savedFlavors));
+
+    arm_debug_state64_t origDebugState;
+    memset(&origDebugState, 0, sizeof(origDebugState));
+    mach_msg_type_number_t debugCount = ARM_DEBUG_STATE64_COUNT;
+    kern_return_t kr = thread_get_state(thread, ARM_DEBUG_STATE64,
+                                        (thread_state_t)&origDebugState, &debugCount);
+    if (kr != KERN_SUCCESS) {
+        SGLog("[DyldLVBypass] thread_get_state(ARM_DEBUG_STATE64) failed (%d)", kr);
+        mach_port_deallocate(mach_task_self(), thread);
+        return gOrigDlopen(path, mode);
+    }
+
+    exception_behavior_t behavior = EXCEPTION_STATE | MACH_EXCEPTION_CODES;
+    thread_state_flavor_t flavor = ARM_THREAD_STATE64;
+    kr = thread_get_exception_ports(thread, EXC_MASK_BREAKPOINT,
+                                    savedMasks, &savedMaskCount,
+                                    savedHandlers, savedBehaviors, savedFlavors);
+    if (kr != KERN_SUCCESS || savedMaskCount > 32) {
+        SGLog("[DyldLVBypass] thread_get_exception_ports failed (%d, masks=%u)", kr, savedMaskCount);
+        mach_port_deallocate(mach_task_self(), thread);
+        return gOrigDlopen(path, mode);
+    }
+    kr = thread_set_exception_ports(thread, EXC_MASK_BREAKPOINT, gExcPort,
+                                    behavior, flavor);
+    if (kr != KERN_SUCCESS) {
+        SGLog("[DyldLVBypass] thread_set_exception_ports failed (%d)", kr);
+        mach_port_deallocate(mach_task_self(), thread);
+        return gOrigDlopen(path, mode);
+    }
+
+    /* Hardware breakpoint on dyld's internal mmap wrapper (execute, EL0). */
+    arm_debug_state64_t hookDebugState = origDebugState;
+    hookDebugState.__bvr[0] = (uint64_t)ptrauth_strip((void *)orig_dyld_mmap, ptrauth_key_function_pointer);
+    hookDebugState.__bcr[0] = 0x1e5;
+    thread_set_state(thread, ARM_DEBUG_STATE64,
+                     (thread_state_t)&hookDebugState, ARM_DEBUG_STATE64_COUNT);
+
+    char resolvedPath[PATH_MAX];
+    const char *effectivePath = (const char *)sg_resolve_loader_path(path, resolvedPath,
+                                                                    sizeof(resolvedPath), callerAddr);
+    void *result = gOrigDlopen(effectivePath, mode);
+
+    thread_set_state(thread, ARM_DEBUG_STATE64,
+                     (thread_state_t)&origDebugState, ARM_DEBUG_STATE64_COUNT);
+    if (savedMaskCount == 0) {
+        thread_set_exception_ports(thread, EXC_MASK_BREAKPOINT,
+                                   MACH_PORT_NULL, EXCEPTION_DEFAULT, 0);
+    } else {
+        for (mach_msg_type_number_t i = 0; i < savedMaskCount; i++) {
+            if (savedMasks[i] & EXC_MASK_BREAKPOINT) {
+                thread_set_exception_ports(thread, savedMasks[i],
+                                           savedHandlers[i], savedBehaviors[i], savedFlavors[i]);
+                break;
+            }
+        }
+    }
+    for (mach_msg_type_number_t i = 0; i < savedMaskCount; i++) {
+        if (MACH_PORT_VALID(savedHandlers[i])) {
+            mach_port_deallocate(mach_task_self(), savedHandlers[i]);
+        }
+    }
+    mach_port_deallocate(mach_task_self(), thread);
+
+    return result;
+}
+
+/* Entry used by LCBootstrap for the Guest main executable: the LiveProcess
+ * image itself is excluded from global dlopen rebinds, so call the hook
+ * explicitly when enabled. */
+void *SGDlopenGuestExecutable(const char *path, int mode)
+{
+    if (gHookedDlopen) {
+        return jitless_hook_dlopen(path, mode);
+    }
+    return gOrigDlopen(path, mode);
+}
+
+void *SGGetGuestAppHeader(void)
+{
+    if (sgAppMainImageIndex == 0) {
+        return NULL;
+    }
+    return (void *)ORIG_FUNC(_dyld_get_image_header)(sgAppMainImageIndex);
+}
+
+#pragma mark - Mach exception callbacks
+
+kern_return_t catch_mach_exception_raise_state(mach_port_t exception_port,
+                                               exception_type_t exception,
+                                               const mach_exception_data_t code,
+                                               mach_msg_type_number_t codeCnt,
+                                               int *flavor,
+                                               const thread_state_t old_state,
+                                               mach_msg_type_number_t old_stateCnt,
+                                               thread_state_t new_state,
+                                               mach_msg_type_number_t *new_stateCnt)
+{
+    (void)exception_port;
+    (void)exception;
+    (void)code;
+    (void)codeCnt;
+    (void)flavor;
+
+    arm_thread_state64_t *old = (arm_thread_state64_t *)old_state;
+    arm_thread_state64_t *new = (arm_thread_state64_t *)new_state;
+    uint64_t pc = (uint64_t)ptrauth_strip((void *)(uintptr_t)arm_thread_state64_get_pc(*old),
+                                          ptrauth_key_function_pointer);
+    uint64_t mmapAddr = (uint64_t)ptrauth_strip((void *)orig_dyld_mmap, ptrauth_key_function_pointer);
+
+    if (orig_dyld_mmap && pc == mmapAddr) {
+        if (*new_stateCnt < old_stateCnt) {
+            return KERN_FAILURE;
+        }
+        *new = *old;
+        *new_stateCnt = old_stateCnt;
+        arm_thread_state64_set_pc_fptr(*new, (void *)sg_jitless_hook_mmap);
+        return KERN_SUCCESS;
+    }
+
+    SGLog("[DyldLVBypass] Unknown breakpoint at pc: %p", (void *)(uintptr_t)pc);
+    return KERN_FAILURE;
+}
+
+kern_return_t catch_mach_exception_raise(mach_port_t exception_port,
+                                         mach_port_t thread,
+                                         mach_port_t task,
+                                         exception_type_t exception,
+                                         mach_exception_data_t code,
+                                         mach_msg_type_number_t codeCnt)
+{
+    (void)exception_port;
+    (void)thread;
+    (void)task;
+    (void)exception;
+    (void)code;
+    (void)codeCnt;
+    abort();
+}
+
+kern_return_t catch_mach_exception_raise_state_identity(mach_port_t exception_port,
+                                                        mach_port_t thread,
+                                                        mach_port_t task,
+                                                        exception_type_t exception,
+                                                        mach_exception_data_t code,
+                                                        mach_msg_type_number_t codeCnt,
+                                                        int *flavor,
+                                                        thread_state_t old_state,
+                                                        mach_msg_type_number_t old_stateCnt,
+                                                        thread_state_t new_state,
+                                                        mach_msg_type_number_t *new_stateCnt)
+{
+    (void)exception_port;
+    (void)thread;
+    (void)task;
+    (void)exception;
+    (void)code;
+    (void)codeCnt;
+    (void)flavor;
+    (void)old_state;
+    (void)old_stateCnt;
+    (void)new_state;
+    (void)new_stateCnt;
+    abort();
+}
+
+#pragma mark - Dyld hooks installation
+
+static void sg_dyld_hooks_init_once(bool hookDlopen, uint32_t spoofSDKVersion)
+{
+    static bool installed = false;
+    if (installed) {
+        return;
+    }
+    installed = true;
+
+    DO_HOOK_GLOBAL(dlsym);
+    DO_HOOK_GLOBAL(_dyld_image_count);
+    DO_HOOK_GLOBAL(_dyld_get_image_header);
+    DO_HOOK_GLOBAL(_dyld_get_image_vmaddr_slide);
+    DO_HOOK_GLOBAL(_dyld_get_image_name);
+
+    gHookedDlopen = hookDlopen;
+    if (hookDlopen) {
+        litehook_rebind_symbol(LITEHOOK_REBIND_GLOBAL, (void *)dlopen,
+                               (void *)jitless_hook_dlopen, NULL);
+    }
+
+    if (spoofSDKVersion != 0) {
+        gGuestAppSdkVersion = spoofSDKVersion;
+        if (sg_init_guest_sdk_version_info()) {
+            if (!performHookDyldApi("dyld_program_sdk_at_least", 1, NULL,
+                                    (void *)hook_dyld_program_sdk_at_least)) {
                 SGLog("DyldHooksInit: optional dyld_program_sdk_at_least hook skipped");
             }
-            if (!performHookDyldApi("dyld_get_program_sdk_version", 0, NULL, (void *)hook_dyld_get_program_sdk_version)) {
+            if (!performHookDyldApi("dyld_get_program_sdk_version", 0, NULL,
+                                    (void *)hook_dyld_get_program_sdk_version)) {
                 SGLog("DyldHooksInit: optional dyld_get_program_sdk_version hook skipped");
             }
         }
-    });
+    }
+}
+
+void DyldHooksInit(bool hookDlopen, uint32_t spoofSDKVersion)
+{
+    sg_dyld_hooks_init_once(hookDlopen, spoofSDKVersion);
+}
+
+/* Called once the Guest Mach-O image is loaded: reads its LC_BUILD_VERSION
+ * and installs dyld's SDK reporting hooks so dyld reports the Guest SDK. */
+void DyldGuestLoadedInit(void)
+{
+    static bool done = false;
+    if (done) {
+        return;
+    }
+    done = true;
+
+    if (sgAppMainImageIndex == 0) {
+        return;
+    }
+    const struct mach_header *guestHeader =
+        ORIG_FUNC(_dyld_get_image_header)(sgAppMainImageIndex);
+    sg_dyld_build_version_t build = sg_get_image_build_version(guestHeader);
+    if (build.version == 0) {
+        return;
+    }
+    gGuestAppSdkVersion = build.version;
+
+    if (gGuestAppSdkVersion != 0 && sg_init_guest_sdk_version_info()) {
+        if (!performHookDyldApi("dyld_program_sdk_at_least", 1, NULL,
+                                (void *)hook_dyld_program_sdk_at_least)) {
+            SGLog("DyldGuestLoadedInit: optional dyld_program_sdk_at_least hook skipped");
+        }
+        if (!performHookDyldApi("dyld_get_program_sdk_version", 0, NULL,
+                                (void *)hook_dyld_get_program_sdk_version)) {
+            SGLog("DyldGuestLoadedInit: optional dyld_get_program_sdk_version hook skipped");
+        }
+    }
 }

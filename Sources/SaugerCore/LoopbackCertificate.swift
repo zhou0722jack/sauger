@@ -33,7 +33,7 @@ enum LoopbackCertificate {
             var tbs = DER.tlv(0xa0, DER.integer(2)) + DER.integer(Int64.random(in: 1...Int64.max))
             tbs += signature + rootName
             tbs += DER.sequence(date(-300) + date(ca ? 31 * 86400 : 30 * 86400))
-            tbs += ca ? rootName : subject("127.0.0.1")
+            tbs += ca ? rootName : subject(InstallHost.names[0])
             tbs += DER.sequence(algorithm + DER.tlv(3, [0] + Array(key)))
             var extensions = ext(19, DER.sequence(ca ? DER.boolean(true) + DER.integer(0) : []), critical: true)
             extensions += ext(15, DER.tlv(3, ca ? [1, 0x06] : [7, 0x80]), critical: true)
@@ -41,7 +41,8 @@ enum LoopbackCertificate {
                 extensions += ext(14, DER.octetString(issuerID))
             } else {
                 extensions += ext(35, DER.sequence(DER.tlv(0x80, issuerID)))
-                extensions += ext(17, DER.sequence(DER.tlv(0x87, [127,0,0,1])))
+                let dns = InstallHost.names.flatMap { DER.tlv(0x82, Array($0.utf8)) }
+                extensions += ext(17, DER.sequence(dns + DER.tlv(0x87, [127,0,0,1])))
                 extensions += ext(37, DER.sequence(DER.oid([0x2b,6,1,5,5,7,3,1])))
             }
             tbs += DER.tlv(0xa3, DER.sequence(extensions))

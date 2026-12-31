@@ -28,6 +28,8 @@ struct SaugerApp: App {
     var body: some Scene {
         WindowGroup {
             WorkspaceLayout()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(Color.white, ignoresSafeAreaEdges: .all)
             .tint(Color(white:0.09)).preferredColorScheme(.light)
             .onChange(of: session.folder, initial: true) { _, _ in resolveProjectSigning() }
             .onReceive(NotificationCenter.default.publisher(for: .signingMaterialsChanged)) { _ in
@@ -137,7 +139,11 @@ struct Project: View {
                                     Spacer()
                                     if main.url == app.folder { Image(systemName:"checkmark.circle.fill") }
                                 }
-                            }.disabled(app.busy)
+                                .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(app.busy)
                             if main.isLegacyMigratable {
                                 Button("安全迁移") {
                                     migratingProjectID = main.id
@@ -168,7 +174,11 @@ struct Project: View {
                                     if wt.url == app.folder { Image(systemName:"checkmark.circle.fill") }
                                 }
                                 .padding(.leading,18)
-                            }.disabled(app.busy)
+                                .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(app.busy)
                         }
                     }
                 }
@@ -224,7 +234,7 @@ struct Project: View {
                 } footer: {
                     Text("直接执行项目内命令和本地 Git 操作。输入 help 查看支持的语法，无需 Bash 或 JIT。")
                 }
-            }.scrollContentBackground(.hidden).background(ink).navigationTitle("项目").navigationBarTitleDisplayMode(.inline)
+            }.scrollContentBackground(.hidden).background(ink, ignoresSafeAreaEdges: .all).navigationTitle("项目").navigationBarTitleDisplayMode(.inline)
                 .fullScreenCover(isPresented:$editor,onDismiss:{ app.changes = "" }) {
                     if let folder = app.folder { ProjectEditor(root:folder) }
                 }
@@ -385,7 +395,7 @@ struct Changes: View {
     @EnvironmentObject var app: Session
     var body: some View {
         NavigationStack {
-            ChangeList().background(ink).navigationTitle("变更").navigationBarTitleDisplayMode(.inline)
+            ChangeList().background(ink, ignoresSafeAreaEdges: .all).navigationTitle("变更").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement:.topBarLeading) {
                         NavigationLink {

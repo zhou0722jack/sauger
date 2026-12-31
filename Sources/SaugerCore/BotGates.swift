@@ -1,6 +1,7 @@
 import Foundation
 
-/// Interactive bots always have full access. Child scopes can still be read-only.
+/// Interactive bots default to the current turn's tools. Explicit restrictions
+/// remain in force, including review mode and read-only child scopes.
 struct BotPolicy: Codable, Equatable, Sendable {
     enum Mode: String, Codable, CaseIterable, Sendable {
         case readOnly, review, fullAccess
@@ -10,6 +11,26 @@ struct BotPolicy: Codable, Equatable, Sendable {
     var canDelegate = true
     var canWrite: Bool { mode != .readOnly }
     var autoApprove: Bool { mode == .fullAccess }
+
+    /// An existing review-mode preference is not blanket permission. The user
+    /// can keep a decision local to this operation or cover the current turn.
+    struct TurnReview {
+        static let once = "仅此操作"
+        static let thisTurn = "本轮已启用的操作"
+        private var decision: (turn: UUID, permitted: Bool)?
+
+        func permission(for turn: UUID) -> Bool? {
+            decision?.turn == turn ? decision?.permitted : nil
+        }
+
+        mutating func resolve(_ response: String?, turn: UUID) -> Bool {
+            if let prior = permission(for: turn) { return prior }
+            if response == Self.once { return true }
+            let permitted = response == Self.thisTurn
+            decision = (turn, permitted)
+            return permitted
+        }
+    }
 
     func child(requestedWrite: Bool) -> Self {
         Self(mode: canDelegate && requestedWrite && canWrite ? mode : .readOnly, canDelegate: false)
@@ -136,7 +157,7 @@ enum BotGates {
                            ["run_id":"string","task_id":"string","question":"string","options":"string"],optional:["options"]),
             Tools.function("gate_list","List the current bot's pending decisions and past answers, optionally for one run.",
                            ["run_id":"string","offset":"integer"],optional:["run_id","offset"]),
-            Tools.function("gate_resolve","Record an answer based on known instructions. cancel=true cancels the task; otherwise clears only this gate, without starting any work. The first answer wins.",
+            Tools.function("gate_resolve","Present a pending decision to the user. resolution is a suggestion; only the user's answer is recorded. cancel=true cancels the task; otherwise clears only this gate, without starting any work. The first answer wins.",
                            ["run_id":"string","gate_id":"string","resolution":"string","cancel":"boolean"],optional:["cancel"])
         ]
     }
@@ -179,11 +200,16 @@ enum BotGates {
               let gate = try list(botID:bot.id,runID:runID,store:store).first(where:{ $0.id == id })
         else { throw Failure("找不到决策") }
         let cancel = args["cancel"] as? Bool == true
-        let value = try checked(answer,max:2048)
+        var value = try checked(answer,max:2048)
         if gate.pending {
-            let detail = "\(bot.name) · \(gate.runID)\n任务 \(gate.jobID)\n\n\(gate.question)\n\n拟记录的答复\n\(value)\n\n首次决定将保留。"
-            guard await review(Review(title:cancel ? "确认答复并取消任务？" : "确认答复并解除决策阻塞？",detail:detail)) != nil
+            try authorize(gate.runID)
+            let detail = "\(bot.name) · \(gate.runID)\n任务 \(gate.jobID)\n\n\(gate.question)\n\n模型建议：\(value)\n\n仅记录你的选择或输入。跳过将保留待决状态。"
+            let response = await review(Review(title:cancel ? "回答后取消任务" : "回答后解除决策阻塞",detail:detail,
+                                               needsText:true,options:gate.options))
+            try Task.checkCancellation()
+            guard let response
             else { throw Failure("未获批准，保留待决状态") }
+            value = response
         }
         try Task.checkCancellation()
         return try store.transaction {

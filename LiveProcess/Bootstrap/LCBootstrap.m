@@ -8,6 +8,7 @@
 #import "LCBootstrap.h"
 #import "DyldHook.h"
 #import "SGUtils.h"
+#include "dyld_bypass_validation.h"
 #include "litehook.h"
 
 #include <dlfcn.h>
@@ -272,9 +273,35 @@ int SGBootstrapGuestExecutable(NSString *executablePath, int argc, char *argv[])
     }
 
     const char *execFSPath = executablePath.fileSystemRepresentation;
-    sgAppMainImageIndex = _dyld_image_count();
+    const char *extContainer = getenv("LP_HOME_PATH");
+    bool guestOutsideExtensionContainer = YES;
+    if (extContainer && extContainer[0]) {
+        NSString *containerPrefix = [NSString stringWithUTF8String:extContainer];
+        if (!containerPrefix.length) {
+            containerPrefix = @"/";
+        }
+        NSString *stdExec = executablePath.stringByStandardizingPath;
+        NSString *stdContainer = containerPrefix.stringByStandardizingPath;
+        if ([stdExec isEqualToString:stdContainer] ||
+            [stdExec hasPrefix:[stdContainer stringByAppendingString:@"/"]]) {
+            guestOutsideExtensionContainer = NO;
+        }
+    }
 
-    void *guestHandle = dlopen(execFSPath, RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST | RTLD_NODELETE);
+    /* 1. Library-validation bypass for JIT hosts (self-skips on iOS 26+). */
+    init_bypassDyldLibValidation();
+
+    /* 2. Install dyld image/SDK hooks before the Guest image enters dyld's table.
+     *    The jitless mmap workaround is required whenever the Guest executable
+     *    lives outside the extension's own container (private container path). */
+    DyldHooksInit(guestOutsideExtensionContainer, 0);
+    sgAppMainImageIndex = _dyld_image_count();
+    SGLog("SGBootstrapGuestExecutable: jitless_dlopen=%d guest=%s",
+          guestOutsideExtensionContainer ? 1 : 0, execFSPath);
+
+    /* 3. Load the Guest MH_DYLIB through the jitless mmap workaround. */
+    void *guestHandle = SGDlopenGuestExecutable(
+        execFSPath, RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST | RTLD_NODELETE);
     sgAppExecutableHandle = guestHandle;
 
     if (!guestHandle || (uintptr_t)guestHandle > 0x0000f00000000000ULL) {
@@ -282,6 +309,9 @@ int SGBootstrapGuestExecutable(NSString *executablePath, int argc, char *argv[])
         SGLog("dlopen(%s) failed: %s", execFSPath, err ? err : "unknown dlerror");
         return 1;
     }
+
+    /* 4. Guest LC_BUILD_VERSION is now readable; install SDK reporting hooks. */
+    DyldGuestLoadedInit();
 
     SGGuestMainFn entry = SGGetMachOEntryPointOfHeader(guestHandle);
     if (!entry) {
@@ -295,7 +325,6 @@ int SGBootstrapGuestExecutable(NSString *executablePath, int argc, char *argv[])
     }
 
     /* Install Guest runtime isolation hooks prior to entering Guest main(). */
-    DyldHooksInit();
     NSUserDefaultsGuestHooksInit();
     NSFileManagerGuestHooksInit();
     UIKitGuestHooksInit();

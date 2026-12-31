@@ -1028,7 +1028,7 @@ final class AppleCodeSigningTests: XCTestCase {
         XCTAssertEqual(runObj["launched"] as? Bool, false)
         XCTAssertEqual(runObj["launched_native_binary"] as? Bool, false)
 
-        // 4. LocalTools explicit approval gate: signed `native_build` MUST ask interactive approval even when fullAccess=true
+        // 4. A turn grant skips review but does not enable signing in the live project store.
         var approvalPromptTitle: String?
         let tools = LocalTools(
             workspace: ws,
@@ -1040,12 +1040,10 @@ final class AppleCodeSigningTests: XCTestCase {
             emit: { _ in },
             fullAccess: { true }
         )
-        do {
-            _ = try await tools.run("native_build", ["action": "package", "path": "Demo.app", "signing": "signed"])
-            XCTFail("Expected signed native_build to require explicit interactive approval even under fullAccess")
-        } catch {
-            XCTAssertNotNil(approvalPromptTitle)
-        }
+        let result = try await tools.run("native_build", ["action": "package", "path": "Demo.app", "signing": "signed"])
+        XCTAssertNil(approvalPromptTitle)
+        XCTAssertTrue((result as? String)?.contains("exit_code=1") == true)
+        XCTAssertFalse((result as? String)?.contains("signed=true") == true)
     }
 
     #if os(Linux)

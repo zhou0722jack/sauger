@@ -2,6 +2,7 @@ import SwiftUI
 
 struct SplitChatPane: View {
     @ObservedObject var session: Session
+    let bottomPadding: CGFloat
     let close: () -> Void
 
     @State private var clearConfirm = false
@@ -9,8 +10,9 @@ struct SplitChatPane: View {
     @State private var undo = false
     @State private var usage = false
 
-    init(session: Session, close: @escaping () -> Void) {
+    init(session: Session, bottomPadding: CGFloat = 8, close: @escaping () -> Void) {
         self.session = session
+        self.bottomPadding = bottomPadding
         self.close = close
     }
 
@@ -18,11 +20,11 @@ struct SplitChatPane: View {
         VStack(spacing: 0) {
             header
             Divider()
-            Chat()
+            Chat(bottomPadding: bottomPadding)
                 .id(session.currentID)
                 .environmentObject(session)
         }
-        .background(Color.white)
+        .background(Color.white, ignoresSafeAreaEdges: .bottom)
         .environmentObject(session)
         .sheet(isPresented: $inspector) {
             Inspector()
@@ -88,28 +90,8 @@ struct SplitChatPane: View {
     }
 
     private var header: some View {
-        ZStack {
-            HStack(spacing: 0) {
-                menuButton
-                Spacer()
-                if session.busy {
-                    Button { session.stop() } label: {
-                        Image(systemName: "stop.circle.fill")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.orange)
-                            .frame(width: 34, height: 42)
-                    }
-                    .accessibilityLabel("停止分屏任务")
-                    .accessibilityIdentifier("stop-split-chat")
-                }
-                Button(action: close) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 15, weight: .semibold))
-                        .frame(width: 40, height: 44)
-                }
-                .accessibilityLabel("关闭分屏会话")
-                .accessibilityIdentifier("close-split-chat")
-            }
+        HStack(spacing: 2) {
+            menuButton
             Button { inspector = true } label: {
                 VStack(spacing: 2) {
                     HStack(spacing: 5) {
@@ -134,14 +116,37 @@ struct SplitChatPane: View {
                     .foregroundStyle(muted)
                     .lineLimit(1)
                 }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .center)
+                .contentShape(Rectangle())
             }
-            .padding(.horizontal, session.busy ? 80 : 48)
+            .layoutPriority(-1)
             .accessibilityLabel("分屏协作与变更 · " + session.currentTitle)
+            HStack(spacing: 0) {
+                if session.busy {
+                    Button { session.stop() } label: {
+                        Image(systemName: "stop.circle.fill")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("停止分屏任务")
+                    .accessibilityIdentifier("stop-split-chat")
+                }
+                Button(action: close) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 15, weight: .semibold))
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("关闭分屏会话")
+                .accessibilityIdentifier("close-split-chat")
+            }
         }
         .frame(height: 48)
-        .padding(.horizontal, 4)
+        .padding(.horizontal, 2)
         .buttonStyle(.plain)
-        .background(Color.white)
+        .background(Color.white, ignoresSafeAreaEdges: .top)
     }
 
     private var menuButton: some View {
@@ -164,7 +169,8 @@ struct SplitChatPane: View {
         } label: {
             Image(systemName: "slider.horizontal.3")
                 .font(.system(size: 15, weight: .semibold))
-                .frame(width: 36, height: 42)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
         .accessibilityLabel("分屏会话操作")
         .accessibilityIdentifier("split-chat-actions")

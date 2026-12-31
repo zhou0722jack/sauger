@@ -18,8 +18,7 @@ import Foundation
 ///    (`../<项目名>/git/worktrees/<admin>`, `../..`, `../../../../<wt>/.git`).
 /// 5. Post-migration structural + Git verification and metadata binding updates
 ///    (`BotWorkspace`, `ProjectSigningStore`).
-/// 6. Automatic rollback to the exact original legacy layout on any failure, with clear
-///    Chinese diagnostics.
+/// 6. Journalled rollback, with identity checks and explicit recovery diagnostics.
 enum ProjectMigration {
     struct LinkedWorktreeInfo: Equatable, Sendable {
         let adminName: String
@@ -52,17 +51,25 @@ enum ProjectMigration {
         let updatedWorktrees: [String]
         let updatedBotBindings: Int
         let signingPreserved: Bool
+        let backupURL: URL
         let report: String
     }
 
     enum FailureStage: String, Sendable {
+        case afterBackupCopy, beforeFirstMove, afterGitMove, afterMainMove
+        case afterOriginalParked, afterLinkedRewrite, afterBotWrite
+        case beforeRollback, afterUnpublish, afterReplacementParked, afterGitRestored
         case afterStageAssembly
         case duringWorktreeRewrite
         case afterSwapBeforeVerification
         case duringMetadataUpdate
     }
 
+    /// Test-only signal simulating process exit without executing the catch-path rollback.
+    struct Interrupted: Error {}
+
     struct Hooks: Sendable {
+        var availableBytes: (@Sendable () throws -> UInt64)? = nil
         var injectFailure: (@Sendable (FailureStage) throws -> Void)? = nil
         var verifyGitRepository: (@Sendable (URL, URL) throws -> Void)? = nil
     }
@@ -119,6 +126,12 @@ enum ProjectMigration {
             return blocked(.plainFolder, ["项目「\(projectID)」不是本地目录"])
         }
 
+        do {
+            if let tx = try pendingTransactions(root: canonicalRoot).first(where: { $0.record.folders.contains(projectID) }) {
+                return blocked(.plainFolder, ["项目有待恢复的迁移，请先恢复：\(tx.directory.path)"])
+            }
+        } catch { return blocked(.plainFolder, [error.localizedDescription]) }
+
         let desc = ProjectLayout.inspectContainer(projectURL)
         switch desc.layout {
         case .containerGit:
@@ -153,6 +166,10 @@ enum ProjectMigration {
             blocking.append(".git 目录包含 commondir，疑似异常工作树结构，拒绝迁移")
         }
 
+        let index = gitDir.appendingPathComponent("index")
+        if ProjectLayout.entryExists(index), !ProjectLayout.isRegularSingleLinkFile(index, maxBytes: Int.max) {
+            blocking.append(".git/index 不可用或为链接文件")
+        }
         // Check active merge/rebase/lock states in main `.git`
         for stateFile in activeGitStateEntries {
             let entry = gitDir.appendingPathComponent(stateFile)
@@ -177,6 +194,8 @@ enum ProjectMigration {
                     blocking.append("检测到自定义 core.worktree（\(customWorktree)），为避免破坏外部工作区已阻止迁移")
                 }
             }
+        } else {
+            blocking.append("无法解析 .git/config")
         }
 
         // Inspect linked worktrees in `.git/worktrees/*`
@@ -185,7 +204,7 @@ enum ProjectMigration {
             if ProjectLayout.isSymbolicLink(worktreesDir) || !ProjectLayout.isDirectory(worktreesDir) {
                 blocking.append(".git/worktrees 不是有效本地目录")
             } else if let adminNames = try? fm.contentsOfDirectory(atPath: worktreesDir.path).sorted() {
-                for adminName in adminNames where !adminName.hasPrefix(".") {
+                for adminName in adminNames {
                     let info = inspectLinkedWorktree(
                         adminName: adminName,
                         worktreesDir: worktreesDir,
@@ -203,16 +222,10 @@ enum ProjectMigration {
         }
 
         // Check active Bot work for main project or any linked worktree
-        if let botStore, let bots = try? botStore.bots() {
-            let affectedFolders = Set([projectID] + linkedWorktrees.map(\.folderName))
-            for bot in bots {
-                if let binding = try? BotWorkspace.loadBinding(botID: bot.id, store: botStore),
-                   affectedFolders.contains(binding.folderID),
-                   (try? BotWorkspace.hasActiveWork(botID: bot.id, store: botStore)) == true {
-                    blocking.append("绑定到此项目或其工作树的 Bot「\(bot.name)」有正在执行的任务，请等待完成后再迁移")
-                }
-            }
-        }
+        do {
+            _ = try affectedBots([projectID] + linkedWorktrees.filter(\.isHealthy).map(\.folderName),
+                                 root: canonicalRoot, store: botStore)
+        } catch { blocking.append(error.localizedDescription) }
 
         // Collect helpful non-blocking notices
         let topEntries = (try? fm.contentsOfDirectory(atPath: projectURL.path)) ?? []
@@ -237,7 +250,7 @@ enum ProjectMigration {
         if canMigrate {
             let wtText = linkedWorktrees.isEmpty ? "无链接工作树" : "含 \(linkedWorktrees.count) 个可同步更新的链接工作树"
             let branchText = headInfo.branch ?? (headInfo.detached ? "分离 HEAD" : "未知分支")
-            summary = "预检通过：可将「\(projectID)」（\(branchText)，\(wtText)）安全迁移为 git / main / Builds / IPA 容器结构；迁移前会创建隔离备份并在失败时自动回滚。"
+            summary = "预检通过：可将「\(projectID)」（\(branchText)，\(wtText)）安全迁移为 git / main / Builds / IPA 容器结构；迁移前会保留隔离备份，失败时将尝试自动回滚。"
         } else {
             summary = blocking.joined(separator: "；")
         }
@@ -285,7 +298,7 @@ enum ProjectMigration {
     ) throws -> Result {
         let check = preflight(projectID: rawID, in: store, botStore: botStore)
         guard check.canMigrate else {
-            throw Failure("无法安全迁移「\(check.projectID)」（已保留原旧布局）：\(check.summary)")
+            throw Failure("无法安全迁移「\(check.projectID)」：\(check.summary)")
         }
 
         let projectID = check.projectID
@@ -293,210 +306,37 @@ enum ProjectMigration {
         let legacyURL = canonicalRoot.appendingPathComponent(projectID, isDirectory: true)
         let legacyGitURL = legacyURL.appendingPathComponent(".git", isDirectory: true)
 
-        // Snapshot pre-migration integrity baseline before touching disk.
-        let originalHeadData = try Data(contentsOf: legacyGitURL.appendingPathComponent("HEAD"))
-        let indexURL = legacyGitURL.appendingPathComponent("index")
-        let originalIndexData = ProjectLayout.entryExists(indexURL) ? try Data(contentsOf: indexURL) : nil
-        let originalWorktreeEntries = Set(
-            try fm.contentsOfDirectory(atPath: legacyURL.path).filter { $0 != ".git" }
-        )
-
-        var originalLinkedGitfiles = [String: Data]()
-        var originalAdminPointers = [String: (commondir: Data, gitdir: Data)]()
-        for wt in check.linkedWorktrees {
-            originalLinkedGitfiles[wt.folderName] = try Data(contentsOf: wt.worktreeURL.appendingPathComponent(".git"))
-            originalAdminPointers[wt.adminName] = (
-                commondir: try Data(contentsOf: wt.adminURL.appendingPathComponent("commondir")),
-                gitdir: try Data(contentsOf: wt.adminURL.appendingPathComponent("gitdir"))
-            )
-        }
-
-        // Snapshot Bot bindings & signing config for rollback.
-        let affectedFolders = Set([projectID] + check.linkedWorktrees.map(\.folderName))
-        var originalBotBindings = [String: BotProjectBinding]()
-        if let botStore, let bots = try? botStore.bots() {
-            for bot in bots {
-                if let binding = try? BotWorkspace.loadBinding(botID: bot.id, store: botStore),
-                   affectedFolders.contains(binding.folderID) {
-                    originalBotBindings[bot.id] = binding
-                }
-            }
-        }
-        let stableKey = ProjectLayout.stableSigningKey(for: legacyURL)
-        let legacyPathKey = legacyURL.path
-        let hadStableSigningBefore = signingStore?.hasExplicitConfig(projectKey: stableKey) ?? false
-        let existingLegacySigning = signingStore?.explicitConfig(projectKey: legacyPathKey)
-
-        // Step 1: Create complete isolated backup outside `Documents/项目/`.
-        let backupRoot = fm.temporaryDirectory
-            .standardizedFileURL.resolvingSymlinksInPath()
-            .appendingPathComponent("SaugerMigrateBackup-" + UUID().uuidString, isDirectory: true)
-        try fm.createDirectory(at: backupRoot, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        let backupLegacyURL = backupRoot.appendingPathComponent("legacy-project", isDirectory: true)
+        let tx = try Transaction.prepare(check, store: store, botStore: botStore, signingStore: signingStore, hooks: hooks)
+        let stageGit = tx.stage.appendingPathComponent(ProjectLayout.containerGitName)
+        let stageMain = tx.stage.appendingPathComponent(ProjectLayout.containerMainName)
+        var moved = false
         do {
-            try fm.copyItem(at: legacyURL, to: backupLegacyURL)
-        } catch {
-            try? fm.removeItem(at: backupRoot)
-            throw Failure("创建迁移前隔离备份失败，原项目未作任何改动：\(error.localizedDescription)")
-        }
+            try hooks.injectFailure?(.beforeFirstMove)
+            try tx.validate()
+            try tx.require(tx.stage, tx.record.stageID)
+            try tx.require(legacyURL, tx.record.mainID)
+            try tx.require(legacyGitURL, tx.record.gitID)
+            try Backup.move(legacyGitURL, stageGit)
+            moved = true
+            try hooks.injectFailure?(.afterGitMove)
 
-        // Step 2: Same-volume hidden staging directory under `Documents/项目/`.
-        let stageURL = canonicalRoot.appendingPathComponent(".sauger-migrate-stage-" + UUID().uuidString, isDirectory: true)
-        let stageGitURL = stageURL.appendingPathComponent(ProjectLayout.containerGitName, isDirectory: true)
-        let stageMainURL = stageURL.appendingPathComponent(ProjectLayout.containerMainName, isDirectory: true)
-        let stageBuildsURL = stageURL.appendingPathComponent(ProjectLayout.containerBuildsName, isDirectory: true)
-        let stageIPAURL = stageURL.appendingPathComponent(ProjectLayout.containerIPAName, isDirectory: true)
-
-        var movedGitToStage = false
-        var movedLegacyToStageMain = false
-        var swappedStageToFinal = false
-        var modifiedLinkedFolders = [String]()
-        var modifiedBotBindings = false
-        var wroteStableSigning = false
-
-        func performRollback() {
-            // 1. Restore linked worktree `.git` files first (preserving inode when possible).
-            for folder in modifiedLinkedFolders {
-                if let originalBytes = originalLinkedGitfiles[folder] {
-                    let wtGitFile = canonicalRoot
-                        .appendingPathComponent(folder, isDirectory: true)
-                        .appendingPathComponent(".git", isDirectory: false)
-                    try? Self.writeInPlacePreservingInode(originalBytes, to: wtGitFile)
-                }
+            try tx.require(tx.stage, tx.record.stageID)
+            try tx.require(stageGit, tx.record.gitID)
+            try tx.require(legacyURL, tx.record.mainID)
+            try Backup.move(legacyURL, stageMain)
+            try hooks.injectFailure?(.afterMainMove)
+            for index in tx.record.changes.indices {
+                try tx.install(index, hooks: hooks)
+                if index == 0 { try hooks.injectFailure?(.afterStageAssembly) }
             }
-
-            // 2. Restore Bot bindings & signing config if mutated.
-            if modifiedBotBindings, let botStore {
-                for (botID, binding) in originalBotBindings {
-                    try? BotWorkspace.restoreBindingForMigration(botID: botID, binding: binding, store: botStore)
-                }
-            }
-            if wroteStableSigning, !hadStableSigningBefore, let signingStore {
-                try? signingStore.remove(projectKey: stableKey)
-            }
-
-            // 3. Fast in-place reversal preserving original inode whenever possible.
-            var restored = false
-            let activeContainer = swappedStageToFinal ? legacyURL : stageURL
-            let activeMain = activeContainer.appendingPathComponent(ProjectLayout.containerMainName, isDirectory: true)
-            let activeGit = activeContainer.appendingPathComponent(ProjectLayout.containerGitName, isDirectory: true)
-
-            if movedLegacyToStageMain && movedGitToStage &&
-               ProjectLayout.isDirectory(activeMain) && ProjectLayout.isDirectory(activeGit) {
-                let restoreTemp = canonicalRoot.appendingPathComponent(".sauger-migrate-restore-" + UUID().uuidString, isDirectory: true)
-                do {
-                    // Restore linked worktrees' admin `commondir` & `gitdir` files.
-                    for (adminName, orig) in originalAdminPointers {
-                        let adminDir = activeGit
-                            .appendingPathComponent("worktrees", isDirectory: true)
-                            .appendingPathComponent(adminName, isDirectory: true)
-                        if ProjectLayout.isDirectory(adminDir) {
-                            try orig.commondir.write(to: adminDir.appendingPathComponent("commondir"), options: .atomic)
-                            try orig.gitdir.write(to: adminDir.appendingPathComponent("gitdir"), options: .atomic)
-                        }
-                    }
-                    // Restore original config from backup in case `core.worktree` was edited.
-                    let backupConfig = backupLegacyURL.appendingPathComponent(".git/config")
-                    if ProjectLayout.entryExists(backupConfig) {
-                        let origConfig = try Data(contentsOf: backupConfig)
-                        try origConfig.write(to: activeGit.appendingPathComponent("config"), options: .atomic)
-                    }
-                    let pointerFile = activeMain.appendingPathComponent(".git", isDirectory: false)
-                    if ProjectLayout.entryExists(pointerFile) {
-                        try fm.removeItem(at: pointerFile)
-                    }
-                    try fm.moveItem(at: activeMain, to: restoreTemp)
-                    try fm.moveItem(at: activeGit, to: restoreTemp.appendingPathComponent(".git", isDirectory: true))
-                    try? fm.removeItem(at: activeContainer)
-                    if ProjectLayout.entryExists(legacyURL) {
-                        try? fm.removeItem(at: legacyURL)
-                    }
-                    try fm.moveItem(at: restoreTemp, to: legacyURL)
-                    restored = ProjectLayout.inspectContainer(legacyURL).layout == .legacyGit
-                } catch {
-                    try? fm.removeItem(at: restoreTemp)
-                    restored = false
-                }
-            } else if movedGitToStage && !movedLegacyToStageMain && ProjectLayout.isDirectory(stageGitURL) && ProjectLayout.isDirectory(legacyURL) {
-                let targetGit = legacyURL.appendingPathComponent(".git", isDirectory: true)
-                if !ProjectLayout.entryExists(targetGit) {
-                    try? fm.moveItem(at: stageGitURL, to: targetGit)
-                }
-                restored = ProjectLayout.inspectContainer(legacyURL).layout == .legacyGit
-            }
-
-            // 4. Fallback: full restore from isolated backup if fast reversal did not complete.
-            if !restored {
-                if ProjectLayout.entryExists(legacyURL) {
-                    try? fm.removeItem(at: legacyURL)
-                }
-                if (try? fm.copyItem(at: backupLegacyURL, to: legacyURL)) != nil {
-                    restored = ProjectLayout.inspectContainer(legacyURL).layout == .legacyGit
-                }
-            }
-
-            try? fm.removeItem(at: stageURL)
-            if restored {
-                try? fm.removeItem(at: backupRoot)
-            }
-        }
-
-        do {
-            try fm.createDirectory(at: stageURL, withIntermediateDirectories: false)
-            try fm.createDirectory(at: stageBuildsURL, withIntermediateDirectories: false)
-            try fm.createDirectory(at: stageIPAURL, withIntermediateDirectories: false)
-
-            // Move `.git` -> `stage/git`
-            try fm.moveItem(at: legacyGitURL, to: stageGitURL)
-            movedGitToStage = true
-
-            // Strip any redundant `core.worktree` so relative `main/.git -> ../git` resolves workdir cleanly.
-            let stageConfigURL = stageGitURL.appendingPathComponent("config", isDirectory: false)
-            if let configText = ProjectLayout.readSmallUTF8File(stageConfigURL, maxBytes: 1 << 20),
-               ProjectLayout.readCoreWorktree(from: configText) != nil {
-                let cleaned = ProjectLayout.stripCoreWorktree(from: configText)
-                try Data(cleaned.utf8).write(to: stageConfigURL, options: .atomic)
-            }
-
-            // Move `<legacy>` itself -> `stage/main` (preserves original directory inode!)
-            try fm.moveItem(at: legacyURL, to: stageMainURL)
-            movedLegacyToStageMain = true
-
-            // Write exact relative gitdir pointer in `stage/main/.git`
-            try Data(ProjectLayout.containerGitPointer.utf8).write(
-                to: stageMainURL.appendingPathComponent(".git", isDirectory: false),
-                options: .atomic
-            )
-
-            try hooks.injectFailure?(.afterStageAssembly)
-
-            // Update every verified sibling linked worktree to use relative pointers.
-            var updatedWorktreeNames = [String]()
-            for wt in check.linkedWorktrees {
-                let stagedAdmin = stageGitURL
-                    .appendingPathComponent("worktrees", isDirectory: true)
-                    .appendingPathComponent(wt.adminName, isDirectory: true)
-                guard ProjectLayout.isDirectory(stagedAdmin) else {
-                    throw Failure("迁移过程中工作树元数据缺失：\(wt.adminName)")
-                }
-                let relCommon = "../..\n"
-                let relGitdir = "../../../../\(wt.folderName)/.git\n"
-                let relWorktreeGitFile = "gitdir: ../\(projectID)/\(ProjectLayout.containerGitName)/worktrees/\(wt.adminName)\n"
-                try Data(relCommon.utf8).write(to: stagedAdmin.appendingPathComponent("commondir"), options: .atomic)
-                try Data(relGitdir.utf8).write(to: stagedAdmin.appendingPathComponent("gitdir"), options: .atomic)
-                let wtGitFile = wt.worktreeURL.appendingPathComponent(".git", isDirectory: false)
-                try Self.writeInPlacePreservingInode(Data(relWorktreeGitFile.utf8), to: wtGitFile)
-                modifiedLinkedFolders.append(wt.folderName)
-                updatedWorktreeNames.append(wt.folderName)
-            }
-
+            let updatedWorktreeNames = check.linkedWorktrees.map(\.folderName)
             try hooks.injectFailure?(.duringWorktreeRewrite)
-
-            // Atomically publish container into `Documents/项目/<projectID>`.
-            try fm.moveItem(at: stageURL, to: legacyURL)
-            swappedStageToFinal = true
-
+            try tx.require(tx.stage, tx.record.stageID)
+            try tx.require(stageMain, tx.record.mainID)
+            try tx.require(stageGit, tx.record.gitID)
+            try Backup.move(tx.stage, legacyURL)
             try hooks.injectFailure?(.afterSwapBeforeVerification)
+            try tx.verifyPublished()
 
             // Step 3: Post-migration integrity verification.
             let finalDesc = ProjectLayout.inspectContainer(legacyURL)
@@ -508,20 +348,13 @@ enum ProjectMigration {
             }
 
             // Verify HEAD, index, and working-tree files preserved intact.
-            let migratedHead = try Data(contentsOf: finalGitDir.appendingPathComponent("HEAD"))
-            guard migratedHead == originalHeadData else {
-                throw Failure("迁移后 HEAD 内容校验不一致")
+            let backupGit = tx.backup.appendingPathComponent(".git")
+            try Backup.compare(backupGit.appendingPathComponent("HEAD"), finalGitDir.appendingPathComponent("HEAD"))
+            if ProjectLayout.entryExists(backupGit.appendingPathComponent("index")) {
+                try Backup.compare(backupGit.appendingPathComponent("index"), finalGitDir.appendingPathComponent("index"))
             }
-            if let originalIndexData {
-                let migratedIndex = try Data(contentsOf: finalGitDir.appendingPathComponent("index"))
-                guard migratedIndex == originalIndexData else {
-                    throw Failure("迁移后 Git 暂存区索引校验不一致")
-                }
-            }
-            let migratedEntries = Set(
-                try fm.contentsOfDirectory(atPath: finalDesc.worktreeURL.path).filter { $0 != ".git" }
-            )
-            guard migratedEntries == originalWorktreeEntries else {
+            let migratedEntries = try fm.contentsOfDirectory(atPath: finalDesc.worktreeURL.path).sorted()
+            guard try migratedEntries == fm.contentsOfDirectory(atPath: tx.backup.path).sorted() else {
                 throw Failure("迁移后工作区文件清单与迁移前不一致")
             }
 
@@ -574,42 +407,12 @@ enum ProjectMigration {
             }
 
             // Step 4: Preserve Bot bindings & per-project signing config.
-            var updatedBots = 0
-            if let botStore, !originalBotBindings.isEmpty {
-                updatedBots = try BotWorkspace.refreshBindingsAfterMigration(
-                    botIDs: Array(originalBotBindings.keys),
-                    projectStore: store,
-                    store: botStore
-                )
-                modifiedBotBindings = true
-            }
-
-            var signingPreserved = false
-            if let signingStore, !hadStableSigningBefore, let legacyConfig = existingLegacySigning {
-                var migratedConfig = ProjectSigningConfig(
-                    projectKey: stableKey,
-                    autoSignEnabled: legacyConfig.autoSignEnabled,
-                    selectedProfileID: legacyConfig.selectedProfileID,
-                    bundleIdentifierOverride: legacyConfig.bundleIdentifierOverride,
-                    targetDeviceUDID: legacyConfig.targetDeviceUDID,
-                    requestedEntitlements: legacyConfig.requestedEntitlements,
-                    updatedAt: legacyConfig.updatedAt
-                )
-                migratedConfig.automaticProfileID = legacyConfig.automaticProfileID
-                migratedConfig.automaticBundleID = legacyConfig.automaticBundleID
-                migratedConfig.useProjectBundleID = legacyConfig.useProjectBundleID
-                try signingStore.save(migratedConfig)
-                wroteStableSigning = true
-                signingPreserved = true
-            } else if hadStableSigningBefore {
-                signingPreserved = true
-            }
-
+            try tx.verifyPublished()
+            try tx.updateMetadata(botStore: botStore, signingStore: signingStore, hooks: hooks)
             try hooks.injectFailure?(.duringMetadataUpdate)
-
-            // Migration completely succeeded & verified -> remove temporary backup.
-            try? fm.removeItem(at: backupRoot)
-
+            try tx.verifyPublished()
+            try tx.finish("committed")
+            let updatedBots = tx.record.bots.count
             let wtSummary = updatedWorktreeNames.isEmpty
                 ? "无链接工作树"
                 : "已同步更新 \(updatedWorktreeNames.count) 个链接工作树（\(updatedWorktreeNames.joined(separator: "、"))）"
@@ -625,12 +428,27 @@ enum ProjectMigration {
                 ipaURL: finalIPADir,
                 updatedWorktrees: updatedWorktreeNames,
                 updatedBotBindings: updatedBots,
-                signingPreserved: signingPreserved,
+                signingPreserved: tx.record.signing != nil,
+                backupURL: tx.directory,
                 report: report
             )
+        } catch is Interrupted {
+            throw Interrupted()
         } catch {
-            performRollback()
-            throw Failure("安全迁移失败，已自动回滚并保留原旧布局：\(error.localizedDescription)")
+            let reason = error.localizedDescription
+            do {
+                if moved {
+                    try tx.rollback(botStore: botStore, signingStore: signingStore, hooks: hooks)
+                } else {
+                    // Never mutate the project or sibling worktrees before our first successful rename.
+                    try tx.finish("not-started")
+                }
+            } catch {
+                let issue = RecoveryIssue(folders: tx.record.folders, directory: tx.directory, reason: error.localizedDescription)
+                throw Failure("迁移失败：\(reason)。\(issue.message)")
+            }
+            let status = moved ? "已自动回滚并校验旧布局" : "移动前中止，未改动原仓库"
+            throw Failure("迁移失败，\(status)：\(reason)。备份：\(tx.directory.path)")
         }
     }
 
@@ -723,21 +541,6 @@ enum ProjectMigration {
             isHealthy: true,
             issue: nil
         )
-    }
-
-    private static func writeInPlacePreservingInode(_ data: Data, to url: URL) throws {
-        guard !ProjectLayout.isSymbolicLink(url) else {
-            throw Failure("拒绝写入符号链接文件：\(url.lastPathComponent)")
-        }
-        if ProjectLayout.isRegularSingleLinkFile(url, maxBytes: 4096) {
-            let handle = try FileHandle(forWritingTo: url)
-            defer { try? handle.close() }
-            try handle.truncate(atOffset: 0)
-            try handle.write(contentsOf: data)
-            try handle.synchronize()
-            return
-        }
-        try data.write(to: url, options: .atomic)
     }
 
     private static func resolvePointer(_ raw: String, relativeTo baseDir: URL) -> URL {

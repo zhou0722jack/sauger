@@ -34,6 +34,30 @@ struct ProgramDelta {
 }
 
 actor ProgramIO {
+    // A write to a PTY can split a UTF-8 scalar or CRLF across polls.
+    static func decodeTerminal(_ chunk: ArraySlice<UInt8>, remainder: inout Data, final: Bool,
+                               raw: Bool = false) -> String {
+        var bytes = Array(remainder)
+        bytes.append(contentsOf: chunk)
+        remainder.removeAll(keepingCapacity: true)
+        if !final, let last = bytes.last {
+            if !raw && last == 13 {
+                remainder.append(bytes.removeLast())
+            } else if last >= 128 {
+                var start = bytes.count - 1
+                while start > 0, bytes[start] & 0xc0 == 0x80, bytes.count - start < 4 { start -= 1 }
+                let first = bytes[start]
+                let needed = first >= 0xf0 ? 4 : (first >= 0xe0 ? 3 : (first >= 0xc2 ? 2 : 1))
+                if bytes.count - start < needed {
+                    remainder.append(contentsOf: bytes[start...])
+                    bytes.removeSubrange(start...)
+                }
+            }
+        }
+        let text = String(decoding: bytes, as: UTF8.self)
+        return raw ? text : text.replacingOccurrences(of: "\r\n", with: "\n")
+    }
+
     private var id: UInt64?
     private var cursor = 0
     private var waiting = false

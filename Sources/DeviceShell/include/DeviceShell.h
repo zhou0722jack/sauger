@@ -1,5 +1,6 @@
 #pragma once
 #include "Frontend.h"
+#include "SaugerLinux.h"
 #if defined(__APPLE__) && !defined(SAUGER_LITE)
 int sg_node_host(const char *script, const char *directory);
 #endif

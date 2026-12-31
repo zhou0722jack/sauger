@@ -761,7 +761,7 @@ actor WorkerApprovals {
         record.fallbackTimer?.cancel()
         record.fallbackTimer = nil
         record.reviewTask = nil
-        guard let response else {
+        guard let response, Review.permitsOperation(response) else {
             records[id] = record
             _ = finalize(
                 id: id,
@@ -964,7 +964,8 @@ actor WorkerApprovals {
             let clipped = Self.clipUTF8(rawDetail, maxBytes: budget, suffix: "\n[差异已截断]")
             body = header + "\n\n" + clipped.text + "\n\n" + footer
         }
-        return Review(title: title, detail: body)
+        return Review(title: title, detail: body,
+                      acceptsTurnGrant: !record.isCrossProject && record.effectiveRequiredScopes.isSubset(of: Self.delegableScopes))
     }
 
     private func listPayload(items: [Object], policy: Policy) -> Object {

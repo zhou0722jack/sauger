@@ -105,6 +105,9 @@ def check_macho(data, main, native=False, library=None, lite=False):
         ]
         if not lite:
             required_symbols.append(b"_sg_node_host")
+            required_symbols.extend([b"_sg_linux_open", b"_sg_linux_read", b"_sg_linux_write",
+                                     b"_sg_linux_install", b"_sg_linux_close", b"_sg_linux_ports",
+                                     b"_sg_linux_resize"])
         for symbol in required_symbols:
             check(symbol in data, symbol)
         if lite:
@@ -345,6 +348,15 @@ def verify(ipa, report):
         base_items = {"Sauger", "Info.plist", "AppIcon.png"}
         if not lite:
             base_items |= {NODE, "Frameworks/NodeMobile.framework/Info.plist"}
+            base_items |= {"Alpine.gz", "Alpine.sha256"}
+            digest = hashlib.sha256(z.read(ROOT + "Alpine.gz")).hexdigest()
+            check(digest == z.read(ROOT + "Alpine.sha256").decode().strip() == report["ish"]["seed"],
+                  "Alpine rootfs seed SHA256")
+            for name in ("ish-LICENSE.md", "ish-LICENSE.IOS", "GPL-3.txt", "GPL-2.txt",
+                         "sources.txt", "alpine-packages.txt"):
+                check(z.getinfo(ROOT + "Notices/iSH/" + name).file_size > 0, name)
+            check(hashlib.sha256(z.read(ROOT + "Notices/iSH/sources.txt")).hexdigest() ==
+                  report["ish"]["sources"], "iSH source manifest")
         check({n for n in items if not n.startswith("Notices/")} ==
               base_items
               | {n for n in extra if not n.startswith("Notices/")}

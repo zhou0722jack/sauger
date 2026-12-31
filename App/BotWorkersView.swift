@@ -212,7 +212,7 @@ struct WorkerConversation: View {
     @State private var draft = ""
     @State private var problem = ""
     @State private var notice = ""
-    @State private var confirm = false
+    @State private var sendingFollowUp = false
     @State private var lifecycleSheet: LifecycleSheet?
 
     private enum LifecycleSheet: Identifiable {
@@ -307,12 +307,6 @@ struct WorkerConversation: View {
         .onChange(of:session.scope) { _,_ in refresh() }
         .onChange(of:session.currentConversationSubagents) { _,_ in refresh() }
         .safeAreaInset(edge:.bottom) { composer }
-        .alert("继续此子任务？",isPresented:$confirm) {
-            Button("取消",role:.cancel) {}
-            Button("发送") { send() }
-        } message: {
-            Text("将把已保存的上下文和跟进内容发送给 \(record.model)，可能产生额外费用。请先检查先前操作是否已生效。")
-        }
         .sheet(item:$lifecycleSheet) { sheet in
             switch sheet {
             case .release(let target):
@@ -469,12 +463,15 @@ struct WorkerConversation: View {
             } else if session.busy || record.status == .running {
                 Text("当前有任务运行中，请完成后再跟进。").font(.footnote)
             } else {
+                Text("将把已保存上下文与跟进内容发送给 \(record.model)（\(record.project)），可能产生额外费用。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
                 HStack(alignment:.bottom) {
                     TextField("给子代理发送后续任务",text:$draft,axis:.vertical)
                         .lineLimit(1...5).textFieldStyle(.roundedBorder)
                         .accessibilityIdentifier("bot-worker-message")
-                    Button("跟进") { confirm = true }
-                        .disabled(latest == nil || draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
+                    Button("跟进") { send() }
+                        .disabled(latest == nil || sendingFollowUp || session.busy || draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
                         .accessibilityIdentifier("bot-worker-follow")
                 }
             }
@@ -537,7 +534,10 @@ struct WorkerConversation: View {
     }
 
     private func send() {
-        guard matching, !session.busy, let latest, latest.hasContext else { return }
+        let message = draft.trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !sendingFollowUp, !message.isEmpty, matching, !session.busy, let latest, latest.hasContext else { return }
+        sendingFollowUp = true
+        defer { sendingFollowUp = false }
         do {
             guard try BotStore.shared.bots().contains(where:{$0.id == latest.botID && $0.enabled})
             else { throw Failure("请先启用此 Bot") }

@@ -1,5 +1,7 @@
 # 在 WSL2 本地打包 Sauger
 
+非 Lite 包自动编入 iSH 和 Alpine x86 初始系统。首次构建还需要 Python 3.11+、patch、Clang、LLD、llvm-ar 和 Ubuntu 的 GPL 文本。固定上游来源、许可、受限执行、单测命令及 Node/npm 的兼容边界见 [本机 Alpine 终端](../docs/linux-terminal.md)。
+
 如需在应用内编译 iOS arm64 项目，请先阅读 [原生构建、SDK 要求和组件许可](../docs/native-build.md)。加 `-Nyxian` 生成含 MDK 的包到 `xtool/dist/mdk/`，复核时也加该参数。下文为默认构建。
 
 要用指定版本并保留默认输出，见 [iPhoneOS 26.5 隔离构建](../docs/native-build.md#iphoneos-265-隔离构建)。`-SDKPath` 和 `-SDKVersion` 必须成对指定，`-CheckSDK` 只验证选择结果。指定版本的 `-Verify` 只接受版本号，无需再次提供 SDK。

@@ -63,9 +63,16 @@ struct ConversationFeed: View {
             .overlay(alignment:.bottom) {
                 if !following && !blocks.isEmpty {
                     Button { withAnimation { reader.scrollTo("bottom",anchor:.bottom) } } label: {
-                        Image(systemName:"arrow.down").frame(width:34,height:34)
-                            .background(.white,in:Circle()).shadow(color:.black.opacity(0.16),radius:4)
-                    }.accessibilityLabel("回到底部").padding(.bottom,6)
+                        Image(systemName:"arrow.down")
+                            .frame(width:34,height:34)
+                            .background(.white,in:Circle())
+                            .shadow(color:.black.opacity(0.16),radius:4)
+                            .frame(width:44,height:44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("回到底部")
+                    .padding(.bottom,2)
                 }
             }
         }
@@ -114,8 +121,11 @@ struct ConversationFeed: View {
                     Text(verbatim:String(entry.text.prefix(240))).lineLimit(entry.title == "已停止" ? 4 : 1)
                     Spacer(minLength:2)
                     Image(systemName:"chevron.right").font(.caption2)
-                }.foregroundStyle(entry.failed || entry.title == "已停止" ? Color.red : muted)
-                    .font(.system(size:12.5)).frame(minHeight:25).contentShape(Rectangle())
+                }
+                .foregroundStyle(entry.failed || entry.title == "已停止" ? Color.red : muted)
+                .font(.system(size:12.5))
+                .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
+                .contentShape(Rectangle())
             }.buttonStyle(.plain)
         }
     }
@@ -125,13 +135,14 @@ private struct MessageActions: View {
     let entry: Entry
     @State private var copied = false
     var body: some View {
-        HStack(spacing:0) {
+        HStack(spacing:4) {
             Button {
                 UIPasteboard.general.string = entry.text
                 copied = true
             } label: {
                 Image(systemName:copied ? "checkmark" : "square.on.square")
-                    .frame(width:30,height:32)
+                    .frame(width:44,height:44)
+                    .contentShape(Rectangle())
             }.accessibilityLabel("复制").task(id:copied) {
                 guard copied else { return }
                 do { try await Task.sleep(for:.seconds(1.5)); copied = false } catch {}
@@ -139,10 +150,14 @@ private struct MessageActions: View {
             Menu {
                 ShareLink(item:entry.text) { Label("分享",systemImage:"square.and.arrow.up") }
                 Button("复制",systemImage:"doc.on.doc") { UIPasteboard.general.string = entry.text }
-            } label: { Image(systemName:"ellipsis").frame(width:30,height:32) }
+            } label: {
+                Image(systemName:"ellipsis")
+                    .frame(width:44,height:44)
+                    .contentShape(Rectangle())
+            }
                 .accessibilityLabel("更多消息操作")
         }.buttonStyle(.plain).font(.system(size:14,weight:.medium))
-            .foregroundStyle(muted).padding(.leading,-8)
+            .foregroundStyle(muted).padding(.leading,-12)
     }
 }
 
@@ -171,7 +186,7 @@ private struct ActivityGroup: View {
                     if failed > 0 { Text("·  失败 \(failed) 个").foregroundStyle(.red).fixedSize() }
                     Spacer()
                     Image(systemName:open ? "chevron.down" : "chevron.right").font(.system(size:10)).foregroundStyle(muted)
-                }.frame(minHeight:32).contentShape(Rectangle())
+                }.frame(maxWidth:.infinity,minHeight:44,alignment:.leading).contentShape(Rectangle())
             }.accessibilityValue(open ? "已展开" : "已折叠").accessibilityIdentifier("command-group")
             if open {
                 LazyVStack(alignment:.leading,spacing:0) {
@@ -213,7 +228,7 @@ private struct ActivityGroup: View {
                                     if item.hasSplitCommandView && item.id != previewID {
                                         Image(systemName:"sidebar.left").font(.system(size:10.5)).foregroundStyle(muted.opacity(0.7))
                                     }
-                                }.frame(maxWidth:.infinity,minHeight:29,alignment:.leading)
+                                }.frame(maxWidth:.infinity,minHeight:40,alignment:.leading)
                                     .contentShape(Rectangle())
                             }.disabled(item.id == previewID)
                         }
@@ -405,6 +420,8 @@ private struct CommandSplitOutputView: View {
                         Image(systemName: copiedCommand ? "checkmark" : "doc.on.doc")
                             .font(.caption)
                             .foregroundStyle(copiedCommand ? .green : muted)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("复制命令")
@@ -464,6 +481,8 @@ private struct CommandSplitOutputView: View {
                     Image(systemName: copiedOutput ? "checkmark" : "doc.on.doc")
                         .font(.caption)
                         .foregroundStyle(copiedOutput ? .green : muted)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("复制输出")

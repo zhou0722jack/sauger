@@ -111,9 +111,12 @@ final class BotGatesTests: XCTestCase {
         try BotGates.save(BotPolicy(),botID:bot.id,store:store)
         XCTAssertEqual(try ledger.load(run.id).jobs[0].status,.blocked)
         _ = try await BotGates.run("gate_resolve",args,bot:bot,review:{ review in
+            XCTAssertTrue(review.needsText)
+            XCTAssertEqual(review.options, ["Now", "Later"])
             XCTAssertTrue(review.detail.contains("Later"))
-            return ""
+            return "Now"
         },store:store)
+        XCTAssertEqual(try BotGates.list(botID: bot.id, runID: run.id, store: store).first?.resolution, "Now")
         XCTAssertEqual(try ledger.load(run.id).jobs[0].status,.ready)
     }
 }

@@ -96,7 +96,7 @@ struct BotPanelSettingsView: View {
     private var permissionSummary: String {
         switch policy.mode {
         case .fullAccess: return "与聊天相同"
-        case .review: return "每次确认"
+        case .review: return "按轮授权"
         case .readOnly: return "仅只读"
         }
     }
@@ -636,15 +636,15 @@ struct BotPanelSettingsView: View {
             settingsCard {
                 choiceRow(
                     title: "与聊天相同（完全访问）",
-                    subtitle: "按当前会话的本地工具与文件权限运行",
+                    subtitle: "在当前权限与已启用范围内自动执行文件读写、命令及工具",
                     selected: policy.mode == .fullAccess
                 ) {
                     updatePolicy { $0.mode = .fullAccess }
                 }
                 cardDivider
                 choiceRow(
-                    title: "每次确认（审阅模式）",
-                    subtitle: "写文件与敏感操作前提示确认",
+                    title: "按轮授权（审阅模式）",
+                    subtitle: "写文件与敏感操作前提示授权，可选仅此操作或本轮已启用范围",
                     selected: policy.mode == .review
                 ) {
                     updatePolicy { $0.mode = .review }

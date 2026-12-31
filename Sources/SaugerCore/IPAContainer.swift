@@ -41,6 +41,14 @@ struct IPAContainer: Identifiable, Codable, Equatable, Sendable {
         let kernelLVVerified: Bool?
     }
 
+    /// The Files-visible record is metadata, never proof that a private runtime
+    /// still represents this archive or the currently selected certificate.
+    struct PreparationReceipt: Codable, Equatable {
+        let archiveSHA256: String
+        let certificateSHA256: String
+        let state: RuntimeState
+    }
+
     let id: UUID
     let importedAt: Date
     let origin: Origin
@@ -342,15 +350,18 @@ actor IPAContainerStore {
     }
 
     private func directory(_ id: UUID, in workspace: Workspace) throws -> URL {
+        var match: URL?
         for root in try readableLibraries(workspace) {
             let folder = root.appendingPathComponent(id.uuidString)
             if !ProjectLayout.isSymbolicLink(folder),
                (try? fm.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType) == .typeDirectory,
-               fm.fileExists(atPath: folder.appendingPathComponent("record.json").path) {
-                return folder
+               ProjectLayout.isRegularSingleLinkFile(folder.appendingPathComponent("record.json"), maxBytes: 64 << 10) {
+                guard match == nil else { throw Failure("不同存储位置存在相同的副本 ID，无法安全选择。") }
+                match = folder
             }
         }
-        throw Failure("找不到当前项目的应用副本")
+        guard let match else { throw Failure("找不到当前项目的应用副本") }
+        return match
     }
 
     /// Private directory holding unpacked Guest `Runtime/` (`Bundle/` + `Data/`).
@@ -365,6 +376,10 @@ actor IPAContainerStore {
             if !fm.fileExists(atPath: dir.path) {
                 try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             }
+            guard !ProjectLayout.isSymbolicLink(dir), ProjectLayout.isDirectory(dir),
+                  !ProjectLayout.entryExists(dir.appendingPathComponent("record.json")),
+                  dir.resolvingSymlinksInPath().pathComponents == privateRoot.resolvingSymlinksInPath().pathComponents + [id.uuidString]
+            else { throw Failure("私有运行目录冲突或已被替换。") }
             return dir
         }
         return containerDir
@@ -380,9 +395,14 @@ actor IPAContainerStore {
                 let folder = root.appendingPathComponent(name)
                 guard !ProjectLayout.isSymbolicLink(folder),
                       (try? fm.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType) == .typeDirectory,
+                      ProjectLayout.isRegularSingleLinkFile(folder.appendingPathComponent("record.json"), maxBytes: 64 << 10),
                       let data = try? NativePackage.read(folder.appendingPathComponent("record.json"), limit: 64 << 10),
                       let record = try? JSONDecoder().decode(IPAContainer.self, from: data),
-                      record.id == id else { continue }
+                      record.id == id, record.sha256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
+                      record.bundleID.range(of: #"^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$"#, options: .regularExpression) != nil,
+                      !record.executable.contains("/"), !record.executable.contains("\\"), !record.executable.hasPrefix("."),
+                      !record.name.isEmpty, record.name.utf8.count <= 255,
+                      record.name.rangeOfCharacter(from: .controlCharacters) == nil else { continue }
                 recordsByID[id] = record
             }
         }
@@ -582,8 +602,17 @@ actor IPAContainerStore {
     }
 
     private func verify(_ record: IPAContainer, in workspace: Workspace, copyingTo destination: URL?) throws {
-        let url = try directory(record.id, in: workspace).appendingPathComponent("original.ipa")
-        let checked = try IPAStage.run("副本复核") { try Self.stream(url, to: destination) }
+        let folder = try directory(record.id, in: workspace)
+        let stored = try IPAStage.run("副本记录") {
+            try JSONDecoder().decode(IPAContainer.self, from: NativePackage.read(folder.appendingPathComponent("record.json"), limit: 64 << 10))
+        }
+        guard stored.id == record.id, stored.origin == record.origin, stored.sha256 == record.sha256,
+              stored.bundleID == record.bundleID, stored.executable == record.executable, stored.byteCount == record.byteCount,
+              stored.name == record.name else { throw Failure("选中的应用副本已变化，请刷新后重新确认。") }
+        let url = folder.appendingPathComponent("original.ipa")
+        let checked = try IPAStage.run("副本复核") {
+            try Self.stream(url, to: destination, projectRoot: folder.deletingLastPathComponent())
+        }
         guard checked.size == record.byteCount, checked.sha256 == record.sha256
         else { throw Failure("副本 SHA-256 与导入时不符，已阻止导出") }
     }
@@ -595,6 +624,8 @@ actor IPAContainerStore {
             let privateDir = privateLib.appendingPathComponent(id.uuidString)
             if privateDir.standardizedFileURL.resolvingSymlinksInPath().path !=
                dir.standardizedFileURL.resolvingSymlinksInPath().path,
+               !ProjectLayout.isSymbolicLink(privateDir),
+               !ProjectLayout.entryExists(privateDir.appendingPathComponent("record.json")),
                fm.fileExists(atPath: privateDir.path) {
                 try? fm.removeItem(at: privateDir)
             }
@@ -698,31 +729,52 @@ actor IPAContainerStore {
             kernelLVVerified: outcome.kernelLV.evaluated ? outcome.kernelLV.passed : nil
         )
 
+        guard outcome.bundleID == record.bundleID, outcome.executableName == record.executable else {
+            throw Failure("应用标识或主程序与选中的副本记录不一致，已停止准备。")
+        }
+        let receipt = IPAContainer.PreparationReceipt(archiveSHA256: record.sha256,
+            certificateSHA256: session.context.record.sha256Fingerprint, state: runtimeState)
+        try JSONEncoder().encode(receipt).write(to: stagedRuntimeRoot.appendingPathComponent("preparation.json"),
+                                               options: .withoutOverwriting)
+
         var updatedRecord = record
         updatedRecord.runtime = runtimeState
         let encodedRecord = try JSONEncoder().encode(updatedRecord)
 
         let finalRuntimeRoot = runtimeHostDir.appendingPathComponent("Runtime", isDirectory: true)
         let backupRuntimeRoot = runtimeHostDir.appendingPathComponent(".runtime-backup-" + UUID().uuidString, isDirectory: true)
-        let hadExistingRuntime = fm.fileExists(atPath: finalRuntimeRoot.path)
-
+        let hadExistingRuntime = ProjectLayout.entryExists(finalRuntimeRoot)
+        let oldData = backupRuntimeRoot.appendingPathComponent("Data", isDirectory: true)
+        let newData = finalRuntimeRoot.appendingPathComponent("Data", isDirectory: true)
+        var backedUp = false
+        var published = false
+        var preservedData = false
         do {
             if hadExistingRuntime {
+                guard !ProjectLayout.isSymbolicLink(finalRuntimeRoot), ProjectLayout.isDirectory(finalRuntimeRoot) else {
+                    throw Failure("运行目录不是独立目录。")
+                }
                 try fm.moveItem(at: finalRuntimeRoot, to: backupRuntimeRoot)
+                backedUp = true
             }
             try fm.moveItem(at: stagedRuntimeRoot, to: finalRuntimeRoot)
+            published = true
+            if backedUp && ProjectLayout.entryExists(oldData) {
+                guard !ProjectLayout.isSymbolicLink(oldData), ProjectLayout.isDirectory(oldData),
+                      !ProjectLayout.isSymbolicLink(oldData.appendingPathComponent("tmp")) else {
+                    throw Failure("应用数据目录已被替换，已取消更新。")
+                }
+                // Only the newly staged, empty skeleton is removed. Keep the user's Data.
+                try fm.removeItem(at: newData)
+                try fm.moveItem(at: oldData, to: newData)
+                preservedData = true
+            }
             try encodedRecord.write(to: containerDir.appendingPathComponent("record.json"), options: .atomic)
-            if hadExistingRuntime {
-                try? fm.removeItem(at: backupRuntimeRoot)
-            }
+            if backedUp { try? fm.removeItem(at: backupRuntimeRoot) }
         } catch {
-            // Rollback Runtime swap so existing Runtime/ and record.json remain intact on failure.
-            if fm.fileExists(atPath: finalRuntimeRoot.path) {
-                try? fm.removeItem(at: finalRuntimeRoot)
-            }
-            if hadExistingRuntime && fm.fileExists(atPath: backupRuntimeRoot.path) {
-                try? fm.moveItem(at: backupRuntimeRoot, to: finalRuntimeRoot)
-            }
+            if preservedData { try fm.moveItem(at: newData, to: oldData) }
+            if published { try fm.removeItem(at: finalRuntimeRoot) }
+            if backedUp { try fm.moveItem(at: backupRuntimeRoot, to: finalRuntimeRoot) }
             throw error
         }
 
@@ -748,46 +800,42 @@ actor IPAContainerStore {
 
     /// Queries the prepared isolated Guest runtime container for a stored IPA record.
     /// Returns `nil` if the container has not yet been prepared or if runtime files are missing.
-    func preparedRuntime(for record: IPAContainer, in workspace: Workspace) throws -> PreparedGuestRuntime? {
+    func preparedRuntime(for record: IPAContainer, in workspace: Workspace,
+                         certificateFingerprint: String? = nil) throws -> PreparedGuestRuntime? {
         let containerDir = try directory(record.id, in: workspace)
         let runtimeHostDir = try runtimeStorageDirectory(record.id, containerDir: containerDir, in: workspace)
         let recordURL = containerDir.appendingPathComponent("record.json")
-        let latestRecord: IPAContainer
-        if let data = try? NativePackage.read(recordURL, limit: 64 << 10),
-           let decoded = try? JSONDecoder().decode(IPAContainer.self, from: data),
-           decoded.id == record.id {
-            latestRecord = decoded
-        } else {
-            latestRecord = record
-        }
-
-        guard let state = latestRecord.runtime,
-              state.patchedToDylib,
-              let appRel = state.appBundleRelativePath, !appRel.isEmpty,
-              let execRel = state.executableRelativePath, !execRel.isEmpty else {
-            return nil
-        }
-
-        let rootComponents = runtimeHostDir.resolvingSymlinksInPath().pathComponents
-        func confinedURL(_ relative: String) -> URL? {
-            guard !relative.hasPrefix("/"), !relative.contains(".."), !relative.contains("\\") else { return nil }
-            let url = runtimeHostDir.appendingPathComponent(relative)
-            guard url.resolvingSymlinksInPath().pathComponents.starts(with: rootComponents) else { return nil }
-            return url
-        }
-
-        guard let runtimeRootURL = confinedURL("Runtime"),
-              let appBundleURL = confinedURL(appRel),
-              let executableURL = confinedURL(execRel),
-              let dataRootURL = confinedURL("Runtime/Data") else {
-            return nil
+        let runtimeRootURL = runtimeHostDir.appendingPathComponent("Runtime", isDirectory: true)
+        let receiptURL = runtimeRootURL.appendingPathComponent("preparation.json")
+        guard !ProjectLayout.isSymbolicLink(runtimeRootURL),
+              ProjectLayout.isRegularSingleLinkFile(receiptURL, maxBytes: 64 << 10),
+              let receiptData = try? NativePackage.read(receiptURL, limit: 64 << 10),
+              let receipt = try? JSONDecoder().decode(IPAContainer.PreparationReceipt.self, from: receiptData),
+              receipt.archiveSHA256 == record.sha256,
+              certificateFingerprint == nil || receipt.certificateSHA256 == certificateFingerprint,
+              let data = try? NativePackage.read(recordURL, limit: 64 << 10),
+              let latestRecord = try? JSONDecoder().decode(IPAContainer.self, from: data),
+              latestRecord.id == record.id, latestRecord.sha256 == record.sha256,
+              latestRecord.executable == record.executable, latestRecord.bundleID == record.bundleID,
+              let state = latestRecord.runtime, state == receipt.state, state.patchedToDylib,
+              let appRel = state.appBundleRelativePath, let execRel = state.executableRelativePath,
+              appRel.hasPrefix("Runtime/Bundle/"), appRel.hasSuffix(".app"),
+              appRel.components(separatedBy: "/").count == 3,
+              execRel == appRel + "/" + record.executable, !record.executable.contains("/"),
+              !execRel.contains(".."), !execRel.contains("\\") else { return nil }
+        let appBundleURL = runtimeHostDir.appendingPathComponent(appRel, isDirectory: true)
+        let executableURL = runtimeHostDir.appendingPathComponent(execRel)
+        let dataRootURL = runtimeRootURL.appendingPathComponent("Data", isDirectory: true)
+        for url in [runtimeRootURL.appendingPathComponent("Bundle"), appBundleURL, executableURL,
+                    dataRootURL, dataRootURL.appendingPathComponent("tmp")] {
+            guard !ProjectLayout.isSymbolicLink(url) else { return nil }
         }
 
         var appIsDir: ObjCBool = false
         var dataIsDir: ObjCBool = false
         guard fm.fileExists(atPath: appBundleURL.path, isDirectory: &appIsDir), appIsDir.boolValue,
               fm.fileExists(atPath: dataRootURL.path, isDirectory: &dataIsDir), dataIsDir.boolValue,
-              fm.fileExists(atPath: executableURL.path) else {
+              ProjectLayout.isRegularSingleLinkFile(executableURL, maxBytes: Int(IPAContainer.limits.maxFileBytes)) else {
             return nil
         }
 

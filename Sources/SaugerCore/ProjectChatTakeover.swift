@@ -212,11 +212,21 @@ enum ProjectChatTakeover {
     @MainActor static func takeover(_ db: Journal, scope: String, id: String,
                          prompt: String, expectedTitle: String? = nil,
                          review: @escaping (Review) async -> String?) async throws -> ConversationState {
+        try await beginAuthorized(db,scope:scope,id:id,prompt:prompt,expectedTitle:expectedTitle) { item in
+            guard await review(item) != nil else {
+                throw Failure("用户未批准接管该会话，未做任何修改")
+            }
+        }
+    }
+
+    /// Keep the snapshot on both sides of the host's scope decision, even
+    /// when the target is already granted and no user interaction is needed.
+    @MainActor static func beginAuthorized(_ db: Journal, scope: String, id: String,
+                         prompt: String, expectedTitle: String? = nil,
+                         authorize: @MainActor (Review) async throws -> Void) async throws -> ConversationState {
         try Task.checkCancellation()
         let before = try snapshot(db,scope:scope,id:id,prompt:prompt,expectedTitle:expectedTitle)
-        guard await review(before.preview.review) != nil else {
-            throw Failure("用户未批准接管该会话，未做任何修改")
-        }
+        try await authorize(before.preview.review)
         try Task.checkCancellation()
         let after = try snapshot(db,scope:scope,id:id,prompt:prompt,expectedTitle:expectedTitle)
         guard after == before else {

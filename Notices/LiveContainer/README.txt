@@ -16,6 +16,9 @@ streamlined/ported from:
 
 1. LiveContainer (AGPL-3.0)
    https://github.com/LiveContainer/LiveContainer
+   - Current port baseline: commit e852c6481882be5454e22e22cb58dfbb13cfa7ef
+     (dyld library-validation bypass, Mach exception server, JIT-less dyld
+     mmap workaround).
 2. Nyxian 0.11.4 (commit 0c61cfb57ee3d85d96a7102132db4268bcaa1db3,
    AGPL-3.0-or-later)
    https://github.com/emexlab/Nyxian/tree/0c61cfb57ee3d85d96a7102132db4268bcaa1db3
@@ -23,6 +26,8 @@ streamlined/ported from:
    Original author: Lars Fröder (opa334)
    Modified in Nyxian 0.11.4 (emexlab) and streamlined for Sauger LiveProcess
    to use clean-room `dsc_minimal.h` without any APSL 2.0 headers.
+   - Added `litehook_hook_function` (arm64 inline instruction trampoline) from
+     https://github.com/LiveContainer/litehook (MIT).
 
 Ported / Streamlined File Manifest (Phase 2)
 --------------------------------------------
@@ -34,6 +39,7 @@ Ported / Streamlined File Manifest (Phase 2)
   Clean-room minimal dyld shared cache ABI offset layout (zero APSL headers).
 - `LiveProcess/Bootstrap/litehook.h`, `LiveProcess/Bootstrap/litehook.c` (MIT)
   Mach-O symbol lookup, GOT/auth_got rebinding, and arm64 TPRO helpers.
+  Also carries `litehook_hook_function` (arm64 `movk`/`br` trampoline).
 - `LiveProcess/Bootstrap/Swizzle.h`, `LiveProcess/Bootstrap/Swizzle.c` (AGPL-3.0-or-later)
   Objective-C class/instance method swizzling helper.
 - `LiveProcess/Bootstrap/SGUtils.h`, `LiveProcess/Bootstrap/SGUtils.m` (AGPL-3.0-or-later)
@@ -44,9 +50,31 @@ Ported / Streamlined File Manifest (Phase 2)
 - `LiveProcess/Bootstrap/LCBootstrap.h`, `LiveProcess/Bootstrap/LCBootstrap.m` (AGPL-3.0-or-later)
   Main `CFBundle`/`NSBundle` swap, dyld4 `_NSGetExecutablePath` slot rewrite
   (iOS 15–27 compatible), and `SGBootstrapGuestExecutable` `dlopen` + entry jump.
+  Ported from LiveContainer `e852c648` `LCBootstrap.m` and `LiveProcess/main.m`:
+  `init_bypassDyldLibValidation` + `DyldHooksInit(hookDlopen, ...)` run before
+  the Guest image is loaded, and the Guest `dlopen` goes through
+  `SGDlopenGuestExecutable` (`jitless_hook_dlopen`) whenever the executable is
+  outside the extension's own sandbox container.
 - `LiveProcess/Bootstrap/Dyld.m` (AGPL-3.0-or-later)
   Dyld image-table hiding for host extension image, Guest index-0 remapping,
   `MH_EXECUTE` header presentation, and optional SDK version reporting.
+  Ported from LiveContainer `e852c648` `LiveContainer/Tweaks/Dyld.m`:
+  `jitless_hook_dlopen`, `jitless_hook_mmap`, `SGDlopenGuestExecutable`,
+  hardware breakpoint (Dr0) on dyld's internal `mmap` + Mach exception
+  redirection, `@loader_path` resolution, and `DyldGuestLoadedInit` SDK hook
+  install after the Guest image is mapped.
+- `LiveProcess/Bootstrap/dyld_bypass_validation.h`,
+  `LiveProcess/Bootstrap/dyld_bypass_validation.m` (AGPL-3.0-or-later)
+  Ported from LiveContainer `e852c648` `LiveContainer/dyld_bypass_validation.{h,m}`
+  (originally based on xpnsec's DyldDeNeuralyzer). Scans `/usr/lib/dyld` for
+  `mmap`/`fcntl` syscall stubs, hooks dyld's `mmap` and `fcntl` (F_ADDFILESIGS_RETURN
+  / F_CHECK_LV), provides the anonymous-memory `SGDyldBypassMmapExecFallback`,
+  and self-skips on iOS 26+ or when the process lacks JIT/CS_DEBUGGED.
+- `LiveProcess/Bootstrap/mach_excServer.h`,
+  `LiveProcess/Bootstrap/mach_excServer.c` (AGPL-3.0-or-later)
+  Ported verbatim from LiveContainer `e852c648`
+  `LiveContainer/Tweaks/mach_excServer.{h,c}` (MIG-generated `mach_exc` server,
+  `bootstrap_cmds-129`), used by the dyld `mmap` hardware-breakpoint handler.
 - `LiveProcess/Bootstrap/GuestHooks.h`, `LiveProcess/Bootstrap/GuestHooks.m` (AGPL-3.0-or-later)
   Guest `NSUserDefaults` (`Data/Library/Preferences`), `NSFileManager` AppGroup
   (`Data/AppGroups/<groupID>`), and UIKit extension-mode scene/window hooks.

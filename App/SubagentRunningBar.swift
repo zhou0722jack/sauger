@@ -27,83 +27,84 @@ struct SubagentRunningBar: View {
 
     var body: some View {
         if shouldDisplay, let lead = primaryItem {
-            TimelineView(.periodic(from: .now, by: 1)) { context in
-                let now = context.date
-                let runningCount = items.filter(\.isRunning).count
-                let countdownCount = items.filter(\.isCountdownActive).count
-                Button {
-                    showingSheet = true
-                } label: {
-                    HStack(spacing: 9) {
-                        ZStack(alignment: .bottomTrailing) {
-                            ModelFamilyIcon(modelID: lead.model, accented: true)
-                                .frame(width: 18, height: 18)
-                            if lead.isRunning {
-                                Circle()
-                                    .fill(Color.orange)
-                                    .frame(width: 6, height: 6)
-                                    .overlay(Circle().stroke(Color.white, lineWidth: 1))
-                                    .offset(x: 2, y: 2)
-                            } else if lead.isCountdownActive {
-                                Circle()
-                                    .fill(mint)
-                                    .frame(width: 6, height: 6)
-                                    .overlay(Circle().stroke(Color.white, lineWidth: 1))
-                                    .offset(x: 2, y: 2)
-                            } else if lead.isRetainedWithNotice {
-                                Circle()
-                                    .fill(Color.orange)
-                                    .frame(width: 6, height: 6)
-                                    .overlay(Circle().stroke(Color.white, lineWidth: 1))
-                                    .offset(x: 2, y: 2)
-                            }
-                        }
-                        .frame(width: 22, height: 22)
-
-                        HStack(spacing: 6) {
-                            Text(verbatim: lead.taskName)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundStyle(Color.primary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-
-                            Text(verbatim: statusText(lead: lead, runningCount: runningCount, countdownCount: countdownCount))
-                                .font(.system(size: 13))
-                                .foregroundStyle(lead.isRetainedWithNotice ? Color.orange : muted)
-                                .lineLimit(1)
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                        if items.count > 1 {
-                            Text(runningCount > 1 ? "\(runningCount) 个运行中" : "共 \(items.count) 项")
-                                .font(.system(size: 11, weight: .semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(runningCount > 0 ? Color.primary : muted)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(surface, in: Capsule())
-                        }
-
-                        if let age = SidebarRelativeTime.sinceEnd(lead.turnEndedAt, now: now) {
-                            Text(verbatim: age).font(.caption).foregroundStyle(muted).fixedSize()
+            let runningCount = items.filter(\.isRunning).count
+            let countdownCount = items.filter(\.isCountdownActive).count
+            Button {
+                showingSheet = true
+            } label: {
+                HStack(spacing: 9) {
+                    ZStack(alignment: .bottomTrailing) {
+                        ModelFamilyIcon(modelID: lead.model, accented: true)
+                            .frame(width: 18, height: 18)
+                        if lead.isRunning {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 6, height: 6)
+                                .overlay(Circle().stroke(Color.white, lineWidth: 1))
+                                .offset(x: 2, y: 2)
+                        } else if lead.isCountdownActive {
+                            Circle()
+                                .fill(mint)
+                                .frame(width: 6, height: 6)
+                                .overlay(Circle().stroke(Color.white, lineWidth: 1))
+                                .offset(x: 2, y: 2)
+                        } else if lead.isRetainedWithNotice {
+                            Circle()
+                                .fill(Color.orange)
+                                .frame(width: 6, height: 6)
+                                .overlay(Circle().stroke(Color.white, lineWidth: 1))
+                                .offset(x: 2, y: 2)
                         }
                     }
-                    .padding(.horizontal, 13)
-                    .frame(height: 44)
-                    .background(Color.white, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 15, style: .continuous)
-                            .stroke(Color.black.opacity(0.085), lineWidth: 0.9)
-                    )
-                    .shadow(color: Color.black.opacity(0.03), radius: 4, y: 1)
-                    .contentShape(Rectangle())
+                    .frame(width: 22, height: 22)
+
+                    HStack(spacing: 6) {
+                        Text(verbatim: lead.taskName)
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(Color.primary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        Text(verbatim: statusText(lead: lead, runningCount: runningCount, countdownCount: countdownCount))
+                            .font(.system(size: 13))
+                            .foregroundStyle(lead.isRetainedWithNotice ? Color.orange : muted)
+                            .lineLimit(1)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if items.count > 1 {
+                        Text(runningCount > 1 ? "\(runningCount) 个运行中" : "共 \(items.count) 项")
+                            .font(.system(size: 11, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(runningCount > 0 ? Color.primary : muted)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2.5)
+                            .background(surface, in: Capsule())
+                    }
+
+                    if let end = lead.turnEndedAt {
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            if let age = SidebarRelativeTime.sinceEnd(end, now: context.date) {
+                                Text(verbatim: age).font(.caption).foregroundStyle(muted).fixedSize()
+                            }
+                        }
+                    }
                 }
-                .buttonStyle(.plain)
-                .padding(.horizontal, compact ? 8 : 15)
-                .padding(.top, 4)
-                .accessibilityIdentifier("subagent-running-bar")
-                .accessibilityLabel("子代理运行条，\(lead.taskName)，\(lead.compactStatusLabel)")
+                .padding(.horizontal, 13)
+                .frame(height: 44)
+                .background(Color.white, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 15, style: .continuous)
+                        .stroke(Color.black.opacity(0.085), lineWidth: 0.9)
+                )
+                .shadow(color: Color.black.opacity(0.03), radius: 4, y: 1)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .padding(.horizontal, compact ? 8 : 15)
+            .padding(.top, 4)
+            .accessibilityIdentifier("subagent-running-bar")
+            .accessibilityLabel("子代理运行条，\(lead.taskName)，\(lead.compactStatusLabel)")
             .sheet(isPresented: $showingSheet) {
                 SubagentRunningSheet(session: app)
             }
@@ -143,47 +144,42 @@ struct SubagentRunningSheet: View {
 
     var body: some View {
         NavigationStack {
-            ZStack {
-                Color(white: 0.965).ignoresSafeArea()
-                VStack(spacing: 0) {
-                    sheetHeader
-                    ScrollView {
-                        TimelineView(.periodic(from: .now, by: 1)) { context in
-                            let now = context.date
-                            VStack(alignment: .leading, spacing: 14) {
-                                if !activeItems.isEmpty {
-                                    sectionHeader("工作者")
-                                    VStack(spacing: 8) {
-                                        ForEach(activeItems) { item in
-                                            workerCard(item, now: now)
-                                        }
-                                    }
-                                }
-
-                                if !historyItems.isEmpty {
-                                    sectionHeader(activeItems.isEmpty ? "工作者" : "已完成与历史")
-                                    VStack(spacing: 8) {
-                                        ForEach(historyItems) { item in
-                                            workerCard(item, now: now)
-                                        }
-                                    }
-                                }
-
-                                if activeItems.isEmpty && historyItems.isEmpty {
-                                    Text("当前会话暂无绑定的子代理记录")
-                                        .font(.subheadline)
-                                        .foregroundStyle(muted)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 36)
+            VStack(spacing: 0) {
+                sheetHeader
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 14) {
+                        if !activeItems.isEmpty {
+                            sectionHeader("工作者")
+                            VStack(spacing: 8) {
+                                ForEach(activeItems) { item in
+                                    workerCard(item)
                                 }
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.top, 6)
-                            .padding(.bottom, 24)
+                        }
+
+                        if !historyItems.isEmpty {
+                            sectionHeader(activeItems.isEmpty ? "工作者" : "已完成与历史")
+                            VStack(spacing: 8) {
+                                ForEach(historyItems) { item in
+                                    workerCard(item)
+                                }
+                            }
+                        }
+
+                        if activeItems.isEmpty && historyItems.isEmpty {
+                            Text("当前会话暂无绑定的子代理记录")
+                                .font(.subheadline)
+                                .foregroundStyle(muted)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 36)
                         }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 6)
+                    .padding(.bottom, 24)
                 }
             }
+            .background(Color(white: 0.965), ignoresSafeAreaEdges: .all)
         }
         .preferredColorScheme(.light)
         .presentationDetents([.medium, .large])
@@ -206,15 +202,18 @@ struct SubagentRunningSheet: View {
                         .foregroundStyle(Color(white: 0.25))
                         .frame(width: 30, height: 30)
                         .background(Color.black.opacity(0.06), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("关闭")
                 .accessibilityIdentifier("subagent-running-sheet-close")
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.top, 14)
-        .padding(.bottom, 10)
+        .padding(.leading, 16)
+        .padding(.trailing, 9)
+        .padding(.top, 8)
+        .padding(.bottom, 4)
     }
 
     private func sectionHeader(_ title: String) -> some View {
@@ -224,7 +223,7 @@ struct SubagentRunningSheet: View {
             .padding(.horizontal, 4)
     }
 
-    private func workerCard(_ item: ConversationSubagent, now: Date) -> some View {
+    private func workerCard(_ item: ConversationSubagent) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
                 dismiss()
@@ -239,17 +238,31 @@ struct SubagentRunningSheet: View {
                             .font(.system(size: 15, weight: .semibold))
                             .foregroundStyle(Color.primary)
                             .lineLimit(1)
-                        Text(verbatim: subtitle(for: item, now: now))
-                            .font(.system(size: 12.5))
-                            .foregroundStyle(item.isRetainedWithNotice ? Color.orange : (item.status == .failed ? Color.red : muted))
-                            .lineLimit(2)
+                        if item.isCountdownActive {
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                Text(verbatim: subtitle(for: item, now: context.date))
+                                    .font(.system(size: 12.5))
+                                    .foregroundStyle(item.isRetainedWithNotice ? Color.orange : (item.status == .failed ? Color.red : muted))
+                                    .lineLimit(2)
+                            }
+                        } else {
+                            Text(verbatim: subtitle(for: item, now: Date()))
+                                .font(.system(size: 12.5))
+                                .foregroundStyle(item.isRetainedWithNotice ? Color.orange : (item.status == .failed ? Color.red : muted))
+                                .lineLimit(2)
+                        }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    if let age = SidebarRelativeTime.sinceEnd(item.turnEndedAt, now: now) {
-                        Text(verbatim: age).font(.caption).foregroundStyle(muted).fixedSize()
+                    if let end = item.turnEndedAt {
+                        TimelineView(.periodic(from: .now, by: 30)) { context in
+                            if let age = SidebarRelativeTime.sinceEnd(end, now: context.date) {
+                                Text(verbatim: age).font(.caption).foregroundStyle(muted).fixedSize()
+                            }
+                        }
                     }
                 }
+                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

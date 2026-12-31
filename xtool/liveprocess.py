@@ -96,6 +96,8 @@ def prepare(stage, sdk, cfg, bundle=None, remove_host_rpath=None):
         lp_bootstrap_dir / "DyldHook.m",
         lp_bootstrap_dir / "LCBootstrap.m",
         lp_bootstrap_dir / "Dyld.m",
+        lp_bootstrap_dir / "dyld_bypass_validation.m",
+        lp_bootstrap_dir / "mach_excServer.c",
         lp_bootstrap_dir / "GuestHooks.m",
     )
     expected_bootstrap_headers = (
@@ -105,6 +107,8 @@ def prepare(stage, sdk, cfg, bundle=None, remove_host_rpath=None):
         lp_bootstrap_dir / "SGUtils.h",
         lp_bootstrap_dir / "DyldHook.h",
         lp_bootstrap_dir / "LCBootstrap.h",
+        lp_bootstrap_dir / "dyld_bypass_validation.h",
+        lp_bootstrap_dir / "mach_excServer.h",
         lp_bootstrap_dir / "GuestHooks.h",
     )
 

@@ -11,8 +11,7 @@ struct ProjectRunner: View {
     @State private var waiting = false
     @State private var response = ""
     @State private var incoming: String?
-    @State private var review: String?
-    @State private var approval: CheckedContinuation<Bool,Never>?
+    @State private var directoryFingerprint: String?
     @State private var shell: Shell?
     @State private var running: Task<Void,Never>?
     @State private var start = Date()
@@ -23,7 +22,6 @@ struct ProjectRunner: View {
     @State private var direct = false
     @State private var native = false
     @State private var authorize = false
-    @State private var pendingTests = false
     private var javascript: Bool { ["js","cjs","mjs"].contains((selected as NSString).pathExtension.lowercased()) }
     private var useNode: Bool { javascript && native && !ComponentCore.isLiteBuild }
     private var web: Bool { ["html","htm"].contains((selected as NSString).pathExtension.lowercased()) }
@@ -73,7 +71,7 @@ struct ProjectRunner: View {
                     else if web { Text("预览会运行本地 JavaScript，并加载入口目录下的样式和图片。请只运行可信项目。") }
                     else if useNode { Text("原生 Node.js 可访问应用数据和网络，直接写入文件。只运行你信任的代码及依赖。").foregroundStyle(.orange) }
                     else if direct { Text("程序可直接写入当前项目。运行失败或停止后，已写入的文件仍会保留。").foregroundStyle(.orange) }
-                    else { Text("程序使用项目文本快照，成功后可确认保存修改。可选择 Cargo.toml、go.mod 或 Package.swift 运行本地项目。") }
+                    else { Text("程序使用项目文本快照，成功后自动写回无冲突的文本修改。可选择 Cargo.toml、go.mod 或 Package.swift 运行本地项目。") }
                 }
 
                 Section {
@@ -119,38 +117,21 @@ struct ProjectRunner: View {
             }
             .onAppear { refresh() }
             .onChange(of:selected) { _,_ in direct = false; native = false }
-            .alert(useNode && !pendingTests ? "允许原生 Node.js 执行？" : "允许这次直接写入？",isPresented:$authorize) {
+            .alert("允许原生 Node.js 访问应用容器？",isPresented:$authorize) {
                 Button("取消",role:.cancel) {}
-                Button("信任并运行",role:.destructive) { execute(tests:pendingTests) }
+                Button("信任并运行",role:.destructive) { if useNode { execute(tests:false) } }
             } message: {
-                let label = pendingTests ? "Python 测试" : selected
-                let details = useNode && !pendingTests
-                    ? "代码及依赖可访问应用容器内的其他项目、聊天记录和网络。请只运行已审查的可信代码。"
-                    : "程序可直接修改项目文件，不再逐项确认。"
-                Text("\(ProjectLayout.projectID(for: folder)) · \(label)\n\(details)失败或停止不会回滚文件。")
+                Text("\(ProjectLayout.projectID(for: folder)) · \(selected)\n代码及依赖可访问应用容器内的其他项目、聊天记录和网络。请只运行已审查的可信代码。失败或停止不会回滚文件。")
             }
             .sheet(isPresented:$toolchains) { ToolchainView() }
             .sheet(item:$preview) { page in
                 WebPreview(folder:folder, initial:page)
-            }
-            .sheet(isPresented:Binding(get:{review != nil},set:{ if !$0 { decide(false) } })) {
-                NavigationStack {
-                    ScrollView {
-                        Text(review ?? "").font(.callout.monospaced()).textSelection(.enabled)
-                            .frame(maxWidth:.infinity,alignment:.leading).padding()
-                    }.navigationTitle("保存程序生成的文件？").navigationBarTitleDisplayMode(.inline)
-                        .toolbar {
-                            ToolbarItem(placement:.cancellationAction) { Button("放弃") { decide(false) } }
-                            ToolbarItem(placement:.confirmationAction) { Button("写入项目") { decide(true) } }
-                        }
-                }.interactiveDismissDisabled()
             }
         }.interactiveDismissDisabled(running != nil).onDisappear { stop() }
     }
 
     private func stop() {
         running?.cancel()
-        decide(false)
         if let shell { Task { await shell.stopAll() } }
     }
 
@@ -160,24 +141,11 @@ struct ProjectRunner: View {
         waiting = false
     }
 
-    private func decide(_ value: Bool) {
-        let pending = approval
-        approval = nil
-        review = nil
-        pending?.resume(returning:value)
-    }
-
-    @MainActor
-    private func confirm(_ changes: String) async -> Bool {
-        guard !Task.isCancelled else { return false }
-        return await withCheckedContinuation { approval = $0; review = changes }
-
-    }
-
     private func refresh() {
         let previous = selected
         Task {
             do {
+                let fingerprint = try BotWorkspace.directoryFingerprint(folder)
                 let available = try await Task.detached(priority:.userInitiated) { [folder] in
                     let types = Set(ProgramRequest.sourceTypes+["html","htm"])
                     let workspace = try Workspace(folder)
@@ -195,6 +163,8 @@ struct ProjectRunner: View {
                     }
                     return files.sorted()
                 }.value
+                guard try BotWorkspace.directoryFingerprint(folder) == fingerprint else { throw Failure("项目目录已变化，请刷新") }
+                directoryFingerprint = fingerprint
                 entries = available
                 selected = available.contains(previous) ? previous : available.first ?? ""
             } catch { console = error.localizedDescription }
@@ -202,15 +172,19 @@ struct ProjectRunner: View {
     }
 
     private func requestRun(tests: Bool) {
-        if !web && (useNode && !tests || direct && !useNode) {
-            pendingTests = tests
+        if useNode && !tests {
             authorize = true
         } else { execute(tests:tests) }
     }
 
     private func execute(tests: Bool) {
         guard running == nil else { return }
-        let entry = selected, content = stdin
+        let entry = selected, content = stdin, root = folder
+        guard let fingerprint = directoryFingerprint,
+              (try? BotWorkspace.directoryFingerprint(root)) == fingerprint else {
+            console = "项目目录已变化，请刷新后重新选择。"
+            return
+        }
         start = Date()
         elapsed = nil
         console = ""
@@ -239,7 +213,10 @@ struct ProjectRunner: View {
                 shell = runtime
                 let command = tests ? "test-python" : "run '" + entry.replacingOccurrences(of:"'",with:"'\\''") + "'"
                 var result = try await runtime.start(command,cwd:folder,wait:300,
-                    stdin:content.isEmpty ? nil : content,liveRoot:direct && !useNode && !web ? folder : nil) { detail in await confirm(detail) }
+                    stdin:content.isEmpty ? nil : content,liveRoot:direct && !useNode && !web ? folder : nil,
+                    allowLinux:false) { _ in
+                        !Task.isCancelled && (try? BotWorkspace.directoryFingerprint(root)) == fingerprint
+                    }
                 while true {
                     try Task.checkCancellation()
                     console += result.output

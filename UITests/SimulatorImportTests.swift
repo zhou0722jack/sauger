@@ -123,7 +123,12 @@ final class SimulatorImportTests: XCTestCase {
             if attempt == 1 { app.buttons["刷新列表"].firstMatch.tap() }
         }
         XCTAssertTrue(picker.isHittable)
+        XCTAssertFalse(app.alerts["运行此 IPA？"].exists)
+        XCTAssertFalse(app.descendants(matching: .any)["simulator-ipa-result"].exists)
         tap("完成")
+        assertValue(0)
+        tap("Increment")
+        assertValue(1)
         simulator()
         item("runtime-signing").tap()
         _ = item("simulator-project-autosign-toggle")

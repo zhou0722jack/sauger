@@ -128,7 +128,8 @@ struct LocalGitView: View {
                 TextField("新分支名称", text: $branchName)
                 Button("创建") {
                     let name = branchName.trimmingCharacters(in: .whitespacesAndNewlines)
-                    ask("create", name, "创建分支", "从当前提交创建 \(name)，保留当前分支。")
+                    guard !name.isEmpty else { return }
+                    execute("create", name, "创建分支")
                 }.buttonStyle(.borderless).disabled(branchName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             ForEach(data.branches, id: \.self) { line in
@@ -140,15 +141,15 @@ struct LocalGitView: View {
                     Menu {
                         if remote {
                             Button("创建跟踪分支并切换") {
-                                ask("track", name, "跟踪远端分支", "从 \(name) 创建本地分支并更新工作区。")
+                                execute("track", name, "跟踪远端分支")
                             }
                         } else {
                             Button("切换到该分支") {
-                                ask("switch", name, "切换分支", "切换到 \(name) 并更新工作区。")
+                                execute("switch", name, "切换分支")
                             }
                         }
                         Button("合并到当前分支") {
-                            ask("merge", target, "合并分支", "将 \(full) 合并到 \(data.current)。需要时会自动创建合并提交。")
+                            execute("merge", target, "合并分支")
                         }
                         Button("将当前分支变基到这里") {
                             ask("rebase", target, "开始变基", "将 \(data.current) 的提交重放到 \(full) 上。此操作会重写提交历史。", destructive: true)
@@ -164,7 +165,7 @@ struct LocalGitView: View {
                 }
             }
         } header: { Text("分支") } footer: {
-            Text("点分支可切换、合并或变基。远端分支来自上次获取的记录。")
+            Text("创建分支基于当前提交并保留当前分支；点分支可直接切换或合并，变基与删除本地分支仍需二次确认。远端分支来自上次获取的记录。")
         }
     }
 
@@ -172,14 +173,14 @@ struct LocalGitView: View {
         Section {
             TextField("暂存说明（可选）", text: $stashMessage)
             Button("保存工作区到 Stash") {
-                ask("stash-save", stashMessage, "保存工作区", "保存已暂存、未暂存和未跟踪的文件，随后清理这些改动。")
+                execute("stash-save", stashMessage, "保存工作区")
             }
             ForEach(data.stashes, id: \.self) { line in
                 if let end = line.firstIndex(of: "}"), line.hasPrefix("stash@{"),
                    let index = Int(line[..<end].dropFirst("stash@{".count)) {
                     Menu {
                         Button("应用并保留记录") {
-                            ask("stash-apply", String(index), "应用到当前工作区", line)
+                            execute("stash-apply", String(index), "应用到当前工作区")
                         }
                         Button("应用并移除记录") {
                             ask("stash-pop", String(index), "成功应用后移除记录", line, destructive: true)
@@ -191,7 +192,7 @@ struct LocalGitView: View {
                 }
             }
         } header: { Text("工作区暂存 · \(data.stashes.count)") } footer: {
-            Text("创建暂存、合并提交和变基前，请在设置中保存本地 Git 姓名和邮箱。")
+            Text("保存工作区会记录已暂存、未暂存与未跟踪文件并清理工作区；移除或删除暂存记录仍需二次确认。创建暂存、合并提交和变基前，请在设置中保存本地 Git 姓名和邮箱。")
         }
     }
 
@@ -204,7 +205,7 @@ struct LocalGitView: View {
                     Menu {
                         Button("编辑冲突文本") { editor = ConflictFile(root: root, path: path) }
                         Button("标记为已解决") {
-                            ask("resolve-working", path, "使用工作区文件", "将 \(path) 的当前内容加入索引并标记为已解决。请先清理冲突标记。")
+                            execute("resolve-working", path, "使用工作区文件")
                         }
                         Button(rebasing ? "采用变基基底（ours）" : "采用当前版本（ours）") {
                             ask("resolve-ours", path, "采用 ours", "覆盖 \(path) 的工作区内容并标记为已解决。", destructive: true)
@@ -218,14 +219,14 @@ struct LocalGitView: View {
                     } label: { row(path, symbol: "exclamationmark.triangle") }
                 }
             } header: { Text("未解决的冲突 · \(data.conflicts.count)") } footer: {
-                Text("点文件可选择版本或手动编辑。保存文本后，再选择「标记为已解决」。")
+                Text("点文件可手动编辑并直接标记为已解决；覆盖（ours/theirs）或删除文件仍需二次确认。")
             }
         }
         if rebasing || data.state == "merge" {
             let title = rebasing ? "变基" : "合并"
             Section("\(title)进行中") {
                 Button("继续\(title)") {
-                    ask(data.state + "-continue", "", "继续\(title)", "使用当前索引完成提交并继续\(title)。")
+                    execute(data.state + "-continue", "", "继续\(title)")
                 }.disabled(!data.conflicts.isEmpty)
                 Button("中止\(title)", role: .destructive) {
                     ask(data.state + "-abort", "", "中止\(title)", "还原到开始\(title)前的状态。已编辑的冲突内容可能丢失。", destructive: true)
@@ -240,6 +241,10 @@ struct LocalGitView: View {
             Spacer()
             Image(systemName: "ellipsis.circle")
         }.contentShape(Rectangle())
+    }
+
+    private func execute(_ op: String, _ arg: String, _ title: String) {
+        run(GitRequest(op: op, arg: arg, title: title, detail: "", destructive: false))
     }
 
     private func ask(_ op: String, _ arg: String, _ title: String, _ detail: String, destructive: Bool = false) {

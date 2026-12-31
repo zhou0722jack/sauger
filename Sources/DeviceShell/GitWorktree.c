@@ -362,9 +362,13 @@ static int is_oid_on_any_local_branch(git_repository *repo, const git_oid *oid) 
 static int write_new_file_nofollow(int dir_fd, const char *filename, const char *content, size_t len) {
     int fd = openat(dir_fd, filename, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) return -1;
-    int rc = write_all(fd, content, len);
-    if (!rc) fsync(fd);
+    struct stat opened, current;
+    int identified = fstat(fd, &opened) == 0 && S_ISREG(opened.st_mode) && opened.st_nlink == 1;
+    int rc = identified ? write_all(fd, content, len) : -1;
+    if (!rc) rc = fsync(fd);
     if (close(fd) != 0) rc = -1;
+    if (!identified || fstatat(dir_fd, filename, &current, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !same_inode(&opened, &current) || current.st_nlink != 1) return -1;
     if (rc < 0) unlinkat(dir_fd, filename, 0);
     return rc;
 }
@@ -784,21 +788,30 @@ static int read_small_regular_nofollow(int dir_fd, const char *filename, char *b
 }
 
 static int replace_regular_file_nofollow(int dir_fd, const char *filename, const char *content, size_t len) {
-    struct stat st;
+    // Git has already created valid absolute pointers. Never truncate one
+    // before its relative replacement has been fully written and synced.
+    struct stat st, current, staged;
     if (fstatat(dir_fd, filename, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
         !S_ISREG(st.st_mode) || st.st_nlink != 1)
         return -1;
-    int fd = openat(dir_fd, filename, O_WRONLY | O_TRUNC | O_NOFOLLOW);
-    if (fd < 0) return -1;
-    struct stat opened;
-    int rc = -1;
-    if (fstat(fd, &opened) == 0 && same_inode(&opened, &st) &&
-        S_ISREG(opened.st_mode) && opened.st_nlink == 1) {
-        rc = write_all(fd, content, len);
-        if (!rc) fsync(fd);
-    }
-    if (close(fd) != 0) rc = -1;
-    return rc;
+    char temporary[64];
+    snprintf(temporary, sizeof(temporary), ".sauger-pointer-%08x%08x", arc4random(), arc4random());
+    if (write_new_file_nofollow(dir_fd, temporary, content, len) != 0 ||
+        fstatat(dir_fd, temporary, &staged, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISREG(staged.st_mode) || staged.st_nlink != 1 ||
+        fstatat(dir_fd, filename, &current, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !same_inode(&st, &current) || current.st_nlink != 1) return -1;
+#if defined(__APPLE__)
+    // Exchange keeps both files if a concurrent replacement wins the race.
+    if (renameatx_np(dir_fd, temporary, dir_fd, filename, RENAME_SWAP) != 0) return -1;
+    if (fstatat(dir_fd, temporary, &current, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !same_inode(&st, &current) || current.st_nlink != 1) return -1;
+    if (fstatat(dir_fd, filename, &current, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !same_inode(&staged, &current) || current.st_nlink != 1) return -1;
+    return unlinkat(dir_fd, temporary, 0);
+#else
+    return renameat(dir_fd, temporary, dir_fd, filename);
+#endif
 }
 
 static int open_main_repo(const char *repo_path, git_repository **out_repo,

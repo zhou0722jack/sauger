@@ -63,13 +63,16 @@ struct ProjectStore {
     let root: URL
     private let fm = FileManager.default
 
-    init(documents: URL) throws {
+    private(set) var migrationRecoveryIssues: [ProjectMigration.RecoveryIssue] = []
+
+    init(documents: URL, botStore: BotStore? = .shared, signingStore: ProjectSigningStore? = .shared) throws {
         // /var and /private/var can refer to the same container on Apple platforms.
         try fm.createDirectory(at: documents, withIntermediateDirectories: true)
         root = documents.standardizedFileURL.resolvingSymlinksInPath()
             .appendingPathComponent("项目", isDirectory: true)
         try fm.createDirectory(at: root, withIntermediateDirectories: true)
         try checkRoot()
+        migrationRecoveryIssues = try ProjectMigration.recoverPending(root: root, botStore: botStore, signingStore: signingStore)
     }
 
     private func checkRoot() throws {
@@ -82,12 +85,13 @@ struct ProjectStore {
 
     func projects() throws -> [Project] {
         try checkRoot()
+        let pending = Set(try ProjectMigration.pendingTransactions(root: root).flatMap { $0.record.folders })
         return try fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles])
             .compactMap { entry -> Project? in
                 // Reconstruct under canonical `root` so iOS `/var` vs `/private/var` prefixes stay consistent
                 // without resolving leaf symlinks.
                 let containerURL = root.appendingPathComponent(entry.lastPathComponent, isDirectory: true)
-                guard !ProjectLayout.isSymbolicLink(containerURL),
+                guard !pending.contains(entry.lastPathComponent), !ProjectLayout.isSymbolicLink(containerURL),
                       (try? fm.attributesOfItem(atPath: containerURL.path)[.type] as? FileAttributeType) == .typeDirectory
                 else { return nil }
                 let desc = ProjectLayout.inspectContainer(containerURL)
@@ -96,6 +100,9 @@ struct ProjectStore {
     }
 
     func project(named name: String) throws -> Project {
+        if let issue = migrationRecoveryIssues.first(where: { $0.folders.contains(name) }) {
+            throw Failure(issue.message)
+        }
         guard let matched = try projects().first(where: { $0.id == name }) else {
             throw Failure("项目已移动或删除，请刷新项目列表")
         }
@@ -116,6 +123,9 @@ struct ProjectStore {
 
     private func destination(_ raw: String) throws -> URL {
         let name = try Self.validateNameFormat(raw)
+        guard try !ProjectMigration.pendingTransactions(root: root).contains(where: {
+            $0.record.folders.contains { $0.caseInsensitiveCompare(name) == .orderedSame }
+        }) else { throw Failure("此名称关联到尚未恢复的迁移，请先恢复原项目") }
         let dest = root.appendingPathComponent(name, isDirectory: true)
         guard !ProjectLayout.entryExists(dest),
               try !projects().contains(where: { $0.id.caseInsensitiveCompare(name) == .orderedSame })

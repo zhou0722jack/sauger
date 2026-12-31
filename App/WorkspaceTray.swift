@@ -45,7 +45,11 @@ struct WorkspaceTray: View {
                 }.lineLimit(1)
                 Spacer()
                 if compact {
-                    Button("完成",action:dismiss)
+                    Button(action:dismiss) {
+                        Text("完成")
+                            .frame(minWidth:44,minHeight:44)
+                            .contentShape(Rectangle())
+                    }
                 }
             }.padding(.horizontal,13).padding(.top,16).padding(.bottom,12)
             ScrollView {
@@ -61,7 +65,7 @@ struct WorkspaceTray: View {
                                 Image(systemName:item.symbol).frame(width:20)
                                 Text(item.rawValue)
                                 Spacer()
-                            }.padding(.horizontal,12).frame(height:43).contentShape(Rectangle())
+                            }.padding(.horizontal,12).frame(minHeight:44).contentShape(Rectangle())
                         }.background(selection == item ? Color(white:0.886) : .clear,in:RoundedRectangle(cornerRadius:12))
                             .disabled(!toolEnabled).accessibilityIdentifier("workspace-" + item.rawValue)
                     }
@@ -80,10 +84,11 @@ struct WorkspaceTray: View {
                         .padding(.horizontal,18).frame(height:46)
                         .foregroundStyle(.white).background(Color(white:0.09),in:Capsule())
                         .shadow(color:.black.opacity(0.19),radius:6,y:4)
+                        .contentShape(Capsule())
                 }.disabled(app.busy || (app.currentBot == nil && app.folder == nil)).accessibilityIdentifier("workspace-new-tab")
-            }.padding(.trailing,8).padding(.top,10).padding(.bottom,12)
+            }.padding(.trailing,8).padding(.top,10).padding(.bottom,10)
         }.buttonStyle(.plain).font(.system(size:15)).padding(.horizontal,8)
-            .background(surface.ignoresSafeArea()).accessibilityIdentifier("workspace-tray-content")
+            .background(surface, ignoresSafeAreaEdges: .all).accessibilityIdentifier("workspace-tray-content")
     }
 
     private func heading(_ text:String) -> some View {
@@ -116,11 +121,11 @@ struct WorkspaceTray: View {
                             }.frame(width:20)
                             Text(verbatim:item.title).lineLimit(1)
                             Spacer(minLength:0)
-                        }.padding(.leading,12).frame(height:43).contentShape(Rectangle())
+                        }.padding(.leading,12).frame(minHeight:44).contentShape(Rectangle())
                     }.disabled(app.busy && item.id != app.currentID)
                     Button { closeTab(item.id) } label: {
                         Image(systemName:"xmark").font(.system(size:11)).foregroundStyle(muted)
-                            .frame(width:36,height:43).contentShape(Rectangle())
+                            .frame(width:44,height:44).contentShape(Rectangle())
                     }.disabled(app.busy || busy).accessibilityLabel("关闭标签页 " + item.title)
                 }.background(app.currentID == item.id ? Color(white:0.886) : .clear,in:RoundedRectangle(cornerRadius:12))
             }
@@ -150,7 +155,7 @@ struct WorkspaceTray: View {
                         Spacer(minLength:0)
                         if let date { Text(date,style:.relative).font(.caption).foregroundStyle(muted).lineLimit(1) }
                         Image(systemName:"chevron.right").font(.caption).foregroundStyle(muted)
-                    }.frame(height:43).padding(.horizontal,12).contentShape(Rectangle())
+                    }.frame(minHeight:44).padding(.horizontal,12).contentShape(Rectangle())
                 }.disabled(app.busy).accessibilityHint(app.branches[item.id] ?? "")
             }
         }
@@ -195,10 +200,10 @@ struct WorkspacePanelHeader<Actions:View>: View {
         ZStack {
             HStack {
                 Button(action:close) {
-                    Image(systemName:"xmark").frame(width:44,height:44)
+                    Image(systemName:"xmark").frame(width:44,height:44).contentShape(Rectangle())
                 }.accessibilityLabel("关闭面板")
                 Spacer()
-                actions().frame(width:44,height:44)
+                actions().frame(width:44,height:44).contentShape(Rectangle())
             }.buttonStyle(.plain).font(.system(size:16,weight:.semibold))
             VStack(spacing:1) {
                 Text(title).font(.system(size:15,weight:.semibold))

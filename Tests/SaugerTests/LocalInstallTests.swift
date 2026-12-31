@@ -38,6 +38,10 @@ final class LocalInstallTests: XCTestCase {
         }
         _ = try tool(["verify", "-CAfile", "ca.pem", "-purpose", "sslserver", "-verify_ip", "127.0.0.1", "leaf.pem"])
         _ = try tool(["verify", "-CAfile", "ca.pem", "-purpose", "sslserver", "-verify_ip", "127.0.0.2", "leaf.pem"], ok: false)
+        for name in InstallHost.names {
+            _ = try tool(["verify", "-CAfile", "ca.pem", "-purpose", "sslserver", "-verify_hostname", name, "leaf.pem"])
+        }
+        _ = try tool(["verify", "-CAfile", "ca.pem", "-verify_hostname", "another.localtest.me", "leaf.pem"], ok: false)
         _ = try tool(["verify", "-CAfile", "ca.pem", "-purpose", "sslclient", "leaf.pem"], ok: false)
         let profile = try LoopbackCertificate.profile(root: pair.root, name: "Local")
         let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: profile, format: nil) as? [String: Any])
@@ -56,7 +60,9 @@ final class LocalInstallTests: XCTestCase {
         XCTAssertEqual(link.scheme, "itms-services")
         XCTAssertEqual(link.queryItems?.first?.value, "download-manifest")
         XCTAssertEqual(link.queryItems?.last?.value, route.manifestURL.absoluteString)
-        XCTAssertEqual(route.manifestURL.host, "127.0.0.1")
+        XCTAssertEqual(route.manifestURL.host, InstallHost.names.first)
+        XCTAssertEqual(route.ipaURL.host, route.manifestURL.host)
+        XCTAssertNotEqual(route.ipaURL.pathComponents[1], route.manifestURL.pathComponents[1])
         let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: route.manifest, format: nil) as? [String: Any])
         let items = try XCTUnwrap(plist["items"] as? [[String: Any]])
         XCTAssertEqual(items.count, 1)
@@ -68,12 +74,103 @@ final class LocalInstallTests: XCTestCase {
         XCTAssertEqual(metadata["bundle-identifier"], package.bundleID)
     }
 
+    func testInstallGateRejectsForeignAndChangedExportsBeforeOpeningAnyFile() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let workspace = try Workspace(root)
+        let registry = LocalRunSessionRegistry.shared
+        let created = registry.create(action: "export_signed_ipa", mode: .signedExport, stage: .completed,
+                                      workspaceRoot: root, projectName: "fixture", targetPath: ".", bundleID: "org.test.app")
+        let record = try XCTUnwrap(registry.update(runID: created.id, workspaceRoot: root) {
+            $0.ok = true
+            $0.signed = true
+            $0.signingVerified = true
+            $0.cdHashSHA256 = String(repeating: "a", count: 64)
+            $0.artifactSHA256 = String(repeating: "b", count: 64)
+        })
+        var changed = record
+        changed.artifactSHA256 = String(repeating: "c", count: 64)
+        do {
+            _ = try await LocalInstallPackage.verified(changed, in: workspace)
+            XCTFail("modified record admitted")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("记录已变更")) }
+        let foreign = root.appendingPathComponent("foreign")
+        try FileManager.default.createDirectory(at: foreign, withIntermediateDirectories: false)
+        do {
+            _ = try await LocalInstallPackage.verified(record, in: Workspace(foreign))
+            XCTFail("cross-project record admitted")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("工作区")) }
+        changed.signingVerified = false
+        do {
+            _ = try await LocalInstallPackage.verified(changed, in: workspace)
+            XCTFail("unverified record admitted")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("独立验签")) }
+    }
+
+    func testMockGeneratorContractAndIsolation() throws {
+        // Simulate both URL decoding boundaries, including form-style '+' decoding.
+        let package = LocalInstallPackage(bytes: Data("FAKE_IPA_DO_NOT_SEND".utf8), bundleID: "org.example.demo",
+                                          version: "1.2+3", name: "试验 + % &?#/=", kind: .adHoc)
+        let route = try LocalInstallRoute(package: package, port: 1234, mode: .oneTap)
+        func decode(_ url: URL) throws -> [String: String] {
+            let raw = url.absoluteString.replacingOccurrences(of: "+", with: " ")
+            let parts = try XCTUnwrap(URLComponents(string: raw))
+            let fields = try XCTUnwrap(parts.queryItems)
+            return Dictionary(uniqueKeysWithValues: fields.map { ($0.name, $0.value ?? "") })
+        }
+        XCTAssertEqual(try decode(route.installURL), ["action": "download-manifest", "url": route.manifestURL.absoluteString])
+        XCTAssertEqual(route.manifestURL.scheme, "https")
+        XCTAssertEqual(route.manifestURL.host, "api.palera.in")
+        XCTAssertEqual(route.manifestURL.path, "/genPlist")
+        XCTAssertEqual(try decode(route.manifestURL), ["bundleid": package.bundleID, "name": package.name,
+                                                       "version": package.version, "fetchurl": route.ipaURL.absoluteString])
+        XCTAssertEqual(route.ipaURL.host, "127.0.0.1")
+        XCTAssertEqual(route.ipaURL.scheme, "http")
+        XCTAssertTrue(route.manifest.isEmpty)
+        XCTAssertFalse(route.installURL.absoluteString.contains("FAKE_IPA"))
+        let local = try LocalInstallRoute(package: package, port: 1234)
+        XCTAssertFalse(local.installURL.absoluteString.contains("palera"))
+        XCTAssertThrowsError(try InstallHost.remoteManifest(package: package, file: URL(string: "http://example.com/file")!))
+        XCTAssertThrowsError(try InstallHost.systemURL(route.ipaURL))
+        func request(_ path: String, probe: Bool = false) -> Data {
+            let tag = probe ? "X-Sauger-Probe: \(route.probeID)\r\n" : ""
+            return Data("GET \(path) HTTP/1.1\r\nHost: 127.0.0.1:1234\r\n\(tag)\r\n".utf8)
+        }
+        XCTAssertNil(route.response(to: request(route.manifestURL.path)))
+        XCTAssertNil(route.response(to: request(local.ipaURL.path)))
+        let probe = try XCTUnwrap(route.response(to: request(route.ipaURL.path, probe: true)))
+        XCTAssertTrue(probe.isProbe)
+        let actual = try XCTUnwrap(route.response(to: request(route.ipaURL.path)))
+        XCTAssertFalse(actual.isProbe)
+        XCTAssertTrue(actual.isIPA)
+        XCTAssertEqual(actual.content, package.bytes)
+    }
+
+    func testDNSAndTransferAccounting() throws {
+        XCTAssertTrue(InstallHost.allowed(["127.0.0.1", "::1"]))
+        XCTAssertTrue(InstallHost.allowed(["127.0.0.1"]))
+        for answers: Set<String> in [[], ["127.0.0.2"], ["::1", "192.0.2.1"], ["127.0.0.1", "2001:db8::1"]] {
+            XCTAssertFalse(InstallHost.allowed(answers))
+        }
+        XCTAssertEqual(InstallHost.candidates(after: InstallHost.names.first).first, InstallHost.names[1])
+        let package = LocalInstallPackage(bytes: Data(0...99), bundleID: "org.example.demo", version: "1", name: "App", kind: .adHoc)
+        for host in ["127.0.0.1", "localhost", "example.com", "sauger.lvh.me:443@attacker.invalid"] {
+            XCTAssertThrowsError(try LocalInstallRoute(package: package, port: 4444, host: host))
+        }
+        var coverage = InstallCoverage()
+        for interval in [50..<80, 0..<12, 0..<12, 70..<100] { coverage.insert(interval) }
+        XCTAssertEqual(coverage.bytes, 62)
+        coverage.insert(10..<60)
+        XCTAssertEqual(coverage.bytes, 100)
+    }
+
     func testRequestScopeExpirationAndRanges() throws {
         let bytes = Data(0...99)
         let package = LocalInstallPackage(bytes: bytes, bundleID: "com.test.app", version: "1", name: "Demo", kind: .adHoc)
         let route = try LocalInstallRoute(package: package, port: 61234)
         let second = try LocalInstallRoute(package: package, port: 61234)
-        func request(_ path: String, method: String = "GET", host: String = "127.0.0.1:61234", extra: String = "") -> Data {
+        func request(_ path: String, method: String = "GET", host: String = "sauger-install.local:61234", extra: String = "") -> Data {
             Data("\(method) \(path) HTTP/1.1\r\nHost: \(host)\r\n\(extra)\r\n".utf8)
         }
         let ipa = route.ipaURL.path

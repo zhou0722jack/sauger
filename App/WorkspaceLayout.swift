@@ -1,8 +1,15 @@
 import SwiftUI
+import UIKit
 
 struct WorkspaceLayout: View {
+    private static let simulatorCanvasBackground = Color(red: 0xF3 / 255.0, green: 0xF5 / 255.0, blue: 0xF8 / 255.0)
+    private static let botPanelBackground = Color(red: 0.955, green: 0.955, blue: 0.965)
+
     @EnvironmentObject private var app: Session
     @ObservedObject private var chatStatus = ProjectChatStatus.shared
+    @State private var containerWidth: CGFloat = 0
+    @State private var containerBottomInset: CGFloat = 0
+    @State private var effectiveBottomInset: CGFloat = 0
     @State private var collapsed = false
     @State private var tray = false
     @State private var tool: WorkspaceTool?
@@ -13,6 +20,7 @@ struct WorkspaceLayout: View {
     @State private var showingNewBot = false
     @State private var showingNewGroup = false
     @State private var activeGroupRoom: BotGroup?
+    @State private var pendingRootSheet: PendingRootSheet?
     @State private var hiddenTabs = [String:Set<String>]()
     @State private var search = ""
     @Environment(\.scenePhase) private var scenePhase
@@ -21,6 +29,13 @@ struct WorkspaceLayout: View {
     @State private var expandedBots = Set<String>()
     @State private var relativeClock = Date()
     @State private var sidebarSheet: SidebarSheet?
+
+    private enum PendingRootSheet {
+        case newBot
+        case newGroup
+        case manageBots(focusedID: String?)
+        case groupRoom(BotGroup)
+    }
 
     private enum SidebarSheet: Identifiable {
         case newProject
@@ -100,7 +115,8 @@ struct WorkspaceLayout: View {
         metrics: WorkspaceLayoutMetrics,
         inline: Bool,
         inspector: CGFloat,
-        browserInline: Bool
+        browserInline: Bool,
+        bottomPadding: CGFloat
     ) -> some View {
         ZStack {
             HStack(spacing:0) {
@@ -114,184 +130,346 @@ struct WorkspaceLayout: View {
                         botPanelInSettings = true
                         botPanel = true
                     }
-                }).id(app.currentID ?? app.currentBot?.id ?? "empty")
-                    .frame(minWidth:0,maxWidth:.infinity).clipped()
+                }, bottomPadding: bottomPadding).id(app.currentID ?? app.currentBot?.id ?? "empty")
+                    .frame(minWidth:0,maxWidth:.infinity,maxHeight:.infinity)
+                    .clipped()
+                    .background(Color.white, ignoresSafeAreaEdges: .bottom)
                 if let secondary = app.splitSession {
-                    Divider()
-                    SplitChatPane(session:secondary) { app.closeSplitChat() }
-                        .frame(minWidth:0,maxWidth:.infinity).clipped()
+                    PaneDivider()
+                    SplitChatPane(session:secondary, bottomPadding: bottomPadding) { app.closeSplitChat() }
+                        .frame(minWidth:0,maxWidth:.infinity,maxHeight:.infinity)
+                        .clipped()
+                        .background(Color.white, ignoresSafeAreaEdges: .bottom)
                 } else if let terminal = app.splitTerminal {
-                    Divider()
+                    PaneDivider()
                     SplitTerminalPane(controller:terminal) { app.closeSplitTerminal() }
-                        .frame(minWidth:0,maxWidth:.infinity).clipped()
+                        .frame(minWidth:0,maxWidth:.infinity,maxHeight:.infinity)
+                        .clipped()
+                        .background(Color.white, ignoresSafeAreaEdges: .bottom)
                 } else if !metrics.simulatorFullScreenCompact, let simulator = app.splitSimulator {
-                    Divider()
+                    PaneDivider()
                     SplitSimulatorPane(controller:simulator)
-                        .frame(minWidth:0,maxWidth:.infinity).clipped()
+                        .frame(minWidth:0,maxWidth:.infinity,maxHeight:.infinity)
+                        .clipped()
+                        .background(Self.simulatorCanvasBackground, ignoresSafeAreaEdges: [.bottom, .trailing])
                 } else if browserInline, let browser = app.browser {
-                    Divider()
+                    PaneDivider()
                     BrowserWorkspace(browser:browser,close:{ app.browserPresented = false })
-                        .frame(minWidth:0,maxWidth:.infinity).clipped()
+                        .frame(minWidth:0,maxWidth:.infinity,maxHeight:.infinity)
+                        .clipped()
+                        .background(Color.white, ignoresSafeAreaEdges: .bottom)
                 }
                 if inline, let tool {
-                    Divider()
+                    PaneDivider()
                     WorkspaceInspector(tool:tool) { self.tool = nil }
-                        .id(app.activeWorkspaceRoot).frame(width:inspector)
+                        .id(app.activeWorkspaceRoot)
+                        .frame(width:inspector)
+                        .frame(maxHeight:.infinity)
+                        .clipped()
+                        .background(tool == .checks ? surface : Color.white, ignoresSafeAreaEdges: .bottom)
                 }
             }
             if metrics.simulatorFullScreenCompact, let simulator = app.splitSimulator {
                 SplitSimulatorPane(controller:simulator)
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
-                    .background(Color.white)
+                    .background(Self.simulatorCanvasBackground, ignoresSafeAreaEdges: [.bottom, .horizontal])
                     .transition(.move(edge:.trailing))
             }
         }
     }
 
+    @MainActor
+    private static func initialWindowWidth() -> CGFloat {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let active = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        let width = active?.coordinateSpace.bounds.width ?? 0
+        return width > 0 ? width : 390
+    }
+
+    private func updateContainerWidth(_ next: CGFloat) {
+        guard next.isFinite, next > 0, abs(containerWidth - next) > 0.5 else { return }
+        containerWidth = next
+    }
+
+    private func updateContainerBottomInset(_ next: CGFloat) {
+        guard next.isFinite, next >= 0, abs(containerBottomInset - next) > 0.5 else { return }
+        containerBottomInset = next
+    }
+
+    private func updateEffectiveBottomInset(_ next: CGFloat) {
+        guard next.isFinite, next >= 0, abs(effectiveBottomInset - next) > 0.5 else { return }
+        effectiveBottomInset = next
+    }
+
+    private func handleSidebarToggle(width: Double, expanded: Bool, botPanelWanted: Bool) {
+        switch MainInterfaceLayout.sidebarToggleAction(
+            width: width,
+            tab: app.tab,
+            collapsed: collapsed,
+            trayWanted: expanded,
+            hasTool: tool != nil,
+            botPanelWanted: botPanelWanted,
+            browserWanted: app.browserPresented,
+            rightPane: app.currentRightPaneState
+        ) {
+        case .collapseInline:
+            withAnimation(.easeInOut(duration: 0.18)) { collapsed = true }
+        case .expandInline:
+            withAnimation(.easeInOut(duration: 0.18)) { collapsed = false }
+        case .presentSheet:
+            app.shelf = true
+        }
+    }
+
+    private func presentRootSheet(_ target: PendingRootSheet) {
+        switch MainInterfaceLayout.rootSheetPresentation(shelfSheetPresented: app.shelf) {
+        case .presentImmediately:
+            applyRootSheet(target)
+        case .dismissShelfThenPresentOnDismiss:
+            pendingRootSheet = target
+            app.shelf = false
+        }
+    }
+
+    private func presentPendingRootSheetIfNeeded() {
+        guard let next = pendingRootSheet else { return }
+        pendingRootSheet = nil
+        applyRootSheet(next)
+    }
+
+    private func applyRootSheet(_ target: PendingRootSheet) {
+        switch target {
+        case .newBot:
+            showingNewBot = true
+        case .newGroup:
+            showingNewGroup = true
+        case .manageBots(let focusedID):
+            app.focusedBotID = focusedID
+            app.showBots = true
+        case .groupRoom(let room):
+            activeGroupRoom = room
+        }
+    }
+
+    private var geometryProbe: some View {
+        ZStack {
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear {
+                        updateContainerWidth(proxy.size.width)
+                        updateEffectiveBottomInset(proxy.safeAreaInsets.bottom)
+                    }
+                    .onChange(of: proxy.size.width) { _, next in
+                        updateContainerWidth(next)
+                    }
+                    .onChange(of: proxy.safeAreaInsets.bottom) { _, next in
+                        updateEffectiveBottomInset(next)
+                    }
+            }
+            GeometryReader { proxy in
+                Color.clear
+                    .onAppear {
+                        updateContainerBottomInset(proxy.safeAreaInsets.bottom)
+                    }
+                    .onChange(of: proxy.safeAreaInsets.bottom) { _, next in
+                        updateContainerBottomInset(next)
+                    }
+            }
+            .ignoresSafeArea(.keyboard)
+        }
+        .allowsHitTesting(false)
+    }
+
     private var mainGeometryContent: some View {
-        GeometryReader { proxy in
-            let expanded = tray && app.tab == 0
-            let botPanelWanted = botPanel && app.currentBot != nil && app.tab == 0
-            let metrics = WorkspaceLayoutMetrics.compute(
-                width: Double(proxy.size.width),
-                collapsed: collapsed,
-                trayWanted: expanded,
-                hasTool: tool != nil,
-                botPanelWanted: botPanelWanted,
-                browserWanted: app.browserPresented,
-                rightPane: app.currentRightPaneState
-            )
-            let wide = metrics.wide
-            let rail = CGFloat(metrics.railWidth)
-            let inspector = CGFloat(metrics.inspectorWidth)
-            let botPanelWidth = CGFloat(metrics.botPanelWidth)
-            let split = metrics.split
-            let browserInline = metrics.browserInline
-            let inline = metrics.trayInline
-            let botPanelInline = metrics.botPanelInline
-            let showRail = metrics.showRail
-            let width = CGFloat(metrics.sidebarWidth)
-            let shown = metrics.showSidebar
-            HStack(spacing:0) {
-                if shown {
-                    shelf.frame(width:width).transition(.move(edge:.leading))
-                    Divider()
-                }
-                VStack(spacing:0) {
-                    if app.tab == 0 {
-                        ChatHeader(sidebar:{
-                            if wide {
-                                if !shown && (expanded || split || browserInline || botPanelInline) { app.shelf = true }
-                                else { toggleShelf() }
-                            } else { app.shelf = true }
-                        },sidebarVisible:shown,tabCount:tabs.count,trayVisible:expanded,toggleTray:{
-                            withAnimation(.easeInOut(duration:0.18)) {
-                                if !tray { app.browserPresented = false; botPanel = false }
-                                tray.toggle()
-                                if !tray { tool = nil }
+        let effectiveWidth = containerWidth > 0 ? containerWidth : Self.initialWindowWidth()
+        let expanded = tray && app.tab == 0
+        let botPanelWanted = botPanel && app.currentBot != nil && app.tab == 0
+        let metrics = MainInterfaceLayout.effectiveMetrics(
+            width: Double(effectiveWidth),
+            tab: app.tab,
+            collapsed: collapsed,
+            trayWanted: expanded,
+            hasTool: tool != nil,
+            botPanelWanted: botPanelWanted,
+            browserWanted: app.browserPresented,
+            rightPane: app.currentRightPaneState
+        )
+        let bottomChrome = MainInterfaceLayout.bottomChromeMetrics(
+            containerBottomInset: Double(containerBottomInset),
+            effectiveBottomInset: Double(effectiveBottomInset)
+        )
+        let bottomPadding = CGFloat(bottomChrome.extraBottomPadding)
+        let wide = metrics.wide
+        let rail = CGFloat(metrics.railWidth)
+        let inspector = CGFloat(metrics.inspectorWidth)
+        let botPanelWidth = CGFloat(metrics.botPanelWidth)
+        let browserInline = metrics.browserInline
+        let inline = metrics.trayInline
+        let botPanelInline = metrics.botPanelInline
+        let showRail = metrics.showRail
+        let width = CGFloat(metrics.sidebarWidth)
+        let shown = metrics.showSidebar
+
+        return HStack(spacing:0) {
+            if shown {
+                shelf(width: width, bottomPadding: bottomPadding)
+                    .frame(width:width)
+                    .frame(maxHeight:.infinity)
+                    .clipped()
+                    .background(Color.white, ignoresSafeAreaEdges: [.top, .bottom, .leading])
+                    .transition(.move(edge:.leading))
+                PaneDivider(extendsTop: true)
+            }
+            VStack(spacing:0) {
+                if app.tab == 0 {
+                    ChatHeader(sidebar:{
+                        handleSidebarToggle(width: Double(effectiveWidth), expanded: expanded, botPanelWanted: botPanelWanted)
+                    },sidebarVisible:shown,tabCount:tabs.count,trayVisible:expanded,toggleTray:{
+                        withAnimation(.easeInOut(duration:0.18)) {
+                            if !tray { app.browserPresented = false; botPanel = false }
+                            tray.toggle()
+                            if !tray { tool = nil }
+                        }
+                    },botPanelVisible:botPanelWanted,toggleBotPanel:{
+                        withAnimation(.easeInOut(duration:0.18)) {
+                            if !botPanel {
+                                app.browserPresented = false
+                                tray = false
+                                tool = nil
                             }
-                        },botPanelVisible:botPanelWanted,toggleBotPanel:{
-                            withAnimation(.easeInOut(duration:0.18)) {
-                                if !botPanel {
-                                    app.browserPresented = false
-                                    tray = false
-                                    tool = nil
-                                }
-                                botPanel.toggle()
-                                if !botPanel {
-                                    botPanelInSettings = false
-                                    botPanelSettingsSubpage = nil
-                                }
-                            }
-                        },terminalVisible:app.splitTerminal != nil,openTerminal:{
-                            if app.openSplitTerminal() {
-                                withAnimation(.easeInOut(duration:0.18)) {
-                                    tray = false
-                                    tool = nil
-                                    botPanel = false
-                                    app.browserPresented = false
-                                    app.shelf = false
-                                }
-                            }
-                        },simulatorVisible:app.splitSimulator != nil,openSimulator:{
-                            if let simulator = app.splitSimulator {
-                                simulator.detail = .operations
-                            } else if app.openSplitSimulator() {
-                                app.splitSimulator?.rerunPreview()
-                                withAnimation(.easeInOut(duration:0.18)) {
-                                    tray = false
-                                    tool = nil
-                                    botPanel = false
-                                    app.browserPresented = false
-                                    app.shelf = false
-                                }
-                            }
-                        })
-                        chatWorkspaceArea(
-                            metrics: metrics,
-                            inline: inline,
-                            inspector: inspector,
-                            browserInline: browserInline
-                        )
-                    } else {
-                        if !shown {
-                            VStack(spacing:0) {
-                                HStack {
-                                    Button { if wide { toggleShelf() } else { app.shelf = true } } label: {
-                                        Image(systemName:"sidebar.left").frame(width:44,height:40)
-                                    }.accessibilityLabel("侧栏")
-                                    Spacer()
-                                    Button("返回会话") { app.tab = 0 }.padding(.trailing,16)
-                                }.font(.subheadline).background(Color.white)
-                                Divider().opacity(0.5)
+                            botPanel.toggle()
+                            if !botPanel {
+                                botPanelInSettings = false
+                                botPanelSettingsSubpage = nil
                             }
                         }
-                        switch app.tab {
-                        case 1: Project()
-                        case 2: Changes()
-                        default: SettingsPage()
+                    },terminalVisible:app.splitTerminal != nil,openTerminal:{
+                        if app.openSplitTerminal() {
+                            withAnimation(.easeInOut(duration:0.18)) {
+                                tray = false
+                                tool = nil
+                                botPanel = false
+                                app.browserPresented = false
+                                app.shelf = false
+                            }
+                        }
+                    },simulatorVisible:app.splitSimulator != nil,openSimulator:{
+                        if let simulator = app.splitSimulator {
+                            simulator.detail = .operations
+                        } else if app.openSplitSimulator() {
+                            app.splitSimulator?.rerunPreview()
+                            withAnimation(.easeInOut(duration:0.18)) {
+                                tray = false
+                                tool = nil
+                                botPanel = false
+                                app.browserPresented = false
+                                app.shelf = false
+                            }
+                        }
+                    },browserInline: browserInline)
+                    chatWorkspaceArea(
+                        metrics: metrics,
+                        inline: inline,
+                        inspector: inspector,
+                        browserInline: browserInline,
+                        bottomPadding: bottomPadding
+                    )
+                } else {
+                    if !shown {
+                        VStack(spacing:0) {
+                            HStack(spacing: 0) {
+                                Button {
+                                    handleSidebarToggle(width: Double(effectiveWidth), expanded: expanded, botPanelWanted: botPanelWanted)
+                                } label: {
+                                    Image(systemName:"sidebar.left")
+                                        .font(.system(size:16,weight:.semibold))
+                                        .frame(width:44,height:44)
+                                        .contentShape(Rectangle())
+                                }
+                                .accessibilityLabel("侧栏")
+                                .accessibilityIdentifier("open-sessions")
+                                Spacer()
+                                Button {
+                                    app.tab = 0
+                                } label: {
+                                    Text("返回会话")
+                                        .padding(.horizontal,16)
+                                        .frame(minHeight:44)
+                                        .contentShape(Rectangle())
+                                }
+                            }
+                            .font(.subheadline)
+                            .buttonStyle(.plain)
+                            .frame(height:48)
+                            .background(Color.white, ignoresSafeAreaEdges: .top)
+                            Divider().opacity(0.5)
                         }
                     }
-                }.frame(maxWidth:.infinity,maxHeight:.infinity)
-                if showRail {
-                    Divider()
-                    sideTray(compact:false).frame(width:rail).transition(.move(edge:.trailing))
-                } else if botPanelInline {
-                    Divider()
-                    botSidePanel(compact:false).frame(width:botPanelWidth).transition(.move(edge:.trailing))
+                    switch app.tab {
+                    case 1: Project()
+                    case 2: Changes()
+                    default: SettingsPage()
+                    }
                 }
             }
-            .background(Color.white)
-            .sheet(isPresented:Binding(get:{ expanded && !inline },set:{ if !$0 { tray = false; tool = nil } })) {
-                if let tool {
-                    WorkspaceInspector(tool:tool) { self.tool = nil }.id(app.activeWorkspaceRoot)
-                } else { sideTray(compact:true) }
+            .frame(maxWidth:.infinity,maxHeight:.infinity)
+            .background(app.tab == 3 ? surface : Color.white, ignoresSafeAreaEdges: [.top, .bottom])
+            if showRail {
+                PaneDivider(extendsTop: true)
+                sideTray(compact:false)
+                    .frame(width:rail)
+                    .frame(maxHeight:.infinity)
+                    .clipped()
+                    .background(surface, ignoresSafeAreaEdges: [.top, .bottom, .trailing])
+                    .transition(.move(edge:.trailing))
+            } else if botPanelInline {
+                PaneDivider(extendsTop: true)
+                botSidePanel(compact:false)
+                    .frame(width:botPanelWidth)
+                    .frame(maxHeight:.infinity)
+                    .clipped()
+                    .background(Self.botPanelBackground, ignoresSafeAreaEdges: [.top, .bottom, .trailing])
+                    .transition(.move(edge:.trailing))
             }
-            .sheet(isPresented:Binding(
-                get:{ botPanelWanted && !botPanelInline },
-                set:{ if !$0 { botPanel = false; botPanelInSettings = false; botPanelSettingsSubpage = nil } }
-            )) {
-                botSidePanel(compact:true)
-                    .presentationDetents([.large])
-                    .presentationDragIndicator(.visible)
-            }
-            .sheet(isPresented:Binding(
-                get:{ app.tab == 0 && app.browserPresented && !browserInline && !expanded },
-                set:{ if !$0 { app.browserPresented = false } }
-            )) {
-                if let browser = app.browser {
-                    BrowserWorkspace(browser:browser,close:{ app.browserPresented = false })
-                        .presentationDetents([.medium,.large])
-                        .presentationDragIndicator(.visible)
-                        .presentationBackgroundInteraction(.enabled(upThrough:.medium))
-                }
-            }
-            .sheet(isPresented:$app.shelf) {
-                shelf.presentationDetents([.large]).presentationDragIndicator(.visible)
-            }
-            .onChange(of:wide) { _,value in if value { app.shelf = false } }
         }
-        .background(Color.white.ignoresSafeArea())
+        .frame(maxWidth:.infinity,maxHeight:.infinity)
+        .background(Color.white, ignoresSafeAreaEdges: .all)
+        .background { geometryProbe }
+        .sheet(isPresented:Binding(get:{ expanded && !inline },set:{ if !$0 { tray = false; tool = nil } })) {
+            if let tool {
+                WorkspaceInspector(tool:tool) { self.tool = nil }.id(app.activeWorkspaceRoot)
+            } else { sideTray(compact:true) }
+        }
+        .sheet(isPresented:Binding(
+            get:{ botPanelWanted && !botPanelInline },
+            set:{ if !$0 { botPanel = false; botPanelInSettings = false; botPanelSettingsSubpage = nil } }
+        )) {
+            botSidePanel(compact:true)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented:Binding(
+            get:{ app.tab == 0 && app.browserPresented && !browserInline && !expanded },
+            set:{ if !$0 { app.browserPresented = false } }
+        )) {
+            if let browser = app.browser {
+                BrowserWorkspace(browser:browser,close:{ app.browserPresented = false })
+                    .presentationDetents([.medium,.large])
+                    .presentationDragIndicator(.visible)
+                    .presentationBackgroundInteraction(.enabled(upThrough:.medium))
+            }
+        }
+        .sheet(isPresented:$app.shelf, onDismiss: presentPendingRootSheetIfNeeded) {
+            shelf(width: nil, bottomPadding: bottomPadding)
+                .presentationDetents([.large])
+                .presentationDragIndicator(.visible)
+        }
+        .onChange(of:wide) { _,value in if value { app.shelf = false } }
+        .onChange(of:shown) { _,visible in
+            if MainInterfaceLayout.shouldDismissSidebarSheet(inlineSidebarShown: visible, sheetPresented: app.shelf) {
+                app.shelf = false
+            }
+        }
     }
 
     var body: some View {
@@ -430,7 +608,8 @@ struct WorkspaceLayout: View {
         }
     }
 
-    private var shelf: some View {
+    private func shelf(width: CGFloat?, bottomPadding: CGFloat) -> some View {
+        let iconButtonWidth = CGFloat(MainInterfaceLayout.sidebarChromeButtonWidth(sidebarWidth: Double(width ?? 360)))
         let groups = displayedGroups
         let matchedBots = app.bots.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) || $0.purpose.localizedCaseInsensitiveContains(search) }
         let matchedBotGroups = app.botGroups.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
@@ -448,7 +627,10 @@ struct WorkspaceLayout: View {
         return VStack(alignment:.leading,spacing:0) {
             HStack(spacing:0) {
                 Button { if app.shelf { app.shelf = false } else { toggleShelf() } } label: {
-                    Image(systemName:"sidebar.leading").font(.system(size:17,weight:.medium)).frame(width:36,height:44)
+                    Image(systemName:"sidebar.leading")
+                        .font(.system(size:17,weight:.medium))
+                        .frame(width:iconButtonWidth,height:44)
+                        .contentShape(Rectangle())
                 }.accessibilityLabel("收起侧栏")
                 Button { go(3) } label: {
                     VStack(alignment:.leading,spacing:2) {
@@ -459,13 +641,18 @@ struct WorkspaceLayout: View {
                             Text("本机 · " + (UIDevice.current.userInterfaceIdiom == .pad ? "iPadOS" : "iOS"))
                                 .font(.system(size:12)).foregroundStyle(muted)
                         }
-                    }.frame(maxWidth:.infinity,alignment:.leading).lineLimit(1).padding(.leading,4)
+                    }
+                    .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
+                    .lineLimit(1)
+                    .padding(.leading,4)
+                    .contentShape(Rectangle())
                 }
                 Button { go(1) } label: {
                     Image(systemName: app.tab == 1 ? "folder.fill" : "folder")
                         .font(.system(size:15.5,weight:.medium))
                         .foregroundStyle(app.tab == 1 ? Color.primary : muted)
-                        .frame(width:35,height:44)
+                        .frame(width:iconButtonWidth,height:44)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("项目管理")
                 .accessibilityIdentifier("sidebar-1")
@@ -484,7 +671,10 @@ struct WorkspaceLayout: View {
                     Button("刷新项目",systemImage:"arrow.clockwise") { app.refreshProjects(); app.updateSidebar() }
                         .disabled(app.busy || app.workspaceOperationBusy)
                 } label: {
-                    Image(systemName:"ellipsis").font(.system(size:16,weight:.bold)).frame(width:38,height:44)
+                    Image(systemName:"ellipsis")
+                        .font(.system(size:16,weight:.bold))
+                        .frame(width:iconButtonWidth,height:44)
+                        .contentShape(Rectangle())
                 }.accessibilityLabel("工作区菜单").accessibilityIdentifier("workspace-menu")
             }.padding(.horizontal,2).frame(height:48)
             Divider().opacity(0.5)
@@ -526,7 +716,7 @@ struct WorkspaceLayout: View {
                             }
                         } else {
                             if matchedGroups.isEmpty && search.isEmpty {
-                                VStack(alignment:.leading,spacing:8) {
+                                VStack(alignment:.leading,spacing:6) {
                                     Text("还没有项目")
                                         .font(.subheadline)
                                         .foregroundStyle(muted)
@@ -538,8 +728,11 @@ struct WorkspaceLayout: View {
                                                 .font(.caption.weight(.medium))
                                                 .padding(.horizontal,10).padding(.vertical,6)
                                                 .background(surface,in:Capsule())
+                                                .frame(minHeight:44)
+                                                .contentShape(Rectangle())
                                         }
                                         .disabled(app.busy || app.workspaceOperationBusy)
+                                        .opacity(app.busy || app.workspaceOperationBusy ? 0.38 : 1)
                                         Button {
                                             go(1)
                                         } label: {
@@ -548,11 +741,13 @@ struct WorkspaceLayout: View {
                                                 .foregroundStyle(muted)
                                                 .padding(.horizontal,10).padding(.vertical,6)
                                                 .background(surface,in:Capsule())
+                                                .frame(minHeight:44)
+                                                .contentShape(Rectangle())
                                         }
                                     }
                                 }
                                 .padding(.horizontal,16)
-                                .padding(.vertical,10)
+                                .padding(.vertical,8)
                             }
                             ForEach(matchedGroups) { group in
                                 projectGroupView(group, activeExclusions: activeExclusions)
@@ -565,10 +760,11 @@ struct WorkspaceLayout: View {
                     }
                 }.padding(.bottom,24)
             }.scrollDismissesKeyboard(.interactively)
-            HStack(spacing:7) {
+            HStack(spacing:4) {
                 Button { go(3) } label: {
                     Image(systemName:"slider.horizontal.3").font(.system(size:16,weight:.medium))
                         .frame(width:39,height:39).background(surface,in:Circle())
+                        .frame(width:44,height:44).contentShape(Rectangle())
                 }.accessibilityIdentifier("sidebar-3").accessibilityLabel("设置").keyboardShortcut("4",modifiers:.command)
                 HStack(spacing:7) {
                     Image(systemName:"magnifyingglass").font(.system(size:14,weight:.medium))
@@ -576,10 +772,16 @@ struct WorkspaceLayout: View {
                         .textInputAutocapitalization(.never).autocorrectionDisabled()
                         .accessibilityIdentifier("sidebar-search")
                     if !search.isEmpty {
-                        Button { search = "" } label: { Image(systemName:"xmark.circle.fill") }
+                        Button { search = "" } label: {
+                            Image(systemName:"xmark.circle.fill")
+                                .frame(width:32,height:39)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("清除搜索")
                     }
                 }.font(.system(size:14)).foregroundStyle(muted)
-                    .padding(.horizontal,11).frame(height:39).background(surface,in:Capsule())
+                    .padding(.leading,11).padding(.trailing, search.isEmpty ? 11 : 4)
+                    .frame(height:39).background(surface,in:Capsule())
                     .overlay(Capsule().stroke(Color.black.opacity(0.045),lineWidth:0.8))
                 Button {
                     if app.currentBot != nil { app.newChat() }
@@ -588,13 +790,17 @@ struct WorkspaceLayout: View {
                 } label: {
                     Image(systemName:"plus").font(.system(size:16,weight:.medium))
                         .foregroundStyle(.white).frame(width:39,height:39).background(Color(white:0.09),in:Circle())
-                }.disabled(app.busy).accessibilityLabel("新建会话").accessibilityIdentifier("new-chat")
-                    .keyboardShortcut("n",modifiers:.command)
-            }.padding(.horizontal,11).padding(.top,8).padding(.bottom,7)
+                        .frame(width:44,height:44).contentShape(Rectangle())
+                }
+                .disabled(app.busy)
+                .opacity(app.busy ? 0.38 : 1)
+                .accessibilityLabel("新建会话").accessibilityIdentifier("new-chat")
+                .keyboardShortcut("n",modifiers:.command)
+            }.padding(.horizontal,8).padding(.top,6).padding(.bottom,bottomPadding)
         }
         .buttonStyle(.plain)
-        .background(Color.white)
         .padding(.top,app.shelf ? 10 : 0)
+        .background(Color.white, ignoresSafeAreaEdges: .all)
         .sheet(item:$sidebarSheet) { sheet in
             switch sheet {
             case .newProject:
@@ -612,45 +818,47 @@ struct WorkspaceLayout: View {
     }
 
     private var botsSectionHeader: some View {
-        HStack(spacing:0) {
+        HStack(spacing: CGFloat(MainInterfaceLayout.sidebarHeaderActionSpacing)) {
             Button { fold("bots") } label: {
                 Text("Bots").font(.system(size:15.5,weight:.semibold)).lineLimit(1)
-                    .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                    .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
+                    .contentShape(Rectangle())
             }
             Menu {
                 Button("新建 Bot",systemImage:"sparkles") {
-                    app.shelf = false
-                    showingNewBot = true
+                    presentRootSheet(.newBot)
                 }
                 .accessibilityIdentifier("bots-new-bot")
                 Button("新建群组",systemImage:"person.2") {
-                    app.shelf = false
-                    showingNewGroup = true
+                    presentRootSheet(.newGroup)
                 }
                 .accessibilityIdentifier("bots-new-group")
                 Divider()
                 Button("管理 Bots",systemImage:"square.grid.2x2") {
-                    app.shelf = false
-                    app.focusedBotID = nil
-                    app.showBots = true
+                    presentRootSheet(.manageBots(focusedID: nil))
                 }
                 .accessibilityIdentifier("bots-manage")
             } label: {
-                Image(systemName:"plus").font(.system(size:14,weight:.medium)).frame(width:29,height:36)
+                Image(systemName:"plus")
+                    .font(.system(size:14,weight:.medium))
+                    .frame(width:40,height:44)
+                    .contentShape(Rectangle())
             }
             .disabled(app.busy)
+            .opacity(app.busy ? 0.38 : 1)
             .accessibilityLabel("新建 Bot 或群组")
             .accessibilityIdentifier("bots-add-menu")
 
             Button { fold("bots") } label: {
                 Image(systemName:folded.contains("bots") ? "chevron.right" : "chevron.down")
-                    .font(.system(size:10,weight:.semibold)).frame(width:25,height:36)
+                    .font(.system(size:10,weight:.semibold))
+                    .frame(width:40,height:44)
                     .contentShape(Rectangle())
             }
             .accessibilityLabel((folded.contains("bots") ? "展开" : "收起") + "Bots")
             .accessibilityIdentifier("section-toggle-bots")
         }
-        .padding(.leading,14).padding(.trailing,8).frame(height:36).padding(.top,8)
+        .padding(.leading,14).padding(.trailing,4).frame(minHeight:44).padding(.top,2)
     }
 
     private func sidebarBotRow(_ bot: BotIdentity) -> some View {
@@ -722,12 +930,13 @@ struct WorkspaceLayout: View {
             .padding(.horizontal,14)
             .padding(.vertical,9)
             .frame(minHeight:56)
-            .contentShape(Rectangle())
             .background(
                 isSelected ? Color(white:0.935) : Color.clear,
                 in: RoundedRectangle(cornerRadius:11,style:.continuous)
             )
             .padding(.horizontal,6)
+            .frame(maxWidth:.infinity,alignment:.leading)
+            .contentShape(Rectangle())
         }
         .accessibilityIdentifier("bot-row-" + bot.id)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
@@ -737,9 +946,7 @@ struct WorkspaceLayout: View {
             Button("Bot 设置",systemImage:"gearshape") { openBotFromSidebar(bot,openSettings:true) }
                 .disabled(app.busy && !isSelected)
             Button("在 Bot 中心管理",systemImage:"square.grid.2x2") {
-                app.shelf = false
-                app.focusedBotID = bot.id
-                app.showBots = true
+                presentRootSheet(.manageBots(focusedID: bot.id))
             }
             .disabled(app.busy)
         }
@@ -771,10 +978,10 @@ struct WorkspaceLayout: View {
             catch { app.error = error.localizedDescription }
         } label: {
             chatLabel(home ? "主聊天" : chat?.title ?? "", model: model, selected: selected,
-                      running: current && app.busy && app.sendingToWorker == nil, end: chat?.turnEndedAt)
+                      running: current && app.busy && app.sendingToWorker == nil, end: chat?.turnEndedAt,
+                      indent: 52)
         }
         .buttonStyle(.plain)
-        .padding(.leading, 52).padding(.trailing, 8)
         .disabled(app.busy && !current)
         .accessibilityIdentifier("sidebar-bot-chat-" + (chat?.id ?? bot.id))
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -786,15 +993,14 @@ struct WorkspaceLayout: View {
             app.openWorkerChat(item)
         } label: {
             chatLabel(item.taskName, model: item.model, selected: selected,
-                      running: item.isRunning, end: item.turnEndedAt)
+                      running: item.isRunning, end: item.turnEndedAt, indent: indent)
         }
         .buttonStyle(.plain)
-        .padding(.leading, indent).padding(.trailing, 8)
         .accessibilityIdentifier(identifier + item.rawID)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
-    private func chatLabel(_ title: String, model: String, selected: Bool, running: Bool, end: Date?) -> some View {
+    private func chatLabel(_ title: String, model: String, selected: Bool, running: Bool, end: Date?, indent: CGFloat) -> some View {
         HStack(spacing: 7) {
             ModelFamilyIcon(modelID: model).frame(width: 15, height: 15)
             Text(verbatim: title).font(.system(size: 13.5, weight: selected ? .semibold : .regular)).lineLimit(1)
@@ -806,14 +1012,15 @@ struct WorkspaceLayout: View {
         }
         .padding(.horizontal, 8).frame(minHeight: 34)
         .background(selected ? Color(white: 0.935) : .clear, in: RoundedRectangle(cornerRadius: 9))
+        .padding(.leading, indent).padding(.trailing, 8)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
         .contentShape(Rectangle())
     }
 
     private func sidebarBotGroupRow(_ room: BotGroup) -> some View {
         let members = app.bots.filter { room.members.contains($0.id) }
         return Button {
-            app.shelf = false
-            activeGroupRoom = room
+            presentRootSheet(.groupRoom(room))
         } label: {
             HStack(spacing:11) {
                 BotGroupAvatarView(avatar:room.avatar,members:members,size:36)
@@ -843,8 +1050,9 @@ struct WorkspaceLayout: View {
             .padding(.horizontal,14)
             .padding(.vertical,9)
             .frame(minHeight:56)
-            .contentShape(Rectangle())
             .padding(.horizontal,6)
+            .frame(maxWidth:.infinity,alignment:.leading)
+            .contentShape(Rectangle())
         }
         .disabled(app.busy)
         .accessibilityIdentifier("bot-group-row-" + room.id)
@@ -859,34 +1067,40 @@ struct WorkspaceLayout: View {
         summary: ProjectChatStatus.GroupSummary? = nil,
         onAdd: @escaping () -> Void
     ) -> some View {
-        HStack(spacing:0) {
+        HStack(spacing: CGFloat(MainInterfaceLayout.sidebarHeaderActionSpacing)) {
             Button { fold(key) } label: {
                 Text(title).font(.system(size:15.5,weight:.semibold)).lineLimit(1)
-                    .frame(maxWidth:.infinity,alignment:.leading).contentShape(Rectangle())
+                    .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
+                    .contentShape(Rectangle())
             }
             Button(action: onAdd) {
-                Image(systemName:"plus").font(.system(size:14,weight:.medium)).frame(width:29,height:36)
+                Image(systemName:"plus")
+                    .font(.system(size:14,weight:.medium))
+                    .frame(width:40,height:44)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel(addLabel)
             .accessibilityIdentifier(addIdentifier)
             .disabled(addDisabled)
+            .opacity(addDisabled ? 0.38 : 1)
             Button { fold(key) } label: {
                 HStack(spacing:4) {
                     if let summary {
                         GroupStatusBadges(summary:summary)
                     }
                     Image(systemName:folded.contains(key) ? "chevron.right" : "chevron.down")
-                        .font(.system(size:10,weight:.semibold)).frame(width:25,height:36)
+                        .font(.system(size:10,weight:.semibold))
+                        .frame(width:24,height:44)
                 }
                 .padding(.leading,summary == nil ? 0 : 6)
-                .frame(height:36)
+                .frame(minWidth:40,minHeight:44)
                 .contentShape(Rectangle())
             }
             .accessibilityLabel((folded.contains(key) ? "展开" : "收起") + title)
             .accessibilityValue(summary?.accessibilityDescription ?? "")
             .accessibilityIdentifier("section-toggle-" + key)
         }
-        .padding(.leading,14).padding(.trailing,8).frame(height:36).padding(.top,8)
+        .padding(.leading,14).padding(.trailing,4).frame(minHeight:44).padding(.top,2)
     }
 
     private func fold(_ key:String) {
@@ -941,7 +1155,7 @@ struct WorkspaceLayout: View {
         let projectDirectlyMatches = !search.isEmpty && group.id.localizedCaseInsensitiveContains(search)
         let visibleWorktrees = group.worktrees.filter { worktreeMatches($0, projectMatches: projectDirectlyMatches) }
 
-        HStack(spacing:0) {
+        HStack(spacing: CGFloat(MainInterfaceLayout.sidebarHeaderActionSpacing)) {
             Button { fold(projectKey) } label: {
                 HStack(spacing:8) {
                     ProjectMonogramBadge(name: group.id)
@@ -951,8 +1165,7 @@ struct WorkspaceLayout: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
-                .frame(maxWidth:.infinity,alignment:.leading)
-                .frame(height:34)
+                .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
                 .contentShape(Rectangle())
             }
             .accessibilityLabel("项目 \(group.id)")
@@ -963,11 +1176,13 @@ struct WorkspaceLayout: View {
             } label: {
                 Image(systemName:"plus")
                     .font(.system(size:14,weight:.medium))
-                    .frame(width:29,height:34)
+                    .frame(width:40,height:44)
+                    .contentShape(Rectangle())
             }
             .accessibilityLabel("为 \(group.id) 新建工作树")
             .accessibilityIdentifier("project-add-worktree-" + group.id)
             .disabled(app.busy || app.workspaceOperationBusy)
+            .opacity(app.busy || app.workspaceOperationBusy ? 0.38 : 1)
 
             Button { fold(projectKey) } label: {
                 HStack(spacing:4) {
@@ -976,17 +1191,17 @@ struct WorkspaceLayout: View {
                     }
                     Image(systemName: isProjectFolded ? "chevron.right" : "chevron.down")
                         .font(.system(size:10,weight:.semibold))
-                        .frame(width:25,height:34)
+                        .frame(width:24,height:44)
                 }
                 .padding(.leading, collapsedSummary == nil ? 0 : 6)
-                .frame(height:34)
+                .frame(minWidth:40,minHeight:44)
                 .contentShape(Rectangle())
             }
             .accessibilityLabel((isProjectFolded ? "展开" : "收起") + group.id)
             .accessibilityValue(collapsedSummary?.accessibilityDescription ?? "")
             .accessibilityIdentifier("project-toggle-" + group.id)
         }
-        .padding(.leading,14).padding(.trailing,8).padding(.top,6).padding(.bottom,2)
+        .padding(.leading,14).padding(.trailing,4).frame(minHeight:44)
 
         if isProjectFolded {
             if let collapsedSummary {
@@ -1037,7 +1252,7 @@ struct WorkspaceLayout: View {
         let highlightWorktreeCard = isActiveWorktree && (!isExpanded || rows.isEmpty)
 
         VStack(alignment:.leading,spacing:2) {
-            VStack(alignment:.leading,spacing:5) {
+            VStack(alignment:.leading,spacing:0) {
                 Button {
                     if isActiveWorktree {
                         app.tab = 0
@@ -1068,7 +1283,10 @@ struct WorkspaceLayout: View {
                                 .fixedSize()
                         }
                     }
-                    .frame(minHeight:22)
+                    .padding(.horizontal,10)
+                    .padding(.top,8)
+                    .padding(.bottom,6)
+                    .frame(maxWidth:.infinity,minHeight:38,alignment:.leading)
                     .contentShape(Rectangle())
                 }
                 .disabled(!isActiveWorktree && app.busy)
@@ -1088,14 +1306,15 @@ struct WorkspaceLayout: View {
                             .frame(width:20,height:20,alignment:.leading)
                         Spacer(minLength:0)
                     }
-                    .frame(minHeight:22)
+                    .padding(.horizontal,10)
+                    .padding(.top,4)
+                    .padding(.bottom,8)
+                    .frame(maxWidth:.infinity,minHeight:36,alignment:.leading)
                     .contentShape(Rectangle())
                 }
                 .accessibilityLabel((isExpanded ? "收起" : "展开") + " \(worktree.displayName) 对话列表")
                 .accessibilityIdentifier("worktree-toggle-" + worktree.folderID)
             }
-            .padding(.horizontal,10)
-            .padding(.vertical,7)
             .background(
                 highlightWorktreeCard ? Color(white:0.935) : Color.clear,
                 in: RoundedRectangle(cornerRadius:11,style:.continuous)
@@ -1137,10 +1356,11 @@ struct WorkspaceLayout: View {
                             Spacer(minLength:0)
                         }
                         .padding(.horizontal,8)
-                        .frame(minHeight:32)
+                        .frame(minHeight:34)
+                        .padding(.leading,38).padding(.trailing,10)
+                        .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
                         .contentShape(Rectangle())
                     }
-                    .padding(.leading,38).padding(.trailing,10)
                     .disabled(app.busy || hasRunning)
                     .accessibilityHint(hasRunning ? "会话正在运行，完成后可打开" : "打开会话")
                 } else {
@@ -1316,10 +1536,23 @@ private struct GroupStatusActivityRow: View {
                 .foregroundStyle(muted)
                 .fixedSize()
         }
-        .padding(.leading,16).padding(.trailing,14).padding(.bottom,6)
-        .frame(minHeight:22)
+        .padding(.leading,16).padding(.trailing,14).padding(.vertical,4)
+        .frame(maxWidth:.infinity,minHeight:40,alignment:.leading)
         .contentShape(Rectangle())
         .accessibilityHidden(true)
+    }
+}
+
+private struct PaneDivider: View {
+    @Environment(\.displayScale) private var displayScale
+    var extendsTop: Bool = false
+
+    var body: some View {
+        Rectangle()
+            .fill(Color.black.opacity(0.12))
+            .frame(width: 1 / max(displayScale, 1))
+            .ignoresSafeArea(.container, edges: extendsTop ? [.top, .bottom] : .bottom)
+            .allowsHitTesting(false)
     }
 }
 
@@ -1363,15 +1596,16 @@ private struct ConversationRow: View {
                 }
                 .padding(.horizontal,8)
                 .padding(.vertical,6)
-                .frame(minHeight:32)
-                .contentShape(Rectangle())
+                .frame(minHeight:34)
                 .background(
                     highlighted ? Color(white:0.935) : Color.clear,
                     in: RoundedRectangle(cornerRadius:9,style:.continuous)
                 )
+                .padding(.leading,38)
+                .padding(.trailing,10)
+                .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
+                .contentShape(Rectangle())
             }
-            .padding(.leading,38)
-            .padding(.trailing,10)
             .accessibilityIdentifier("thread-\(item.id)")
             .accessibilityAddTraits(highlighted ? .isSelected : [])
             .accessibilityValue(backgroundStatus?.accessibilityDescription ?? "")

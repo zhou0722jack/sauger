@@ -19,6 +19,7 @@ let package = Package(
             path: "XtoolSources/DeviceShell",
             cSettings: [
                 @LITE_C@
+                @ISH_C@
                 @LIVEPROCESS_C@
                 .define("SAUGER_NATIVE_GIT", to: "1"),
                 .headerSearchPath("../../.vendor/libgit2.xcframework/ios-arm64_arm64e/libgit2.framework/Headers")
@@ -31,6 +32,7 @@ let package = Package(
             swiftSettings: [
                 .unsafeFlags(["-file-prefix-map", "@STAGE@=/Sauger"]),
                 @LITE_SWIFT@
+                @ISH_SWIFT@
                 @NYXIAN_SWIFT@
                 @LIVEPROCESS_SWIFT@
                 .define("SAUGER_NATIVE_GIT"),
@@ -40,6 +42,7 @@ let package = Package(
                 .unsafeFlags(["-Xlinker", "-S"]),
                 @NYXIAN_LINK@
                 @LIVEPROCESS_LINK@
+                @ISH_LINK@
                 .unsafeFlags(["-Xlinker", "@ENGINE@"]),
                 .linkedLibrary("sqlite3"),
                 .linkedLibrary("z"),

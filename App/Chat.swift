@@ -14,6 +14,7 @@ struct ChatHeader: View {
     var openTerminal: () -> Void = {}
     var simulatorVisible: Bool = false
     var openSimulator: () -> Void = {}
+    var browserInline: Bool = false
     @State private var panel = false
     @State private var showPalette = false
     @State private var pendingPalette: PendingPaletteAction?
@@ -45,34 +46,14 @@ struct ChatHeader: View {
     }
 
     var body: some View {
-        ZStack {
-            HStack(spacing:0) {
-                Button(action:sidebar) {
-                    Image(systemName:sidebarVisible ? "chevron.left" : "sidebar.left").font(.system(size:16,weight:.semibold))
-                        .frame(width:39,height:44)
-                }.accessibilityLabel("切换会话列表").accessibilityIdentifier("open-sessions")
-                Spacer()
-                actions
-                if app.currentBot != nil {
-                    Button(action:toggleBotPanel) {
-                        Image(systemName:"sidebar.right")
-                            .font(.system(size:15,weight:.semibold))
-                            .frame(minWidth:35,minHeight:35)
-                            .background(botPanelVisible ? Color(white:0.915) : .clear,in:RoundedRectangle(cornerRadius:11))
-                            .frame(minWidth:40,minHeight:44)
-                    }
-                    .accessibilityLabel(botPanelVisible ? "关闭 Bot 面板" : "打开 Bot 面板")
-                    .accessibilityIdentifier("bot-panel-toggle")
-                }
-                Button(action:toggleTray) {
-                    Text("\(tabCount)").font(.system(size:11,weight:.bold)).monospacedDigit()
-                        .padding(.horizontal,4).frame(minWidth:20,minHeight:20)
-                        .overlay(RoundedRectangle(cornerRadius:4).stroke(Color.primary,lineWidth:1.8))
-                        .frame(minWidth:35,minHeight:35)
-                        .background(trayVisible ? Color(white:0.915) : .clear,in:RoundedRectangle(cornerRadius:11))
-                        .frame(minWidth:40,minHeight:44)
-                }.accessibilityLabel("工作区，共 \(tabCount) 个标签页").accessibilityIdentifier("workspace-tray")
-            }
+        HStack(spacing: 2) {
+            Button(action:sidebar) {
+                Image(systemName:sidebarVisible ? "chevron.left" : "sidebar.left")
+                    .font(.system(size:16,weight:.semibold))
+                    .frame(width:44,height:44)
+                    .contentShape(Rectangle())
+            }.accessibilityLabel("切换会话列表").accessibilityIdentifier("open-sessions")
+
             Button { if app.workerChat != nil { app.leaveWorkerChat() } else { panel = true } } label: {
                 VStack(spacing:2) {
                     if let worker = app.workerChat {
@@ -102,14 +83,50 @@ struct ChatHeader: View {
                             .font(.system(size:12.5)).foregroundStyle(muted).lineLimit(1)
                     }
                 }
-            }.padding(.horizontal,app.currentBot != nil ? 118 : 82).accessibilityLabel(app.workerChat == nil ? "协作与变更 · " + app.currentTitle : "返回来源聊天")
-        }.frame(height:48).padding(.horizontal,3).buttonStyle(.plain)
+                .frame(maxWidth:.infinity,minHeight:44,alignment:.center)
+                .contentShape(Rectangle())
+            }
+            .layoutPriority(-1)
+            .accessibilityLabel(app.workerChat == nil ? "协作与变更 · " + app.currentTitle : "返回来源聊天")
+
+            HStack(spacing: 0) {
+                actions
+                if app.currentBot != nil {
+                    Button(action:toggleBotPanel) {
+                        Image(systemName:"sidebar.right")
+                            .font(.system(size:15,weight:.semibold))
+                            .frame(minWidth:35,minHeight:35)
+                            .background(botPanelVisible ? Color(white:0.915) : .clear,in:RoundedRectangle(cornerRadius:11))
+                            .frame(minWidth:44,minHeight:44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(botPanelVisible ? "关闭 Bot 面板" : "打开 Bot 面板")
+                    .accessibilityIdentifier("bot-panel-toggle")
+                }
+                Button(action:toggleTray) {
+                    Text("\(tabCount)").font(.system(size:11,weight:.bold)).monospacedDigit()
+                        .padding(.horizontal,4).frame(minWidth:20,minHeight:20)
+                        .overlay(RoundedRectangle(cornerRadius:4).stroke(Color.primary,lineWidth:1.8))
+                        .frame(minWidth:35,minHeight:35)
+                        .background(trayVisible ? Color(white:0.915) : .clear,in:RoundedRectangle(cornerRadius:11))
+                        .frame(minWidth:44,minHeight:44)
+                        .contentShape(Rectangle())
+                }.accessibilityLabel("工作区，共 \(tabCount) 个标签页").accessibilityIdentifier("workspace-tray")
+            }
+        }
+        .frame(height:48)
+        .padding(.horizontal,2)
+        .buttonStyle(.plain)
+        .background(Color.white, ignoresSafeAreaEdges: .top)
         .sheet(isPresented:$panel) { Inspector().presentationDragIndicator(.visible) }
         .onChange(of:showPalette) { _,shown in
-            if !shown, pendingPalette != nil {
+            if !shown, let next = pendingPalette {
+                let plan = MainInterfaceLayout.paletteDispatchPlan(
+                    presentsSheetOnCompact: next.action == .browser && !browserInline
+                )
                 paletteTask?.cancel()
                 paletteTask = Task { @MainActor in
-                    try? await Task.sleep(for:.milliseconds(360))
+                    try? await Task.sleep(for:.milliseconds(plan.fallbackTimeoutMilliseconds))
                     guard !Task.isCancelled, !showPalette else { return }
                     performPendingPalette()
                 }
@@ -130,13 +147,20 @@ struct ChatHeader: View {
 
     private var actions: some View {
         Button {
+            if showPalette {
+                showPalette = false
+                return
+            }
             guard !panel, !app.showControls, !app.showBots else { return }
             paletteTask?.cancel()
             paletteTask = nil
             pendingPalette = nil
             showPalette = true
         } label: {
-            Image(systemName:"ellipsis").frame(width:34,height:42)
+            Image(systemName:"ellipsis")
+                .font(.system(size:16,weight:.semibold))
+                .frame(width:44,height:44)
+                .contentShape(Rectangle())
         }
         .accessibilityLabel("会话操作").accessibilityIdentifier("chat-actions")
         .popover(isPresented:$showPalette,attachmentAnchor:.rect(.bounds),arrowEdge:.top) {
@@ -157,10 +181,17 @@ struct ChatHeader: View {
     }
 
     private func flushPendingPaletteAfterDismiss() {
-        guard pendingPalette != nil else { return }
+        guard let next = pendingPalette else { return }
+        let plan = MainInterfaceLayout.paletteDispatchPlan(
+            presentsSheetOnCompact: next.action == .browser && !browserInline
+        )
         paletteTask?.cancel()
         paletteTask = Task { @MainActor in
-            try? await Task.sleep(for:.milliseconds(120))
+            if plan.delayMillisecondsAfterDisappear > 0 {
+                try? await Task.sleep(for:.milliseconds(plan.delayMillisecondsAfterDisappear))
+            } else {
+                await Task.yield()
+            }
             guard !Task.isCancelled, !showPalette else { return }
             performPendingPalette()
         }
@@ -201,6 +232,7 @@ struct ChatHeader: View {
 struct Chat: View {
     @EnvironmentObject var app: Session
     var openBotWorkspaceSettings: () -> Void = {}
+    var bottomPadding: CGFloat = 8
     @State private var showingReports = false
     @State private var paneWidth: CGFloat = 0
     @StateObject private var voice = DictationInput()
@@ -223,30 +255,47 @@ struct Chat: View {
     }
 
     private func workerConversation(_ worker: ConversationSubagent) -> some View {
-        VStack(spacing: 0) {
-            HStack {
-                Button("返回来源聊天", systemImage: "chevron.left") { app.leaveWorkerChat() }
-                    .accessibilityIdentifier("worker-back")
+        let workerSendDisabled = app.busy || worker.isRunning || app.workerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Button {
+                    app.leaveWorkerChat()
+                } label: {
+                    Label("返回来源聊天", systemImage: "chevron.left")
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("worker-back")
                 Spacer()
                 Text(verbatim: worker.model).foregroundStyle(muted).lineLimit(1)
-            }.font(.caption).padding(.horizontal, 16).padding(.vertical, 8)
+            }.font(.caption).padding(.horizontal, 16)
             ConversationFeed()
-            HStack(alignment: .bottom, spacing: 10) {
+            HStack(alignment: .bottom, spacing: 6) {
                 TextField("随心输入", text: $app.workerDraft, axis: .vertical)
                     .lineLimit(1...6).font(.system(size: 14.5)).focused($typing)
-                    .padding(.vertical, 7).accessibilityIdentifier("chat-input")
+                    .padding(.vertical, 9).accessibilityIdentifier("chat-input")
                 if app.sendingToWorker == worker.route {
-                    Button { app.stop() } label: { Image(systemName: "stop.circle.fill") }
-                        .accessibilityLabel("停止")
+                    Button { app.stop() } label: {
+                        Image(systemName: "stop.circle.fill")
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .accessibilityLabel("停止")
                 } else {
-                    Button { app.sendToWorker() } label: { Image(systemName: "arrow.up.circle.fill") }
-                        .disabled(app.busy || worker.isRunning || app.workerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .accessibilityLabel("发送").accessibilityIdentifier("worker-send")
+                    Button { app.sendToWorker() } label: {
+                        Image(systemName: "arrow.up.circle.fill")
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .disabled(workerSendDisabled)
+                    .opacity(workerSendDisabled ? 0.35 : 1)
+                    .accessibilityLabel("发送").accessibilityIdentifier("worker-send")
                 }
             }.font(.title).buttonStyle(.plain)
-            .padding(.leading, 14).padding(.trailing, 9).padding(.vertical, 9)
+            .padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 4)
             .overlay(RoundedRectangle(cornerRadius: 24).stroke(Color.black.opacity(0.12)))
-            .padding(.horizontal, 15).padding(.vertical, 9)
+            .padding(.horizontal, 15).padding(.top, 9).padding(.bottom, bottomPadding)
         }
     }
 
@@ -258,19 +307,39 @@ struct Chat: View {
                     Text(recovery.prompt).font(.caption).lineLimit(2)
                     ViewThatFits(in:.horizontal) {
                         HStack {
-                            Button("准备继续") { app.prepareResume(); typing = true }
-                                .accessibilityIdentifier("prepare-resume")
+                            Button {
+                                app.prepareResume(); typing = true
+                            } label: {
+                                Text("准备继续").frame(minHeight:38).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityIdentifier("prepare-resume")
                             Spacer()
                             Text("核对后发送，附件需重选").font(.caption2).foregroundStyle(muted)
-                            Button("忽略") { app.dismissResume() }
+                            Button {
+                                app.dismissResume()
+                            } label: {
+                                Text("忽略").padding(.horizontal,6).frame(minHeight:38).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.borderless)
                         }
                         VStack(alignment:.leading,spacing:4) {
                             Text("核对后发送，附件需重选").font(.caption2).foregroundStyle(muted)
                             HStack {
-                                Button("准备继续") { app.prepareResume(); typing = true }
-                                    .accessibilityIdentifier("prepare-resume")
+                                Button {
+                                    app.prepareResume(); typing = true
+                                } label: {
+                                    Text("准备继续").frame(minHeight:38).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
+                                .accessibilityIdentifier("prepare-resume")
                                 Spacer()
-                                Button("忽略") { app.dismissResume() }
+                                Button {
+                                    app.dismissResume()
+                                } label: {
+                                    Text("忽略").padding(.horizontal,6).frame(minHeight:38).contentShape(Rectangle())
+                                }
+                                .buttonStyle(.borderless)
                             }
                         }
                     }
@@ -297,7 +366,11 @@ struct Chat: View {
                         Text("协作进度 \(app.workers.filter { $0.phase != .running }.count)/\(app.workers.count)").lineLimit(1)
                         Spacer()
                         Image(systemName:"chevron.right")
-                    }.font(.caption).padding(.horizontal,compact ? 10 : 20)
+                    }
+                    .font(.caption)
+                    .padding(.horizontal,compact ? 10 : 20)
+                    .frame(maxWidth:.infinity,minHeight:44)
+                    .contentShape(Rectangle())
                 }.buttonStyle(.plain)
             }
             if !app.currentConversationSubagents.isEmpty {
@@ -397,7 +470,11 @@ struct Chat: View {
                                 Text(prompt)
                                 Spacer()
                                 Image(systemName:"arrow.up.left").foregroundStyle(muted)
-                            }.font(.subheadline).padding(.vertical,9).contentShape(Rectangle())
+                            }
+                            .font(.subheadline)
+                            .padding(.vertical,9)
+                            .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
+                            .contentShape(Rectangle())
                         }.buttonStyle(.plain)
                         Divider()
                     }
@@ -413,7 +490,7 @@ struct Chat: View {
                                 Spacer()
                                 Image(systemName:"chevron.right").font(.caption2).foregroundStyle(muted)
                             }
-                            .padding(.top,4)
+                            .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
@@ -439,7 +516,11 @@ struct Chat: View {
                                 Text(prompt)
                                 Spacer()
                                 Image(systemName:"arrow.up.left").foregroundStyle(muted)
-                            }.font(.subheadline).padding(.vertical,9).contentShape(Rectangle())
+                            }
+                            .font(.subheadline)
+                            .padding(.vertical,9)
+                            .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
+                            .contentShape(Rectangle())
                         }.buttonStyle(.plain)
                         Divider()
                     }
@@ -490,7 +571,7 @@ struct Chat: View {
             .background(Color.white,in:RoundedRectangle(cornerRadius:24,style:.continuous))
             .overlay(RoundedRectangle(cornerRadius:24,style:.continuous)
                 .stroke(Color.black.opacity(typing ? 0.19 : 0.105),lineWidth:1))
-            .padding(.horizontal,compact ? 8 : 15).padding(.bottom,9).padding(.top,9)
+            .padding(.horizontal,compact ? 8 : 15).padding(.top,9).padding(.bottom,bottomPadding)
     }
 
     private func voiceButton(compact: Bool) -> some View {
@@ -510,7 +591,8 @@ struct Chat: View {
                 .font(.system(size:compact ? 15 : 16,weight:.medium))
                 .foregroundStyle(voice.listening ? Color.red : Color(white:0.18))
                 .frame(width:compact ? 32 : 34,height:compact ? 32 : 34).background(surface,in:Circle())
-                .frame(width:compact ? 34 : 37,height:compact ? 40 : 42)
+                .frame(width:compact ? 40 : 44,height:44)
+                .contentShape(Rectangle())
         }.accessibilityLabel(voice.listening ? "结束听写" : "语音输入")
     }
 
@@ -526,7 +608,8 @@ struct Chat: View {
                 .foregroundStyle(app.busy ? Color.black : empty ? muted : Color.white)
                 .frame(width:compact ? 32 : 34,height:compact ? 32 : 34)
                 .background(app.busy || empty ? surface : Color(white:0.09),in:Circle())
-                .frame(width:compact ? 36 : 39,height:compact ? 40 : 42)
+                .frame(width:compact ? 42 : 44,height:44)
+                .contentShape(Rectangle())
         }.accessibilityLabel(app.busy ? "停止" : "发送")
             .disabled(!app.busy && empty)
             .keyboardShortcut(typing ? KeyboardShortcut(.return,modifiers:.command) : nil)
@@ -591,12 +674,26 @@ private struct ConversationControls: View {
                         .accessibilityIdentifier("clear-chat")
                 }
                 Section {
-                    Label("完全访问 · 自动执行",systemImage:"lock.open.fill")
-                        .foregroundStyle(.orange).accessibilityIdentifier("automatic-approval-note")
+                    if app.currentBot != nil && app.botPolicy.mode == .review {
+                        Label("按轮授权 · 审阅模式",systemImage:"hand.raised.fill")
+                            .foregroundStyle(.orange).accessibilityIdentifier("automatic-approval-note")
+                    } else if app.currentBot != nil && app.botPolicy.mode == .readOnly {
+                        Label("仅只读",systemImage:"lock.fill")
+                            .foregroundStyle(muted).accessibilityIdentifier("automatic-approval-note")
+                    } else {
+                        Label("完全访问 · 自动执行",systemImage:"lock.open.fill")
+                            .foregroundStyle(.orange).accessibilityIdentifier("automatic-approval-note")
+                    }
                 } header: {
                     Text("执行权限")
                 } footer: {
-                    Text("所有会话和 Bot 均可自动改删文件、运行命令、派发任务及调用已启用服务，操作可能产生费用。")
+                    if app.currentBot != nil && app.botPolicy.mode == .review {
+                        Text("当前 Bot 处于按轮授权（审阅模式），写文件与敏感操作前提示授权，可选仅此操作或本轮已启用范围，操作可能产生费用。")
+                    } else if app.currentBot != nil && app.botPolicy.mode == .readOnly {
+                        Text("当前 Bot 仅允许读取分析，禁止写入项目文件或更改决策。")
+                    } else {
+                        Text("在当前权限与已启用范围内自动执行文件修改、命令、派发任务及已启用服务；若 Bot 选择了按轮授权或仅只读，仍按对应策略受限，操作可能产生费用。")
+                    }
                 }
             }
             .settingsFormSurface()

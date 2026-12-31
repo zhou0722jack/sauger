@@ -239,9 +239,10 @@ enum ProjectLayout {
         }
         let config = gitDir.appendingPathComponent("config", isDirectory: false)
         let objects = gitDir.appendingPathComponent("objects", isDirectory: true)
-        let hasConfig = !isSymbolicLink(config) && isRegularFile(config)
-        let hasObjects = !isSymbolicLink(objects) && isDirectory(objects)
-        guard hasConfig || hasObjects else {
+        let hasConfig = isRegularSingleLinkFile(config, maxBytes: Int.max)
+        let hasObjects = isDirectory(objects)
+        guard hasConfig || hasObjects, !entryExists(config) || hasConfig,
+              !entryExists(objects) || hasObjects else {
             return false
         }
         guard let pointer = readSmallUTF8File(mainGitFile, maxBytes: maxPointerBytes) else {
@@ -370,9 +371,9 @@ enum ProjectLayout {
             return nil
         }
         var data = Data()
-        var buf = [UInt8](repeating: 0, count: maxBytes + 1)
+        var buf = [UInt8](repeating: 0, count: min(64 << 10, maxBytes + 1))
         while true {
-            let remaining = (maxBytes + 1) - data.count
+            let remaining = min(buf.count, (maxBytes + 1) - data.count)
             let n = buf.withUnsafeMutableBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return -1 }
                 return read(fd, base, remaining)

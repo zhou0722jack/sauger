@@ -71,8 +71,48 @@ struct BotPanelView: View {
 
     @State private var issue = ""
     @State private var relativeClock = Date()
+    @State private var containerBottomInset: CGFloat = 0
+    @State private var effectiveBottomInset: CGFloat = 0
 
     private let panelSurface = Color(red: 0.955, green: 0.955, blue: 0.965)
+
+    private var bottomBarPadding: CGFloat {
+        CGFloat(
+            MainInterfaceLayout.bottomChromeMetrics(
+                containerBottomInset: Double(containerBottomInset),
+                effectiveBottomInset: Double(effectiveBottomInset)
+            ).extraBottomPadding
+        )
+    }
+
+    private func updateContainerBottomInset(_ next: CGFloat) {
+        guard next.isFinite, next >= 0, abs(containerBottomInset - next) > 0.5 else { return }
+        containerBottomInset = next
+    }
+
+    private func updateEffectiveBottomInset(_ next: CGFloat) {
+        guard next.isFinite, next >= 0, abs(effectiveBottomInset - next) > 0.5 else { return }
+        effectiveBottomInset = next
+    }
+
+    private var bottomInsetProbe: some View {
+        ZStack {
+            GeometryReader { proxy in
+                Color.clear
+                    .onChange(of: proxy.safeAreaInsets.bottom, initial: true) { _, next in
+                        updateEffectiveBottomInset(next)
+                    }
+            }
+            GeometryReader { proxy in
+                Color.clear
+                    .onChange(of: proxy.safeAreaInsets.bottom, initial: true) { _, next in
+                        updateContainerBottomInset(next)
+                    }
+            }
+            .ignoresSafeArea(.keyboard)
+        }
+        .allowsHitTesting(false)
+    }
 
     private var effectiveModelShort: String {
         if !bot.model.isEmpty { return bot.model }
@@ -127,7 +167,9 @@ struct BotPanelView: View {
                 mainPanel
             }
         }
-        .background(panelSurface.ignoresSafeArea())
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(panelSurface, ignoresSafeAreaEdges: .all)
+        .background { bottomInsetProbe }
         .accessibilityIdentifier("bot-panel-root")
         .onAppear { reloadAll() }
         .task {
@@ -276,52 +318,17 @@ struct BotPanelView: View {
     }
 
     private var panelHeader: some View {
-        ZStack {
-            HStack(spacing: 2) {
-                Button(action: onClose) {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(Color.primary)
-                        .frame(width: 36, height: 44)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("关闭右侧栏")
-                .accessibilityIdentifier("bot-panel-close")
-
-                Spacer()
-
-                if tab == .items {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.14)) { needsYouOnly.toggle() }
-                    } label: {
-                        Image(systemName: "line.3.horizontal.decrease")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(needsYouOnly ? Color.white : Color.primary)
-                            .frame(width: 32, height: 32)
-                            .background(
-                                needsYouOnly ? Color(white: 0.12) : Color.clear,
-                                in: Circle()
-                            )
-                            .frame(width: 36, height: 44)
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(needsYouOnly ? "显示全部事项" : "仅看需要你的事项")
-                    .accessibilityIdentifier("bot-panel-filter")
-                }
-
-                Button {
-                    settingsInitialSubpage = nil
-                    withAnimation(.easeInOut(duration: 0.16)) { showingSettings = true }
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.system(size: 16, weight: .medium))
-                        .foregroundStyle(Color.primary)
-                        .frame(width: 36, height: 44)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Bot 设置")
-                .accessibilityIdentifier("bot-panel-settings")
+        HStack(spacing: 2) {
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Color.primary)
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
+            .accessibilityLabel("关闭右侧栏")
+            .accessibilityIdentifier("bot-panel-close")
 
             VStack(spacing: 1) {
                 let res = session.resolveBotWorkspace(for: bot.id)
@@ -335,10 +342,47 @@ struct BotPanelView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
             }
-            .padding(.horizontal, 78)
+            .frame(maxWidth: .infinity, alignment: .center)
+            .layoutPriority(-1)
             .allowsHitTesting(false)
+
+            HStack(spacing: 0) {
+                if tab == .items {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.14)) { needsYouOnly.toggle() }
+                    } label: {
+                        Image(systemName: "line.3.horizontal.decrease")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(needsYouOnly ? Color.white : Color.primary)
+                            .frame(width: 32, height: 32)
+                            .background(
+                                needsYouOnly ? Color(white: 0.12) : Color.clear,
+                                in: Circle()
+                            )
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(needsYouOnly ? "显示全部事项" : "仅看需要你的事项")
+                    .accessibilityIdentifier("bot-panel-filter")
+                }
+
+                Button {
+                    settingsInitialSubpage = nil
+                    withAnimation(.easeInOut(duration: 0.16)) { showingSettings = true }
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(Color.primary)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Bot 设置")
+                .accessibilityIdentifier("bot-panel-settings")
+            }
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 4)
         .frame(height: 50)
     }
 
@@ -364,7 +408,7 @@ struct BotPanelView: View {
                         }
                     }
                     .frame(maxWidth: .infinity)
-                    .frame(height: 32)
+                    .frame(height: 36)
                     .background(
                         selected ? Color(white: 0.90) : Color.clear,
                         in: RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -436,12 +480,14 @@ struct BotPanelView: View {
                                 .foregroundStyle(Color.primary)
                                 .frame(width: 28, height: 28)
                                 .background(Color.white, in: Circle())
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("新建事项")
                         .accessibilityIdentifier("bot-panel-new-item")
                     }
-                    .padding(.horizontal, 6)
+                    .padding(.leading, 6)
                     .padding(.top, 4)
                 } else {
                     HStack {
@@ -457,11 +503,14 @@ struct BotPanelView: View {
                             Label("新建", systemImage: "plus")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(Color.primary)
+                                .padding(.horizontal, 6)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityIdentifier("bot-panel-new-item")
                     }
-                    .padding(.horizontal, 4)
+                    .padding(.leading, 4)
 
                     VStack(spacing: 0) {
                         ForEach(Array(openItems.enumerated()), id: \.element.id) { idx, item in
@@ -497,6 +546,7 @@ struct BotPanelView: View {
                                 }
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 11)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -525,7 +575,7 @@ struct BotPanelView: View {
                                 .foregroundStyle(muted)
                         }
                         .padding(.horizontal, 6)
-                        .padding(.vertical, 8)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -557,6 +607,7 @@ struct BotPanelView: View {
                                         }
                                         .padding(.horizontal, 12)
                                         .padding(.vertical, 9)
+                                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
@@ -596,6 +647,7 @@ struct BotPanelView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(session.busy)
+                    .opacity(session.busy ? 0.38 : 1)
                     .accessibilityIdentifier("bot-panel-new-automation")
 
                     if !schedules.isEmpty {
@@ -613,7 +665,7 @@ struct BotPanelView: View {
                                                 .foregroundStyle(muted)
                                                 .lineLimit(1)
                                         }
-                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                         .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
@@ -670,12 +722,17 @@ struct BotPanelView: View {
                                 .font(.footnote)
                                 .foregroundStyle(muted)
                                 .fixedSize(horizontal: false, vertical: true)
-                            Button("前往巡视设置") {
+                            Button {
                                 settingsInitialSubpage = .patrol
                                 withAnimation(.easeInOut(duration: 0.16)) { showingSettings = true }
+                            } label: {
+                                Text("前往巡视设置")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(Color.primary)
+                                    .frame(minHeight: 44, alignment: .leading)
+                                    .contentShape(Rectangle())
                             }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.primary)
+                            .buttonStyle(.plain)
                         }
                         .padding(.horizontal, 6)
                     }
@@ -745,12 +802,16 @@ struct BotPanelView: View {
                             Label("新聊天", systemImage: "plus")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(Color.primary)
+                                .padding(.horizontal, 6)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .disabled(session.busy)
+                        .opacity(session.busy ? 0.38 : 1)
                         .accessibilityIdentifier("bot-panel-new-chat")
                     }
-                    .padding(.horizontal, 4)
+                    .padding(.leading, 4)
 
                     let showHome = homeMatchesSearch
                     if showHome || !filteredTaskChats.isEmpty {
@@ -827,6 +888,7 @@ struct BotPanelView: View {
                                         .foregroundStyle(muted)
                                 }
                                 .padding(.horizontal, 4)
+                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
@@ -877,6 +939,7 @@ struct BotPanelView: View {
                                                 }
                                                 .padding(.horizontal, 12)
                                                 .padding(.vertical, 9)
+                                                .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                                 .contentShape(Rectangle())
                                             }
                                             .buttonStyle(.plain)
@@ -895,11 +958,19 @@ struct BotPanelView: View {
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(muted)
                             Spacer()
-                            Button("全部") { showingWorkersHub = true }
-                                .font(.caption.weight(.medium))
-                                .foregroundStyle(Color.primary)
+                            Button {
+                                showingWorkersHub = true
+                            } label: {
+                                Text("全部")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(Color.primary)
+                                    .padding(.horizontal, 6)
+                                    .frame(minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
                         }
-                        .padding(.horizontal, 4)
+                        .padding(.leading, 4)
 
                         VStack(spacing: 0) {
                             ForEach(Array(filteredWorkers.prefix(15).enumerated()), id: \.element.id) { idx, worker in
@@ -939,6 +1010,7 @@ struct BotPanelView: View {
                                     }
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 10)
+                                    .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
@@ -982,16 +1054,21 @@ struct BotPanelView: View {
                     Button { chatsSearch = "" } label: {
                         Image(systemName: "xmark.circle.fill")
                             .foregroundStyle(muted)
+                            .frame(width: 36, height: 40)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("清除搜索")
                 }
             }
-            .padding(.horizontal, 14)
+            .padding(.leading, 14)
+            .padding(.trailing, chatsSearch.isEmpty ? 14 : 4)
             .frame(height: 40)
             .background(Color.white, in: Capsule())
             .overlay(Capsule().stroke(Color.black.opacity(0.06), lineWidth: 0.8))
             .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.top, 8)
+            .padding(.bottom, bottomBarPadding)
         }
     }
 
@@ -1061,7 +1138,8 @@ struct BotPanelView: View {
                             }
                             .foregroundStyle(Color.primary)
                             .padding(.horizontal, 8)
-                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -1149,11 +1227,15 @@ struct BotPanelView: View {
                         Button { filesSearch = "" } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(muted)
+                                .frame(width: 36, height: 40)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("清除搜索")
                     }
                 }
-                .padding(.horizontal, 14)
+                .padding(.leading, 14)
+                .padding(.trailing, filesSearch.isEmpty ? 14 : 4)
                 .frame(height: 40)
                 .background(Color.white, in: Capsule())
                 .overlay(Capsule().stroke(Color.black.opacity(0.06), lineWidth: 0.8))
@@ -1175,12 +1257,16 @@ struct BotPanelView: View {
                         .foregroundStyle(.white)
                         .frame(width: 40, height: 40)
                         .background(Color(white: 0.09), in: Circle())
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("新增 Bot 文件")
                 .accessibilityIdentifier("bot-panel-files-add")
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            .padding(.leading, 14)
+            .padding(.trailing, 12)
+            .padding(.top, 8)
+            .padding(.bottom, bottomBarPadding)
         }
     }
 

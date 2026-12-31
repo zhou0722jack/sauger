@@ -57,6 +57,7 @@ const char *litehook_locate_dsc(void);
 void *litehook_find_symbol(const mach_header_u *header, const char *symbolName);
 void *litehook_find_symbol_file(const mach_header_u *header, const char *symbolName);
 void *litehook_find_dsc_symbol(const char *imagePath, const char *symbolName);
+kern_return_t litehook_hook_function(void *source, void *target);
 
 #define LITEHOOK_REBIND_GLOBAL NULL
 void litehook_rebind_symbol(const mach_header_u *targetHeader,

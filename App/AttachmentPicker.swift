@@ -88,11 +88,16 @@ struct AttachmentPicker: View {
             Button("浏览文件",systemImage:"folder") { prepare(); showFiles = true }.disabled(cannotAttach)
             Text("附件本轮可能多次发送，请移除敏感内容。最多 4 项、合计 8 MiB。支持图片、256 KiB 以内的 UTF-8 文本和最多 20 页的 PDF。")
         } label: {
-            if importing { ProgressView().controlSize(.small) }
-            else {
-                Image(systemName:"plus").font(.system(size:16,weight:.medium))
-                    .frame(width:34,height:34).background(surface,in:Circle()).frame(width:42,height:42)
+            Group {
+                if importing {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName:"plus").font(.system(size:16,weight:.medium))
+                        .frame(width:34,height:34).background(surface,in:Circle())
+                }
             }
+            .frame(width:44,height:44)
+            .contentShape(Rectangle())
         }
         .accessibilityLabel("添加附件").accessibilityIdentifier("attach-file")
         .disabled(importing)
@@ -170,24 +175,31 @@ struct AttachedFiles: View {
                         ForEach(attachments) { file in
                             HStack(spacing:6) {
                                 Button { preview = file } label: {
-                                    if file.kind == .image, let picture = UIImage(data:file.data) {
-                                        Image(uiImage:picture).resizable().scaledToFill()
-                                            .frame(width:56,height:52).clipShape(RoundedRectangle(cornerRadius:10))
-                                            .accessibilityLabel(file.name)
-                                    } else {
-                                        HStack(spacing:6) {
-                                        Image(systemName:file.kind == .image ? "photo" : file.kind == .pdf ? "doc.richtext" : "doc.text")
-                                            .foregroundStyle(mint)
-                                        VStack(alignment:.leading,spacing:2) {
-                                            Text(verbatim:file.name).font(.caption).lineLimit(1).truncationMode(.middle)
-                                            Text(ByteCountFormatter.string(fromByteCount:Int64(file.size),countStyle:.file))
-                                                .font(.caption2).foregroundStyle(.secondary)
-                                        }.frame(maxWidth:135,alignment:.leading)
+                                    Group {
+                                        if file.kind == .image, let picture = UIImage(data:file.data) {
+                                            Image(uiImage:picture).resizable().scaledToFill()
+                                                .frame(width:56,height:52).clipShape(RoundedRectangle(cornerRadius:10))
+                                                .accessibilityLabel(file.name)
+                                        } else {
+                                            HStack(spacing:6) {
+                                                Image(systemName:file.kind == .image ? "photo" : file.kind == .pdf ? "doc.richtext" : "doc.text")
+                                                    .foregroundStyle(mint)
+                                                VStack(alignment:.leading,spacing:2) {
+                                                    Text(verbatim:file.name).font(.caption).lineLimit(1).truncationMode(.middle)
+                                                    Text(ByteCountFormatter.string(fromByteCount:Int64(file.size),countStyle:.file))
+                                                        .font(.caption2).foregroundStyle(.secondary)
+                                                }.frame(maxWidth:135,alignment:.leading)
+                                            }
+                                            .frame(minHeight:44)
                                         }
                                     }
+                                    .contentShape(Rectangle())
                                 }
                                 Button { attachments.removeAll { $0.id == file.id } } label: {
-                                    Image(systemName:"xmark.circle.fill").foregroundStyle(.secondary).frame(width:30,height:36)
+                                    Image(systemName:"xmark.circle.fill")
+                                        .foregroundStyle(.secondary)
+                                        .frame(width:38,height:44)
+                                        .contentShape(Rectangle())
                                 }.accessibilityLabel("移除 " + file.name)
                             }.padding(.leading,9).padding(.trailing,3).padding(.vertical,4)
                                 .background(surface,in:RoundedRectangle(cornerRadius:10))

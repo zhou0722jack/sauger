@@ -1,4 +1,5 @@
 import SwiftUI
+import WebKit
 
 /// Persistent controller for the embedded right-hand split terminal pane.
 /// Owned by `Session` so layout changes, rotation, sidebar toggles, and repeated
@@ -19,18 +20,23 @@ final class SplitTerminalController: ObservableObject, Identifiable {
     @Published private(set) var waitingForInput = false
     @Published private(set) var stopping = false
     @Published private(set) var runningCommand = false
-    @Published var review: String?
     @Published private(set) var focusRequestID = UUID()
+    @Published private(set) var linuxSessions = [LinuxTerminal.Session]()
+    @Published private(set) var services = [URL]()
+    var linuxEnabled: Bool { Shell.linuxAvailable && workspaceMode == .project }
+    var activeLinux: Bool { sessionID.map(LinuxTerminal.isSession) == true }
+    @Published private(set) var pty: LinuxPTY?
+    private var parked = [Int: TerminalScreen]()
+    private var refreshID = UUID()
 
     private var runID = UUID()
     private var stopID = UUID()
     private var task: Task<Void, Never>?
     private var stopTask: Task<Void, Never>?
-    private var pending: CheckedContinuation<Bool, Never>?
     private var closed = false
 
     var isRunning: Bool {
-        runningCommand || sessionID != nil || stopping || review != nil
+        runningCommand || sessionID != nil || stopping
     }
 
     var canonicalRootPath: String {
@@ -71,11 +77,17 @@ final class SplitTerminalController: ObservableObject, Identifiable {
         self.workspaceMode = workspaceMode
         self.scopeTitle = scopeTitle
         self.ownerBotID = ownerBotID
-        self.shell = Shell(root: self.root, author: author, workspaceMode: workspaceMode)
+        self.shell = Shell(root: self.root, author: author, workspaceMode: workspaceMode, userTerminal: true)
         if workspaceMode == .botIsolated {
             self.transcript = "Sauger · Bot 独立工作空间终端\n输入 help 查看命令。仅限当前 Bot 的隔离安全目录，私有配置与凭据已受保护。\n"
+            if shell.restrictedLinuxAvailable {
+                self.transcript += "受限 Alpine 可用。linux uname -m 或 linux check 文件名。只读单文件，禁网，不保留环境。\n"
+            }
         } else {
             self.transcript = "Sauger · 本地终端 · \(scopeTitle)\n输入 help 查看命令。每条新命令从当前工作目录开始。\n"
+            if Shell.linuxAvailable {
+                self.transcript += "输入 linux 进入 Alpine，或用 linux 命令 单次运行。/workspace 实时读写当前项目，支持联网。软件包与本项目模型共用，请勿保存凭据。\n"
+            }
         }
     }
 
@@ -83,16 +95,75 @@ final class SplitTerminalController: ObservableObject, Identifiable {
         focusRequestID = UUID()
     }
 
+    func refreshLinux() async {
+        guard linuxEnabled, !closed else { return }
+        let current = UUID()
+        refreshID = current
+        let list = await shell.linuxSessions()
+        let urls = await Shell.linuxServiceURLs(root: root)
+        guard !closed, current == refreshID else { return }
+        if linuxSessions != list {
+            linuxSessions = list
+            parked = parked.filter { id, _ in list.contains { $0.id == id && ($0.mine || $0.parked) } }
+        }
+        if services != urls { services = urls }
+    }
+
+    func switchLinux(to id: Int?) async {
+        guard !closed, task == nil, !runningCommand, !stopping, sessionID == nil || activeLinux else { return }
+        let generation = runID
+        runningCommand = true
+        defer { if generation == runID { runningCommand = false } }
+        do {
+            if let current = pty {
+                await current.drain()
+                guard generation == runID, current === pty else { return }
+                do { try await shell.releaseLinux(current.id) }
+                catch {
+                    current.resume()
+                    current.notice = error.localizedDescription
+                    return
+                }
+                guard generation == runID else { return }
+                refreshID = UUID()
+                if !current.model { parked[current.id] = current.screen }
+                pty = nil
+                sessionID = nil
+                waitingForInput = false
+            }
+            guard !closed, let id else { await refreshLinux(); return }
+            guard let item = linuxSessions.first(where: { $0.id == id }) else { return }
+            try await shell.takeLinux(id)
+            guard generation == runID, !closed else { await shell.stopLinux(id); return }
+            attach(id, model: item.model)
+        } catch {
+            if generation == runID { appendTranscript(error.localizedDescription + "\n") }
+        }
+        await refreshLinux()
+    }
+
+    private func attach(_ id: Int, model: Bool, initial: ShellResult? = nil, singleCommand: Bool = false) {
+        let terminal = LinuxPTY(id: id, model: model, shell: shell,
+                                screen: parked.removeValue(forKey: id) ?? TerminalScreen())
+        terminal.onExit = { [weak self, weak terminal] status in
+            guard let self, let terminal, terminal === self.pty else { return }
+            self.pty = nil
+            self.sessionID = nil
+            self.waitingForInput = false
+            if singleCommand {
+                self.appendTranscript(terminal.screen.plainText + "\n")
+            }
+            self.appendTranscript("[Linux #\(id) · \(status)]\n")
+        }
+        sessionID = id
+        pty = terminal
+        if let initial { terminal.consume(initial) }
+        requestFocus()
+    }
+
     func clearTranscript() {
         guard !isRunning else { return }
         transcript = ""
-    }
-
-    func decide(_ ok: Bool) {
-        let callback = pending
-        pending = nil
-        review = nil
-        callback?.resume(returning: ok)
     }
 
     func shutdown() {
@@ -101,12 +172,13 @@ final class SplitTerminalController: ObservableObject, Identifiable {
     }
 
     func stop(silent: Bool = false, label: String = "[已停止]") {
-        let hadWork = task != nil || sessionID != nil || pending != nil
+        let hadWork = task != nil || sessionID != nil
         runID = UUID()
+        pty?.detach()
+        pty = nil
         task?.cancel()
         task = nil
         runningCommand = false
-        decide(false)
         sessionID = nil
         waitingForInput = false
         if !silent && hadWork {
@@ -128,11 +200,13 @@ final class SplitTerminalController: ObservableObject, Identifiable {
 
     func sendControl(_ raw: String, display: String) {
         guard task == nil, !stopping, sessionID != nil else { return }
-        run(override: raw, display: display, poll: false)
+        if let pty { pty.send(raw) }
+        else { run(override: raw, display: display, poll: false) }
     }
 
     func run(override: String? = nil, display: String? = nil, poll: Bool = false) {
-        guard !closed, task == nil, !stopping, sessionID != nil || override != nil || !text.isEmpty else { return }
+        guard !closed, task == nil, !runningCommand, !stopping, sessionID != nil || override != nil || !text.isEmpty else { return }
+        guard !activeLinux else { return }
         do {
             let liveFP = try BotWorkspace.directoryFingerprint(root)
             guard liveFP == directoryFingerprint else {
@@ -146,11 +220,12 @@ final class SplitTerminalController: ObservableObject, Identifiable {
 
         let line = override ?? text
         let shown = display ?? line
+        let linux = sessionID == nil && LinuxTerminal.script(line) != nil
         if !poll {
             if override == nil { text = "" }
             appendTranscript((sessionID == nil ? "$ " : "› ") + shown + "\n")
         }
-        let currentRun = UUID()
+        let currentRun = sessionID == nil ? UUID() : runID
         runID = currentRun
         let activeSession = sessionID
         runningCommand = true
@@ -165,11 +240,13 @@ final class SplitTerminalController: ObservableObject, Identifiable {
             do {
                 var result: ShellResult
                 if let id = activeSession {
-                    result = try await self.shell.poll(id, chars: poll ? "" : (line == "\u{4}" ? line : line + "\n"), wait: 800)
+                    let data = (line == "\u{4}" || line == "\u{3}") ? line : line + "\n"
+                    result = try await self.shell.poll(id, chars: poll ? "" : data, wait: 800)
                 } else {
-                    result = try await self.shell.start(line, cwd: self.root, tty: true, wait: 800) { [weak self] changes in
+                    result = try await self.shell.start(line, cwd: self.root, tty: true, wait: linux ? 100 : 800,
+                        restrictedLinux: self.workspaceMode == .botIsolated) { [weak self] _ in
                         guard let self else { return false }
-                        return await self.confirm(changes)
+                        return self.authorized(currentRun)
                     }
                 }
                 if let cmd = line.split(whereSeparator: \.isWhitespace).first,
@@ -183,10 +260,22 @@ final class SplitTerminalController: ObservableObject, Identifiable {
                 }
                 try Task.checkCancellation()
                 guard self.runID == currentRun else { return }
+                if let id = result.sessionID, LinuxTerminal.isSession(id) {
+                    self.attach(id, model: false, initial: result,
+                                singleCommand: LinuxTerminal.script(line)?.isEmpty == false)
+                    return
+                }
                 self.sessionID = result.sessionID
                 self.waitingForInput = result.sessionID != nil && result.waiting
-                self.appendChunk(result)
-                if !result.output.isEmpty && !result.output.hasSuffix("\n") { self.appendTranscript("\n") }
+                if linux && self.linuxEnabled && !result.output.isEmpty {
+                    let screen = TerminalScreen()
+                    screen.feed(result.output)
+                    self.appendTranscript(screen.plainText + "\n")
+                    if result.truncated { self.appendTranscript("[输出已截断]\n") }
+                } else {
+                    self.appendChunk(result)
+                }
+                if !linux && !result.output.isEmpty && !result.output.hasSuffix("\n") { self.appendTranscript("\n") }
                 if let code = result.exitCode, code != 0 { self.appendTranscript("[退出码 \(code)]\n") }
             } catch is CancellationError {
                 guard self.runID == currentRun else { return }
@@ -215,12 +304,13 @@ final class SplitTerminalController: ObservableObject, Identifiable {
     }
 
     @MainActor
-    private func confirm(_ changes: String) async -> Bool {
-        guard !Task.isCancelled, !closed else { return false }
-        return await withCheckedContinuation {
-            pending = $0
-            review = changes
+    private func authorized(_ run: UUID) -> Bool {
+        guard runID == run, !closed, !stopping, !Task.isCancelled else { return false }
+        guard (try? BotWorkspace.directoryFingerprint(root)) == directoryFingerprint else {
+            appendTranscript("[项目目录授权已失效，拒绝写入]\n")
+            return false
         }
+        return true
     }
 }
 
@@ -260,33 +350,6 @@ struct SplitTerminalPane: View {
         .onChange(of: controller.focusRequestID) { _, _ in
             scheduleInputFocus()
         }
-        .sheet(isPresented: Binding(
-            get: { controller.review != nil },
-            set: { if !$0 { controller.decide(false) } }
-        )) {
-            NavigationStack {
-                ScrollView {
-                    Text(controller.review ?? "")
-                        .font(.callout.monospaced())
-                        .textSelection(.enabled)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding()
-                }
-                .navigationTitle("确认本次更改？")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { controller.decide(false) }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("确认执行") { controller.decide(true) }
-                    }
-                }
-            }
-            .interactiveDismissDisabled()
-            .tint(Color(white: 0.09))
-            .preferredColorScheme(.light)
-        }
         .accessibilityIdentifier("split-terminal-pane")
     }
 
@@ -296,7 +359,7 @@ struct SplitTerminalPane: View {
                 menuButton
                 Spacer()
                 if controller.isRunning {
-                    Button { controller.stop(label: "[已中断 ^C]") } label: {
+                    Button { controller.stop() } label: {
                         Image(systemName: "stop.circle.fill")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.orange)
@@ -353,11 +416,13 @@ struct SplitTerminalPane: View {
     private var menuButton: some View {
         Menu {
             Button("聚焦命令行", systemImage: "keyboard") {
-                inputFocused = true
+                if controller.activeLinux { controller.requestFocus() }
+                else { inputFocused = true }
             }
             if controller.isRunning {
                 Button("中断当前命令 (^C)", systemImage: "stop.fill", role: .destructive) {
-                    controller.stop(label: "[已中断 ^C]")
+                    if let pty = controller.pty { pty.key(.interrupt) }
+                    else { controller.stop(label: "[已中断 ^C]") }
                 }
                 .disabled(controller.stopping)
             } else {
@@ -386,28 +451,43 @@ struct SplitTerminalPane: View {
 
     private var terminalBody: some View {
         VStack(spacing: 0) {
-            ScrollViewReader { reader in
-                ScrollView {
-                    Text(verbatim: controller.transcript)
-                        .font(.system(size: compact ? 12.5 : 13.5, design: .monospaced))
-                        .foregroundStyle(Color.primary)
-                        .textSelection(.enabled)
-                        .accessibilityIdentifier("transcript")
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, compact ? 10 : 14)
-                        .padding(.vertical, compact ? 10 : 12)
-                    Color.clear.frame(height: 1).id("terminal-end")
-                }
-                .scrollDismissesKeyboard(.interactively)
-                .onChange(of: controller.transcript) { _, _ in
-                    reader.scrollTo("terminal-end", anchor: .bottom)
-                }
-                .onChange(of: paneSize) { _, _ in
-                    reader.scrollTo("terminal-end", anchor: .bottom)
-                }
+            if let pty = controller.pty {
+                LinuxTerminalView(terminal: pty, focusRequest: controller.focusRequestID)
+            } else {
+                transcript
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if controller.linuxEnabled { LinuxTerminalBar(controller: controller) }
+            if !controller.activeLinux { lightweightControls }
+        }
+        .background(Color.white)
+    }
 
+    private var transcript: some View {
+        ScrollViewReader { reader in
+            ScrollView {
+                Text(verbatim: controller.transcript)
+                    .font(.system(size: compact ? 12.5 : 13.5, design: .monospaced))
+                    .foregroundStyle(Color.primary)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("transcript")
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, compact ? 10 : 14)
+                    .padding(.vertical, compact ? 10 : 12)
+                Color.clear.frame(height: 1).id("terminal-end")
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .onChange(of: controller.transcript) { _, _ in
+                reader.scrollTo("terminal-end", anchor: .bottom)
+            }
+            .onChange(of: paneSize) { _, _ in
+                reader.scrollTo("terminal-end", anchor: .bottom)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var lightweightControls: some View {
+        VStack(spacing: 0) {
             if !controller.isRunning {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: compact ? 5 : 7) {
@@ -521,7 +601,7 @@ struct SplitTerminalPane: View {
     private func scheduleInputFocus() {
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(80))
-            inputFocused = true
+            if !controller.activeLinux { inputFocused = true }
         }
     }
 }
@@ -531,5 +611,116 @@ private struct SplitTerminalSizeKey: PreferenceKey {
     static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
         let next = nextValue()
         if next.width > 0 && next.height > 0 { value = next }
+    }
+}
+
+struct LinuxTerminalBar: View {
+    @ObservedObject var controller: SplitTerminalController
+    @State private var preview: URL?
+    @State private var confirmReturn = false
+    @State private var returnID: Int?
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if controller.activeLinux, let id = controller.sessionID {
+                    Text("Alpine #\(id)").font(.caption.monospaced())
+                    if controller.pty?.model == true {
+                        Button("交还模型") { returnID = id; confirmReturn = true }
+                            .accessibilityIdentifier("linux-return")
+                    } else {
+                        Button("挂起会话") {
+                            Task {
+                                guard controller.sessionID == id, controller.pty?.model == false else { return }
+                                await controller.switchLinux(to: nil)
+                            }
+                        }
+                            .accessibilityIdentifier("linux-park")
+                    }
+                } else if !controller.isRunning {
+                    Button("新建 Linux", systemImage: "plus") { controller.run(override: "linux") }
+                        .accessibilityIdentifier("linux-new")
+                    ForEach(controller.linuxSessions) { item in
+                        if item.parked || item.model {
+                            Button(item.parked ? "恢复 #\(item.id)" : "接管模型 #\(item.id)") {
+                                Task { await controller.switchLinux(to: item.id) }
+                            }.accessibilityIdentifier("linux-attach-\(item.id)")
+                        }
+                    }
+                }
+                ForEach(controller.services, id: \.self) { url in
+                    Button("预览 :\(url.port ?? 0)", systemImage: "globe") { preview = url }
+                }
+            }
+            .padding(.horizontal, 10)
+            .buttonStyle(.bordered).controlSize(.small)
+        }
+        .padding(.vertical, 3)
+        .task {
+            while !Task.isCancelled {
+                await controller.refreshLinux()
+                try? await Task.sleep(for: .seconds(1))
+            }
+        }
+        .confirmationDialog("交还后，模型可继续输入并读取后续输出。请先退出含敏感信息的程序。",
+                            isPresented: $confirmReturn, titleVisibility: .visible) {
+            Button("交还模型") {
+                Task {
+                    guard controller.pty?.model == true, returnID == controller.sessionID else { return }
+                    await controller.switchLinux(to: nil)
+                }
+            }
+            Button("取消", role: .cancel) {}
+        }
+        .sheet(isPresented: Binding(get: { preview != nil }, set: { if !$0 { preview = nil } })) {
+            if let url = preview {
+                NavigationStack {
+                    LinuxLocalBrowser(url: url, root: controller.root)
+                        .navigationTitle(url.absoluteString).navigationBarTitleDisplayMode(.inline)
+                        .toolbar { Button("完成") { preview = nil } }
+                }
+            }
+        }
+        .onChange(of: controller.services) { _, urls in
+            if let preview, !urls.contains(preview) { self.preview = nil }
+        }
+    }
+}
+
+// Private local tab. Keep the public web browser's HTTPS-only policy and
+// storage separate. A printed URL alone never authorizes navigation.
+private struct LinuxLocalBrowser: UIViewRepresentable {
+    let url: URL
+    let root: URL
+
+    final class Delegate: NSObject, WKNavigationDelegate {
+        let url: URL
+        let root: URL
+        init(url: URL, root: URL) { self.url = url; self.root = root }
+
+        func webView(_ web: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {
+            guard let target = action.request.url, action.targetFrame?.isMainFrame == true,
+                  target.scheme == "http", target.host == "127.0.0.1", target.port == url.port,
+                  target.user == nil, target.password == nil, !action.shouldPerformDownload,
+                  await Shell.linuxServiceURLs(root: root).contains(url) else { return .cancel }
+            return .allow
+        }
+    }
+
+    func makeCoordinator() -> Delegate { Delegate(url: url, root: root) }
+    func makeUIView(context: Context) -> WKWebView {
+        let config = WKWebViewConfiguration()
+        config.websiteDataStore = .nonPersistent()
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        let web = WKWebView(frame: .zero, configuration: config)
+        web.navigationDelegate = context.coordinator
+        web.allowsLinkPreview = false
+        web.load(URLRequest(url: url))
+        return web
+    }
+    func updateUIView(_ web: WKWebView, context: Context) {}
+    static func dismantleUIView(_ web: WKWebView, coordinator: Delegate) {
+        web.stopLoading()
+        web.navigationDelegate = nil
     }
 }

@@ -47,9 +47,16 @@ struct ChatMarkdownView: View {
                 HStack {
                     Text(verbatim:language.isEmpty ? "代码" : language).lineLimit(1)
                     Spacer()
-                    Button("复制",systemImage:"doc.on.doc") { UIPasteboard.general.string = text }
-                        .buttonStyle(.plain).fixedSize().accessibilityLabel("复制代码")
-                }.font(.caption).foregroundStyle(muted).padding(.horizontal,12).frame(minHeight:34)
+                    Button {
+                        UIPasteboard.general.string = text
+                    } label: {
+                        Label("复制",systemImage:"doc.on.doc")
+                            .padding(.horizontal,8)
+                            .frame(minHeight:40)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain).fixedSize().accessibilityLabel("复制代码")
+                }.font(.caption).foregroundStyle(muted).padding(.leading,12).padding(.trailing,4).frame(minHeight:40)
                 Divider()
                 ScrollView(.horizontal) {
                     Text(verbatim:text).font(.system(size:13,design:.monospaced))

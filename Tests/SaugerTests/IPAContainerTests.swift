@@ -161,6 +161,75 @@ final class IPAContainerTests: XCTestCase {
         XCTAssertEqual(try registry.record(runID: run.id, workspaceRoot: a.root), build)
     }
 
+    func testVisibleCopySelectionAndAllThreeArtifactRoots() async throws {
+        let fm = FileManager.default
+        let dir = try tempRoot()
+        let docs = dir.appendingPathComponent("Documents")
+        try fm.createDirectory(at: docs, withIntermediateDirectories: true)
+        let projects = try ProjectStore(documents: docs)
+        let project = try await projects.createProject("Counter", initialCommitAuthor: nil)
+        let workspace = try Workspace(project.url)
+        let other = try await projects.createProject("CounterTwo", initialCommitAuthor: nil)
+        let otherWorkspace = try Workspace(other.url)
+        let registry = LocalRunSessionRegistry()
+        let store = IPAContainerStore(base: dir.appendingPathComponent("Support"), registry: registry)
+        var paths = Set<String>()
+        var copies: [IPAContainer] = []
+        for prefix in ["IPA/", "Builds/", ""] {
+            let anchor = prefix.isEmpty ? project.url : project.containerURL
+            let bucket = prefix + "NativeBuild-" + UUID().uuidString
+            let folder = anchor.appendingPathComponent(bucket)
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            let file = try fixture(folder)
+            let path = bucket + "/" + file.lastPathComponent
+            paths.insert(path)
+            let bytes = try Data(contentsOf: file)
+            let digest = NativeZip.digest(bytes)
+            let run = registry.create(action: "export_unsigned_ipa", mode: .unsignedExport, stage: .completed,
+                workspaceRoot: workspace.root, projectName: "Counter", targetPath: ".", bundleID: "local.sauger.demo")
+            let record = try XCTUnwrap(registry.update(runID: run.id, workspaceRoot: workspace.root) {
+                $0.ok = true
+                $0.artifactPath = path
+                $0.artifactSHA256 = digest
+            })
+            let snapshot = try await store.snapshot(record, in: workspace)
+            XCTAssertEqual(try Data(contentsOf: snapshot.url), bytes)
+            let stored = try await store.importProjectArtifact(relativePath: path, expectedDigest: digest, in: workspace)
+            let exported = try await store.export(stored, in: workspace)
+            XCTAssertEqual(try Data(contentsOf: exported.url), bytes)
+            copies.append(stored)
+            do {
+                _ = try await store.export(stored, in: otherWorkspace)
+                XCTFail("same main directory name must not share copies")
+            } catch {}
+        }
+        let products = try await store.products(in: workspace)
+        XCTAssertEqual(Set(products.map(\.id)), paths)
+        XCTAssertEqual(Set(copies.map(\.id)).count, 3)
+        let selected = copies[1]
+        let folder = project.containerURL.appendingPathComponent("IPA/\(selected.id.uuidString)")
+        let metadata = folder.appendingPathComponent("record.json")
+        let original = try Data(contentsOf: metadata)
+        try JSONEncoder().encode(copies[0]).write(to: metadata, options: .atomic)
+        do {
+            _ = try await store.export(selected, in: workspace)
+            XCTFail("must not use a replaced selection even for identical IPA bytes")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("副本已变化")) }
+        try original.write(to: metadata, options: .atomic)
+        let relocated = dir.appendingPathComponent("unrelated-record")
+        try fm.moveItem(at: metadata, to: relocated)
+        try fm.createSymbolicLink(at: metadata, withDestinationURL: relocated)
+        let remaining = try await store.list(in: workspace)
+        XCTAssertFalse(remaining.contains { $0.id == selected.id })
+        do {
+            _ = try await store.export(selected, in: workspace)
+            XCTFail("linked metadata")
+        } catch {}
+        try await store.verify(copies[0], in: workspace)
+        try await store.verify(copies[2], in: workspace)
+        XCTAssertEqual(try Data(contentsOf: relocated), original)
+    }
+
     func testUntrustedPathsAndFailedImportLeaveNoCopy() async throws {
         let dir = try tempRoot()
         let project = dir.appendingPathComponent("Project")

@@ -81,6 +81,7 @@ struct ChatActionPalette: View {
     let select: (ChatPaletteAction, URL?) -> Void
 
     @State private var query = ""
+    @State private var didTrigger = false
 
     private var trimmedQuery: String {
         query.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -109,6 +110,7 @@ struct ChatActionPalette: View {
         .fixedSize(horizontal: false, vertical: true)
         .preferredColorScheme(.light)
         .buttonStyle(.plain)
+        .onAppear { didTrigger = false }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("chat-action-palette")
     }
@@ -136,15 +138,17 @@ struct ChatActionPalette: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 15))
                         .foregroundStyle(muted.opacity(0.72))
-                        .frame(width: 24, height: 24)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .accessibilityLabel("清除搜索")
                 .accessibilityIdentifier("palette-search-clear")
             }
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 12)
-        .frame(minHeight: 46)
+        .padding(.leading, 16)
+        .padding(.trailing, query.isEmpty ? 16 : 6)
+        .padding(.vertical, 2)
+        .frame(minHeight: 48)
     }
 
     private var divider: some View {
@@ -155,14 +159,14 @@ struct ChatActionPalette: View {
     }
 
     private var shortcutRow: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             ForEach(ChatPaletteAction.allCases) { action in
                 let enabled = isEnabled(action)
                 Button {
                     trigger(action)
                 } label: {
                     icon(for: action, size: 18)
-                        .frame(width: 38, height: 36)
+                        .frame(width: 44, height: 44)
                         .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                 }
                 .buttonStyle(PaletteHighlightButtonStyle(cornerRadius: 8))
@@ -174,7 +178,7 @@ struct ChatActionPalette: View {
             Spacer(minLength: 0)
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 5)
+        .padding(.vertical, 3)
     }
 
     private var actionList: some View {
@@ -244,7 +248,8 @@ struct ChatActionPalette: View {
     }
 
     private func trigger(_ action: ChatPaletteAction) {
-        guard isEnabled(action) else { return }
+        guard !didTrigger, isEnabled(action) else { return }
+        didTrigger = true
         select(action, action == .browser ? parsedURL : nil)
     }
 

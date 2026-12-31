@@ -7,6 +7,7 @@
  */
 
 #import "SGUtils.h"
+#import "LCBootstrap.h"
 #include "litehook.h"
 
 #include <dlfcn.h>
@@ -172,8 +173,8 @@ SGGuestMainFn SGGetMachOEntryPointOfHeader(void *handle)
         header = (const struct mach_header_64 *)getDlopenHeader(handle);
     }
 
-    if (!header && sgAppMainImageIndex > 0 && sgAppMainImageIndex < _dyld_image_count()) {
-        header = (const struct mach_header_64 *)_dyld_get_image_header(sgAppMainImageIndex);
+    if (!header) {
+        header = (const struct mach_header_64 *)SGGetGuestAppHeader();
     }
 
     if (header && header->magic == MH_MAGIC_64) {

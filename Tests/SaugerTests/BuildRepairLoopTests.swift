@@ -104,8 +104,7 @@ final class BuildRepairLoopTests: XCTestCase {
         let history = try await agent.turn("repair",tools:tools)
         XCTAssertEqual(history.reply,"repaired")
         XCTAssertEqual(remote.pushes,1)
-        XCTAssertEqual(remote.approvals.count,5)
-        XCTAssertTrue(remote.approvals.contains { $0.contains("推送") })
+        XCTAssertTrue(remote.approvals.isEmpty)
         XCTAssertEqual(try ws.read("demo.js"),"console.log(42)\n")
         try TaskRecovery.validate(history)
     }

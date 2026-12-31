@@ -620,7 +620,8 @@ enum ProjectChatBatch {
                 title: item.title,
                 detail: detail,
                 needsText: item.needsText,
-                options: item.options
+                options: item.options,
+                acceptsTurnGrant: item.acceptsTurnGrant
             )
             let response = await parentReview(attributed)
             guard !Task.isCancelled else { return nil }

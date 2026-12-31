@@ -8,6 +8,10 @@ struct LoopbackIdentity: Codable, Sendable {
     let root: Data
     let leaf: Data
     let expires: Date
+    // Old CA private keys were deliberately discarded. A legacy IP-only
+    // certificate cannot be reissued in place without creating a new root.
+    let hostNames: [String]?
+    var needsRenewal: Bool { hostNames != InstallHost.names || expires <= Date() }
     private static let label = "Sauger.LocalInstall.v1"
     private static let tag = Data(label.utf8)
     private static let lock = NSRecursiveLock()
@@ -92,7 +96,8 @@ struct LoopbackIdentity: Codable, Sendable {
                   SecCertificateCreateWithData(nil, certs.root as CFData) != nil else {
                 throw Failure("系统无法解析生成的本机证书。")
             }
-            let config = Self(name: String(name), root: certs.root, leaf: certs.server, expires: now.addingTimeInterval(30 * 86400))
+            let config = Self(name: String(name), root: certs.root, leaf: certs.server, expires: now.addingTimeInterval(30 * 86400),
+                              hostNames: InstallHost.names)
             var certificate = certQuery
             certificate[kSecValueRef as String] = leaf
             var publicInfo = metadata

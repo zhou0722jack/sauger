@@ -6,7 +6,7 @@
 
 ## 聊天控制单设备预览
 
-使用 `app_runtime` 查看当前项目的能力和入口。下面每行是一次调用，请替换示例中的入口、会话和控件标识。工具会在操作面板、预览、签名或项目副本前请求授权。当前前台项目与工作区必须匹配。隔离 Bot、只读工具、其他工作树或已经替换的目录不能接管会话。
+使用 `app_runtime` 查看当前项目的能力和入口。下面每行是一次调用，请替换示例中的入口、会话和控件标识。工具在[会话授权范围](turn-authorization.md)内直接操作，签名需先完成项目配置。当前前台项目与工作区必须匹配。隔离 Bot、只读工具、其他工作树或已经替换的目录不能接管会话。
 
 ~~~jsonl
 {"action":"capabilities","path":"."}
@@ -34,7 +34,7 @@
 
 `signing_config` 请求打开项目签名设置。`signing_check` 预检，`native_compile` 编译，`export_unsigned_ipa` 或 `export_signed_ipa` 导出，`verify_signed_ipa` 按产物相对路径独立验签。用导出记录的 `run_id` 请求 `save_request`、`share_request` 或 `install_request`。安装需要已验签的开发签名包和[本机 HTTPS 首次设置](local-install.md)。
 
-`import_request` 请求系统选择器，`ipa_manage` 打开[项目副本](ipa-containers.md)。授权 `ipa_list` 后，可用本次列出的 `ipa_id` 请求 `ipa_run_request`，由用户在设备确认。`requested` 只表示请求面板，不能据此判断已导入、保存、分享、安装或启动。原生容器运行不会安装到桌面。
+`import_request` 请求系统选择器，`ipa_manage` 打开[项目副本](ipa-containers.md)。导入只保存副本。用本轮 `ipa_list` 列出的 `ipa_id` 请求 `ipa_run_request`，核对返回的运行阶段和 `run_id`。`requested` 只表示请求面板，不能据此判断已导入、保存、分享、安装或启动。原生容器运行不会安装到桌面。
 
 ## 调用 native_build
 

@@ -102,17 +102,63 @@ actor Shell {
     let author: GitAuthor
     let workspaceMode: Workspace.Mode
     private let project: URL?
+    private let linuxOwner = UUID()
+    private let authorizedDirectory: String?
+    private let userTerminal: Bool
+    nonisolated let restrictedLinuxAvailable: Bool
+    private var linuxGeneration = 0
 
     init(root: URL? = nil, author: GitAuthor = GitAuthor(), enabled: Bool = true,
-         workspaceMode: Workspace.Mode = .project) {
+         workspaceMode: Workspace.Mode = .project, userTerminal: Bool = false,
+         workerCopy: ParallelWorkspace? = nil) {
         self.project = root
         self.author = author
         self.enabled = enabled
         self.workspaceMode = workspaceMode
+        self.userTerminal = userTerminal
+        self.authorizedDirectory = root.flatMap { try? BotWorkspace.directoryFingerprint($0) }
+        self.restrictedLinuxAvailable = enabled && Self.linuxAvailable &&
+            RestrictedLinux.isAuthorized(root: root, mode: workspaceMode, copy: workerCopy)
+    }
+
+    static var linuxAvailable: Bool { LinuxTerminal.available }
+
+    static func linuxServiceURLs(root: URL) async -> [URL] {
+        await LinuxTerminal.shared.services(root: root)
+    }
+
+    func linuxSessions() async -> [LinuxTerminal.Session] {
+        guard userTerminal, enabled, !restrictedLinuxAvailable, workspaceMode == .project, let project,
+              let authorizedDirectory, (try? BotWorkspace.directoryFingerprint(project)) == authorizedDirectory else { return [] }
+        return await LinuxTerminal.shared.list(root: project, owner: linuxOwner)
+    }
+
+    func takeLinux(_ id: Int) async throws {
+        guard userTerminal, enabled, !restrictedLinuxAvailable, workspaceMode == .project, let project,
+              let authorizedDirectory, try BotWorkspace.directoryFingerprint(project) == authorizedDirectory
+        else { throw Failure("无接管权限") }
+        try await LinuxTerminal.shared.take(id, root: project, owner: linuxOwner)
+    }
+
+    func releaseLinux(_ id: Int) async throws {
+        guard userTerminal else { throw Failure("无释放权限") }
+        try await LinuxTerminal.shared.release(id, owner: linuxOwner)
+    }
+
+    func stopLinux(_ id: Int) async {
+        await LinuxTerminal.shared.stop(owner: linuxOwner, id: id)
+    }
+
+    func resizeLinux(_ id: Int, columns: Int, rows: Int) async throws {
+        try await LinuxTerminal.shared.resize(id, owner: linuxOwner, columns: columns, rows: rows)
+    }
+
+    func writeLinux(_ id: Int, chars: String) async throws {
+        try await LinuxTerminal.shared.write(id, owner: linuxOwner, chars: chars)
     }
 
     func start(_ command: String, cwd: URL, tty: Bool = false, wait: Int = 1000,
-               stdin: String? = nil, liveRoot: URL? = nil,
+               stdin: String? = nil, liveRoot: URL? = nil, allowLinux: Bool = true, restrictedLinux: Bool = false,
                confirm: ((String) async -> Bool)? = nil) async throws -> ShellResult {
         try Task.checkCancellation()
         guard enabled else { throw Failure("未启用本地命令") }
@@ -123,6 +169,35 @@ actor Shell {
         let relative = components.dropFirst(workspace.root.pathComponents.count).joined(separator:"/")
         var state = CommandState(workspace:workspace,folder:relative.isEmpty ? "." : relative,author:author)
         try state.requireDirectory(state.folder)
+        if let script = LinuxTerminal.script(command) {
+            if restrictedLinux {
+                guard restrictedLinuxAvailable, liveRoot == nil, stdin == nil,
+                      let authorizedDirectory, let project,
+                      try BotWorkspace.directoryFingerprint(project) == authorizedDirectory else {
+                    throw Failure("当前目录未授权受限 Linux")
+                }
+                let request = try RestrictedLinux(command, workspace: workspace, folder: state.folder)
+                return try await LinuxTerminal.shared.runRestricted(request, owner: linuxOwner)
+            }
+            guard allowLinux, workspaceMode == .project, project != nil, liveRoot == nil,
+                  !restrictedLinuxAvailable, !workspace.root.pathComponents.contains("BotWorkspaces"),
+                  !workspace.root.pathComponents.contains("SaugerWorkerCopies-v1") else {
+                throw Failure("此工作空间未授权 Linux，仍可使用轻量命令")
+            }
+            guard Self.linuxAvailable else { throw Failure("此构建未包含 iSH 和 Alpine，请使用轻量命令") }
+            guard let authorizedDirectory, let project,
+                  try BotWorkspace.directoryFingerprint(project) == authorizedDirectory else {
+                throw Failure("授权目录已变化，无法启动 Linux")
+            }
+            let generation = linuxGeneration
+            let id = try await LinuxTerminal.shared.start(root: workspace.root, cwd: cwd,
+                script: script, owner: linuxOwner, user: userTerminal)
+            guard generation == linuxGeneration else {
+                await stopLinux(id)
+                throw CancellationError()
+            }
+            return try await poll(id, chars: stdin ?? "", wait: wait)
+        }
         let plan: CommandLine
         do { plan = try CommandLine(command) }
         catch { return ShellResult(sessionID:nil,exitCode:2,output:error.localizedDescription+"\n",truncated:false) }
@@ -203,6 +278,9 @@ actor Shell {
     }
 
     func poll(_ id: Int, chars: String, wait: Int) async throws -> ShellResult {
+        if LinuxTerminal.isSession(id) {
+            return try await LinuxTerminal.shared.poll(id, owner: linuxOwner, chars: chars, wait: wait)
+        }
         guard let job = jobs[id] else { throw Failure("会话已结束") }
         do {
             try Task.checkCancellation()
@@ -238,6 +316,8 @@ actor Shell {
     }
 
     func stopAll() async {
+        linuxGeneration += 1
+        await LinuxTerminal.shared.stop(owner: linuxOwner, id: nil)
         let pending = jobs
         jobs.removeAll()
         for job in pending.values {
@@ -246,5 +326,10 @@ actor Shell {
             await job.io.finish(130)
         }
         for job in pending.values { await job.task.value }
+    }
+
+    deinit {
+        let owner = linuxOwner
+        Task { await LinuxTerminal.shared.stop(owner: owner, id: nil) }
     }
 }

@@ -1,7 +1,7 @@
 import Foundation
 
-/// Each operation goes through the interactive review callback, independent of
-/// full access. The caller cannot supply a token, force flag or push URL.
+/// Each operation checks the live host grant before accessing credentials.
+/// The caller cannot supply a token, force flag or push URL.
 enum GitHubTools {
     static func specs() -> [Object] {
         [

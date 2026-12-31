@@ -257,6 +257,50 @@ final class ProjectSigningStore: @unchecked Sendable {
         try data.write(to: try configFile(), options: .atomic)
     }
 
+    // Migration must distinguish an absent preference from an unreadable store.
+    // Preserve the original legacy key and do not undo a later user edit.
+    struct Migration: Codable {
+        let config: ProjectSigningConfig
+        let needsCopy: Bool
+    }
+
+    func migrationSnapshot(for root: URL) throws -> Migration? {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        let all = try migrationConfigs()
+        let key = ProjectLayout.stableSigningKey(for: root)
+        if let current = all[key] { return Migration(config: current, needsCopy: false) }
+        guard let legacy = all[root.path] else { return nil }
+        return Migration(config: rekeyed(legacy, to: key), needsCopy: true)
+    }
+
+    func applyMigration(_ change: Migration, restoring: Bool) throws {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        var all = try migrationConfigs()
+        let key = change.config.projectKey
+        let target = restoring && change.needsCopy ? nil : change.config
+        if all[key] == target { return }
+        guard change.needsCopy, all[key] == (restoring ? change.config : nil) else {
+            throw Failure("项目签名设置已被其他操作更改")
+        }
+        all[key] = target
+        try JSONEncoder().encode(all).write(to: configFile(), options: .atomic)
+        guard try migrationConfigs()[key] == target else { throw Failure("签名配置写入校验失败") }
+    }
+
+    private func migrationConfigs() throws -> [String: ProjectSigningConfig] {
+        let file = try configFile()
+        guard ProjectLayout.isDirectory(file.deletingLastPathComponent()) else {
+            throw Failure("签名存储目录无效")
+        }
+        guard ProjectLayout.entryExists(file) else { return [:] }
+        guard ProjectLayout.isRegularSingleLinkFile(file, maxBytes: 64 << 20) else {
+            throw Failure("签名配置文件不可用")
+        }
+        return try JSONDecoder().decode([String: ProjectSigningConfig].self, from: Data(contentsOf: file))
+    }
+
     private func loadAllLocked() -> [String: ProjectSigningConfig] {
         guard let file = try? configFile(),
               fm.fileExists(atPath: file.path),

@@ -106,14 +106,14 @@ def snapshot(stage, head_only, native=False, live_process=False):
     paths = ["App", "Sources/DeviceShell", "Sources/SaugerCore", "Engine", "Info.plist",
              "Sauger.xcconfig", "ci/prepare-languages.py", "ci/extra-languages.py",
              "ci/frontend.py", "ci/frontend-sfc.js"]
-    if native:
-        paths.append("xtool")
+    paths.append("xtool")
     if live_process:
         paths.extend(["LICENSE", "Notices/LiveContainer", "LiveProcess", "Sources/LiveContainerBridge"])
     pattern = (r"(?:App/.+\.swift|App/NativeNode\.c|App/Assets\.xcassets/AppIcon\.appiconset/AppIcon\.png"
                r"|App/BotMascots/[A-Z][0-9]\.webp|App/BotMascots/Orca-Bot-Assets-LICENSE\.txt"
                r"|Sources/DeviceShell/.+\.(?:c|h)|Sources/SaugerCore/.+\.swift"
                r"|xtool/native/(?:NyxianBridge\.m|cmark\.txt)"
+               r"|xtool/(?:ish\.py|linux/[^/]+\.(?:c|patch))"
                r"|Engine/(?!assets/)(?:.+\.(?:go|js|mod|sum)|notices/.+\.txt)"
                r"|Info\.plist|Sauger\.xcconfig|ci/[^/]+\.(?:py|js)")
     if live_process:
@@ -180,6 +180,9 @@ def prepare(stage, sdk, lite=False):
     prep_env = dict(os.environ, SDKROOT=str(sdk))
     if lite:
         prep_env["SAUGER_LITE"] = "1"
+    else:
+        subprocess.run(["python3", "-B", "xtool/ish.py", vendor / "ish", "--cache", DOWNLOADS / "ish"],
+                       cwd=stage, env=prep_env, check=True)
     subprocess.run(["bash", "-c", script], cwd=stage, env=prep_env, check=True)
     if not lite:
         for pattern in ("*.tgz", "frontend/*.tgz"):
@@ -278,6 +281,10 @@ def generate(stage, native=False, live_process=False, selected_sdk=None, lite=Fa
     manifest = manifest.replace("@NODEMOBILE_TARGET@", node_target)
     manifest = manifest.replace("@NODEMOBILE_DEP@", "" if lite else ', "NodeMobile"')
     manifest = manifest.replace("@LITE_C@", '.define("SAUGER_LITE", to: "1"),' if lite else "")
+    manifest = manifest.replace("@ISH_C@", "" if lite else '.define("SAUGER_ISH", to: "1"),')
+    manifest = manifest.replace("@ISH_SWIFT@", "" if lite else '.define("SAUGER_ISH"),')
+    manifest = manifest.replace("@ISH_LINK@", "" if lite else
+                                f'.unsafeFlags(["-Xlinker", "{stage}/.vendor/ish/ish.a"]),')
     manifest = manifest.replace(
         "@LITE_SWIFT@",
         '.define("SAUGER_LITE"),\n                .unsafeFlags(["-Xcc", "-DSAUGER_LITE=1"]),' if lite else "",
@@ -396,6 +403,18 @@ def package(stage, cfg, report):
             exe.chmod(0o755)
     shutil.copytree(stage / ".vendor/libgit2.xcframework/Licenses", app / "Notices/libgit2")
     shutil.copytree(stage / ".vendor/engine-licenses", app / "Notices/languages")
+    if not lite:
+        ish = stage / ".vendor/ish"
+        notices = app / "Notices/iSH"
+        notices.mkdir()
+        for name in ("ish-LICENSE.md", "ish-LICENSE.IOS", "GPL-3.txt", "GPL-2.txt",
+                     "sources.txt", "alpine-packages.txt"):
+            shutil.copyfile(ish / name, notices / name)
+        for name in ("Alpine.gz", "Alpine.sha256"):
+            shutil.copyfile(ish / name, app / name)
+        report["ish"] = dict(seed=(ish / "Alpine.sha256").read_text().strip(),
+                             sources=sha((ish / "sources.txt").read_bytes()),
+                             archive=sha((ish / "ish.a").read_bytes()))
     mascots_src = stage / "App/BotMascots"
     if mascots_src.is_dir():
         mascots_dst = app / "BotMascots"

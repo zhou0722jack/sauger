@@ -329,6 +329,8 @@ private final class MockGuestLaunchBackend: GuestLaunchBackend, @unchecked Senda
     var nextResult: GuestLaunchResult
     var launchShouldThrow: Error?
     var earlyExit = false
+    var bootstrapOutput: String?
+    var bootstrapCode: Int32?
     var windowSequence = [GuestWindowState]()
     private(set) var launchedRequests: [GuestLaunchRequest] = []
     private(set) var terminatedSessions: [String] = []
@@ -372,6 +374,13 @@ private final class MockGuestLaunchBackend: GuestLaunchBackend, @unchecked Senda
             return (err, res)
         }
         if let err = outcome.0 { throw err }
+        if let bootstrapOutput {
+            try Data(bootstrapOutput.utf8).write(to: URL(fileURLWithPath: request.logFilePath))
+            if let bootstrapCode {
+                simulateExit(sessionID: outcome.1.sessionID, code: bootstrapCode,
+                             reason: "LiveProcess 异常中断（可能是签名、权限或崩溃）")
+            }
+        }
         if earlyExit {
             try Data("bootstrap failure password=removed\n".utf8).write(to: URL(fileURLWithPath: request.logFilePath))
             simulateExit(sessionID: outcome.1.sessionID, code: 77, reason: "fixture exit")
@@ -451,6 +460,41 @@ final class GuestNativeRunnerTests: XCTestCase {
     }
 
     // MARK: 1. Full One-Click Closed Loop (Compile -> Package -> Import -> Real Dylib Patch + Real Resign -> Mock Launch + Log Tail + Exit & Stop)
+
+    func testExtensionEvidencePreservedAcrossSplitReadsAndRedacted() throws {
+        let dir = try makeTempDir("split-log")
+        let file = dir.appendingPathComponent("log")
+        let tailer = GuestLogTailer(fileURL: file)
+        let raw = "bootstrap /private/var/mobile/Containers/Data/Application/AA1122/Library/Application Support/Counter.app\n"
+        try Data((raw + "Authorization: Bearer abc").utf8).write(to: file)
+        let first = try XCTUnwrap(tailer.readNewText())
+        XCTAssertFalse(first.contains("AA1122"))
+        XCTAssertFalse(first.contains("abc"))
+        let handle = try FileHandle(forWritingTo: file)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("123\n[SaugerLiveProcess] dlopen(/var/mobile/secret) failed: file system sand".utf8))
+        let second = try XCTUnwrap(tailer.readNewText())
+        XCTAssertFalse(second.contains("123"))
+        XCTAssertFalse(second.contains("secret"))
+        try handle.write(contentsOf: Data("box blocked mmap()".utf8))
+        let last = try XCTUnwrap(tailer.readNewText(final: true))
+        XCTAssertTrue(last.contains("沙盒"))
+        XCTAssertEqual(tailer.loadFailure, .sandbox)
+        XCTAssertEqual(GuestDiagnostic.LoadFailure.detect("dlopen: code signature invalid"), .signature)
+        XCTAssertEqual(GuestDiagnostic.LoadFailure.detect("dlopen: image not found"), .load)
+        XCTAssertEqual(GuestDiagnostic.LoadFailure.detect("[SaugerLiveProcess] launch error: chdir(/var/mobile/foo) failed"), .dataAccess)
+        XCTAssertNil(GuestDiagnostic.LoadFailure.detect("process exited -2"))
+        XCTAssertNil(GuestDiagnostic.LoadFailure.detect("F_CHECK_LV passed"))
+        let interruption = GuestDiagnostic.failure(load: nil, fallback: "FBScene", exit: "进程提前退出（退出码 -2）：LiveProcess 异常中断（可能是签名、权限或崩溃）", workspace: nil)
+        XCTAssertTrue(interruption.contains("-2"))
+        XCTAssertFalse(interruption.contains("签名"))
+        XCTAssertFalse(interruption.contains("沙盒"))
+        let mounted = GuestLogTailer(fileURL: file)
+        mounted.didMount()
+        _ = mounted.readNewText(final: true)
+        XCTAssertNil(mounted.loadFailure)
+    }
 
     func testFullOneClickCompilePackagePatchResignLaunchLogTailAndExit() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -606,6 +650,44 @@ final class GuestNativeRunnerTests: XCTestCase {
         }
         let afterEarlyExit = await runner.activeSession
         XCTAssertNil(afterEarlyExit)
+
+        // Two independent copies with the same bundle identifier. A loader
+        // refusal wins over the subsequent interruption and any scene state.
+        let second = try await store.importPickedFile(try workspace.url(try XCTUnwrap(outcome.artifactPath)), in: workspace)
+        XCTAssertNotEqual(outcome.container.id, second.id)
+        mockBackend.earlyExit = false
+        mockBackend.window = .interactive
+        mockBackend.bootstrapOutput = "[SaugerLiveProcess] dlopen(/private/var/mobile/App/Secret UUID/DemoApp) failed: file system sandbox blocked mmap()"
+        for (index, selected) in [outcome.container,second].enumerated() {
+            mockBackend.bootstrapCode = index == 0 ? -2 : nil
+            do {
+                _ = try await runner.launchContainer(selected, in: workspace, now: now)
+                XCTFail("rejected executable must not be reported as running")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("扩展加载拒绝"), error.localizedDescription)
+                XCTAssertFalse(error.localizedDescription.contains("可能是签名"))
+                if index == 0 { XCTAssertTrue(error.localizedDescription.contains("-2")) }
+                XCTAssertFalse(error.localizedDescription.contains("Secret UUID"))
+            }
+            let request = try XCTUnwrap(mockBackend.launchedRequests.last)
+            XCTAssertTrue(request.bundlePath.contains(selected.id.uuidString))
+            XCTAssertFalse(events.joinedLogs.contains("Secret UUID"))
+            let active = await runner.activeSession
+            XCTAssertNil(active)
+        }
+
+        // A stale or modified runtime must not inherit the old successful check.
+        let stale = try await store.preparedRuntime(for: outcome.container, in: workspace, certificateFingerprint: "different")
+        XCTAssertNil(stale)
+        let stateFile = outcome.prepared.dataRootURL.appendingPathComponent("Documents/user-data")
+        try Data("retained".utf8).write(to: stateFile)
+        try Data(repeating: 0, count: 1024).write(to: outcome.prepared.executableURL)
+        mockBackend.bootstrapOutput = nil
+        let refreshed = try await runner.launchContainer(outcome.container, in: workspace, now: now)
+        XCTAssertNotNil(refreshed.prepared.patchReport)
+        XCTAssertEqual(try Data(contentsOf: stateFile), Data("retained".utf8))
+        XCTAssertTrue(events.joinedLogs.contains("缓存失效"))
+        await runner.stopActiveSession()
     }
 
     // MARK: 2. Prerequisite & Failure Blocking (Never Falsely Report launched_native_binary = true)
@@ -752,6 +834,20 @@ final class GuestNativeRunnerTests: XCTestCase {
         XCTAssertFalse(noSceneRec.launchedNativeBinary)
         XCTAssertEqual(noSceneRec.toObject()["launched_native_binary"] as? Bool, false)
         XCTAssertTrue(noSceneBackend.terminatedSessions.contains("sess-unactivated"), "Unactivated session must be terminated cleanly")
+        noSceneBackend.bootstrapOutput = "[SaugerLiveProcess] dlopen(/private/var/mobile/Hidden) failed: file system sandbox blocked mmap()"
+        noSceneBackend.bootstrapCode = -2
+        let denied = try await noSceneService.runLocalNativePipeline(
+            workspace: workspace, path: ".", compileStage: "live_process", sdk: "iphoneos", now: now)
+        let status = try registry.record(runID: denied.id, workspaceRoot: workspace.root)
+        XCTAssertFalse(status.launchedNativeBinary)
+        XCTAssertFalse(status.sceneActivated)
+        XCTAssertEqual(status.stage, .failed)
+        XCTAssertTrue(status.error?.contains("扩展加载拒绝") == true)
+        XCTAssertTrue(status.error?.contains("-2") == true)
+        XCTAssertTrue(status.logs.contains("沙盒"))
+        XCTAssertFalse(status.logs.contains("Hidden"))
+        XCTAssertFalse(status.logs.contains("可能是签名"))
+        XCTAssertFalse(status.logs.contains("窗口未挂载"))
     }
 
     // MARK: 3. Security Boundary: app_runtime Can ONLY Run Workspace-Built Source, NEVER Picker-Imported External IPAs

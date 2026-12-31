@@ -26,7 +26,13 @@ enum Tools {
                               "required":args.keys.filter { !optional.contains($0) }.sorted()] as Object]
     }
 
-    static func specs(customPatch: Bool, shellEnabled: Bool = true) -> [Object] {
+    static let linuxGuide = "Prefix a command with linux to run it via guest ash -c, or use linux alone for an interactive ash PTY. /workspace mounts the authorized project with live writes. Packages installed with apk add persist. Use local development services only within the user's scope. Keep Git operations in the lightweight shell. Never access credentials."
+
+    static let restrictedLinuxGuide = "Restricted Linux only: linux uname -m, linux check FILE (ash -n), linux wc -l FILE, linux test -s FILE, linux sha256sum FILE. Use one relative text file. No workspace mount, writes, pipes, PTY or network."
+
+    static func specs(customPatch: Bool, shellEnabled: Bool = true, linuxEnabled: Bool = false,
+                      restrictedLinux: Bool = false) -> [Object] {
+        let guest = restrictedLinux ? restrictedLinuxGuide : (linuxEnabled ? linuxGuide : "")
         let patch = "Edit UTF-8 files relative to project. Use *** Begin Patch, *** Add File: path (+ lines), *** Delete File: path, or *** Update File: path with optional *** Move to: path and @@ hunks (space context, - old, + new), then *** End Patch. Each directive on its own line."
         var specs: [Object] = [
             function("list_files", "List a project directory. Use . for root.", ["path":"string"]),
@@ -35,10 +41,10 @@ enum Tools {
             function("view_image","Inspect a local PNG or JPEG.",["path":"string"]),
             customPatch ? ["type":"custom","name":"apply_patch","description":patch,"format":["type":"text"]] :
                 function("apply_patch",patch,["patch":"string"]),
-            function("exec_command","Use Sauger in-app commands. run file.py|.js|.cjs|.go|.rs|.swift|.m|.mm, run main.c lib.c, run main.cpp (up to eight same-language sources), python -c, js -e, python -m unittest discover, node (QuickJS CommonJS subset). make, cmake, ctest for local C/C++ targets. go run ., cargo run, swift run for supported local manifests. sh and bash are subsets. Supports pwd cd ls cat find grep sed awk echo printf read head tail wc sort uniq mkdir touch cp mv rm git help, globbing, pipes, && || ; < > >>. Static public URLs only for restricted curl; pip and npm resolve compatible pure packages, including pip install -r requirements.txt and npm install from package.json. No native child process, system SDK or PTY. Programs see project text snapshots; successful UTF-8 writes are applied automatically. Poll session_id via write_stdin until exit_code; supply a line for waiting_for_input, or Ctrl-D for EOF. Prefer yield_time_ms=30000. Never claim tests passed without a final result.",
+            function("exec_command","Sauger lightweight shell (default, no native child process, system SDK or PTY). run file.py|.js|.cjs|.go|.rs|.swift|.m|.mm, run main.c lib.c, run main.cpp (up to eight same-language sources), python -c, js -e, python -m unittest discover, node (QuickJS CommonJS subset). make, cmake, ctest for local C/C++ targets. go run ., cargo run, swift run for supported local manifests. sh and bash are subsets. Supports pwd cd ls cat find grep sed awk echo printf read head tail wc sort uniq mkdir touch cp mv rm git help, globbing, pipes, && || ; < > >>. Static public URLs only for restricted curl; pip and npm resolve compatible pure packages, including pip install -r requirements.txt and npm install from package.json. Programs see project text snapshots; successful UTF-8 writes are applied automatically. \(guest) Poll session_id via write_stdin until exit_code; supply a line for waiting_for_input, or Ctrl-D for EOF. Prefer yield_time_ms=30000. Never claim tests passed without a final result.",
                      ["cmd":"string","workdir":"string","yield_time_ms":"integer","tty":"boolean","max_output_tokens":"integer"],
                      optional:["workdir","yield_time_ms","tty","max_output_tokens"]),
-            function("write_stdin","Write characters to a running session. Empty chars polls output.",
+            function("write_stdin","Write to your own running session. Empty chars polls output. Check exit_code." + (linuxEnabled ? " Linux PTY input is sent as typed; include newline for a command. Stop using a session after user takeover." : ""),
                      ["session_id":"integer","chars":"string","yield_time_ms":"integer","max_output_tokens":"integer"],
                      optional:["chars","yield_time_ms","max_output_tokens"]),
             function("update_plan","Update task steps. At most one in_progress.",["plan":"plan","explanation":"string"],optional:["explanation"]),
@@ -81,12 +87,44 @@ enum Tools {
     }
 }
 
+/// The tool never selects a third-party manifest service. External HTTPS
+/// identities always go through the system picker and password field.
+enum IPAInstallAuthorization: Equatable {
+    case submit, selectIdentity, requireUserSelection
+
+    static func next(mode: InstallMode, externalIdentity: Bool, userInitiated: Bool) -> Self {
+        switch mode {
+        case .oneTap: return userInitiated ? .submit : .requireUserSelection
+        case .local: return externalIdentity ? .selectIdentity : .submit
+        }
+    }
+}
+
+/// Owned by one mounted simulator and limited to the turn that listed the copies.
+struct IPAListGrant {
+    let turn: UUID
+    let digests: [UUID: String]
+
+    func matches(turn: UUID, id: UUID, digest: String) -> Bool {
+        self.turn == turn && digests[id] == digest
+    }
+}
+
 struct Review: Identifiable {
     let id = UUID()
     let title: String
     let detail: String
     var needsText = false
     var options: [String] = []
+    var acceptsTurnGrant = true
+
+    // Compatibility with hosts that report a denial as text instead of nil.
+    // Never apply this to question answers, where "no" is meaningful data.
+    static func permitsOperation(_ response: String?) -> Bool {
+        guard let response else { return false }
+        let decision = response.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return !["拒绝", "取消", "deny", "reject", "no", "cancel"].contains(decision)
+    }
 }
 
 enum Activity {
@@ -153,11 +191,46 @@ struct LocalTools {
     var localMCPExecutor: LocalMCPExecutor = DefaultLocalMCPExecutor()
     static let workerTools: Set<String> = ["list_files","read_file","search_text","curr_time","read_skill","read_agents","list_skills"]
 
+    var linuxEnabled: Bool {
+        shell.enabled && workspace.mode == .project && !isolated && !readOnly &&
+        workerContext == nil && workerID == nil && features?.botRuntime?.policy.canWrite != false &&
+        Shell.linuxAvailable
+    }
+
+    var restrictedLinux: Bool {
+        shell.restrictedLinuxAvailable && !readOnly &&
+        (isolated || (workspace.mode == .botIsolated && features?.botRuntime?.policy.canWrite == true))
+    }
+
+    func validateAccess() async throws {
+        try Task.checkCancellation()
+        if let validateTarget { try await validateTarget() }
+        try features?.botRuntime?.validate()
+        try Task.checkCancellation()
+    }
+
+    /// Evaluate the host grant at the point of use, including callbacks from
+    /// an already running command. A prompt or tool argument cannot set it.
+    func hasAutomaticAccess() async -> Bool {
+        guard !readOnly, features?.botRuntime?.policy.autoApprove != false,
+              await fullAccess() else { return false }
+        return (try? await validateAccess()) != nil
+    }
+
+    /// Older tool APIs use nil for denial and a non-nil value for permission.
+    /// Only actual questions receive answer text. Never synthesize a UI choice.
+    func operationReview(_ item: Review) async -> String? {
+        guard (try? await validateAccess()) != nil else { return nil }
+        if !item.needsText, item.acceptsTurnGrant, await hasAutomaticAccess() { return "" }
+        guard (try? await validateAccess()) != nil else { return nil }
+        let answer = await review(item)
+        guard (try? await validateAccess()) != nil else { return nil }
+        if !item.needsText, !Review.permitsOperation(answer) { return nil }
+        return answer
+    }
+
     private func approve(_ title: String, _ detail: String) async -> Bool {
-        guard !Task.isCancelled else { return false }
-        if await fullAccess() { return !Task.isCancelled }
-        guard !Task.isCancelled else { return false }
-        return await review(Review(title:title,detail:detail)) != nil && !Task.isCancelled
+        await operationReview(Review(title:title,detail:detail)) != nil
     }
 
     private func ask(_ title: String, _ detail: String) async throws {
@@ -168,31 +241,10 @@ struct LocalTools {
         }
     }
 
-    /// Always presents an explicit interactive user approval prompt (never auto-bypassed
-    /// by `fullAccess` or `needsText == false`) for sensitive signing, deployment, or stop actions.
-    private func requireExplicitUserApproval(_ title: String, _ detail: String) async throws {
-        try Task.checkCancellation()
-        let request = Review(
-            title: title,
-            detail: detail,
-            needsText: true,
-            options: ["允许本次操作", "拒绝"]
-        )
-        guard let answer = await review(request) else {
-            throw Failure("用户未授权本次敏感操作，已中止且未执行。")
-        }
-        try Task.checkCancellation()
-        let trimmed = answer.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if trimmed.isEmpty || ["拒绝", "取消", "deny", "reject", "no", "cancel"].contains(trimmed) {
-            throw Failure("用户拒绝了本次敏感操作，请勿重试。")
-        }
-    }
-
     func run(_ name: String, _ args: Object, callID: String = "") async throws -> Any {
-        if let validateTarget { try await validateTarget() }
+        try await validateAccess()
         if let workerContext,let result = try await workerContext.run(name,args) { return result }
         if let runtime = features?.botRuntime {
-            try runtime.validate()
             guard runtime.permits(name) else { throw Failure("此 Bot 没有操作权限") }
             if name.hasPrefix("github_") || name.hasPrefix("actions_") || name.hasPrefix("mcp_") ||
                 name == "web_search" || name == "read_webpage" || name.hasPrefix("browser_") {
@@ -257,13 +309,12 @@ struct LocalTools {
             try Tools.validate(args,against:NativeBuild.spec)
             let nbAction = str("action")
             let nbSigning = (args["signing"] as? String ?? "unsigned").trimmingCharacters(in: .whitespacesAndNewlines)
-            let projectKey = workspace.root.standardizedFileURL.resolvingSymlinksInPath().path
-            let needsExplicitSigningApproval = nbAction == "package" && (
+            let usesSigning = nbAction == "package" && (
                 nbSigning == "signed" ||
-                (nbSigning == "auto" && ProjectSigningStore.shared.load(projectKey: projectKey).autoSignEnabled)
+                (nbSigning == "auto" && ProjectSigningStore.shared.load(workspaceRoot: workspace.root).autoSignEnabled)
             )
-            if needsExplicitSigningApproval {
-                try await requireExplicitUserApproval(
+            if usesSigning {
+                try await ask(
                     "授权：本机开发签名并导出 IPA · " + (args["path"] as? String ?? "."),
                     "使用本机钥匙串已授权签名身份与项目所选 .mobileprovision 对 Sauger 构建产出的开发包执行标准开发签名与独立验签。不导出私钥、不上传源码、不启动产物。"
                 )
@@ -277,14 +328,17 @@ struct LocalTools {
                 args,
                 workspace: workspace,
                 shellEnabled: shell.enabled,
-                approve: { title, detail in try await self.requireExplicitUserApproval(title, detail) }
+                approve: ask
             )
         case "exec_command":
             if isolated { try Self.checkIsolatedCommand(str("cmd")) }
             let relative = args["workdir"] as? String ?? "."
             let cwd = try workspace.url(relative)
-            try await ask("运行内置命令 · \(relative)",str("cmd") + "\n\n程序可读当前目录文本，文件和 Git 操作可能修改项目。curl 和安装依赖会联网，工具输出将发往中转站。")
-            let result = try await shell.start(str("cmd"),cwd:cwd,tty:args["tty"] as? Bool ?? false,wait:wait) { diff in
+            let linux = linuxEnabled
+            let scope = linux ? "Linux 可实时读写当前项目，安装的软件包会保留，可运行本机开发服务。" : ""
+            try await ask("运行命令 · \(relative)",str("cmd") + "\n\n文件和 Git 操作可能修改项目。\(scope)联网命令会访问网络，工具输出将发往中转站。")
+            let result = try await shell.start(str("cmd"),cwd:cwd,tty:args["tty"] as? Bool ?? false,wait:wait,
+                                               allowLinux:linux,restrictedLinux:restrictedLinux) { diff in
                 await approve(diff.hasPrefix("程序写入") ? "将程序输出写入项目？" :
                               diff.hasPrefix("本地 Git 操作") ? "确认本地 Git 操作" : "确认提交全部已暂存更改",diff)
             }
@@ -318,7 +372,9 @@ struct LocalTools {
                     ($0["label"] ?? "") + "  " + ($0["description"] ?? "")
                 }.joined(separator:"\n")
                 let request = Review(title:header,detail:detail,needsText:true,options:options.compactMap { $0["label"] })
-                guard let response = await review(request) else { throw Failure("用户拒绝回答") }
+                let response = await operationReview(request)
+                try Task.checkCancellation()
+                guard let response else { throw Failure("用户拒绝回答") }
                 answers[id] = ["answers":[response]]
             }
             return try json(["answers":answers])
@@ -327,8 +383,10 @@ struct LocalTools {
             if !shell.enabled {
                 return "\(ProcessInfo.processInfo.operatingSystemVersionString) · cwd . · native tools only · no Bash or PTY"
             }
-            let mode = await fullAccess() ? "automatic tool approval" : "requires approval"
-            return "\(ProcessInfo.processInfo.operatingSystemVersionString) · Sauger in-process shell · no external programs or PTY · cwd . · \(mode)"
+            let mode = await hasAutomaticAccess() ? "authorized tools run automatically" : "restricted access"
+            let linux = restrictedLinux ? Tools.restrictedLinuxGuide :
+                (linuxEnabled ? Tools.linuxGuide : "Linux PTY unavailable in this context")
+            return "\(ProcessInfo.processInfo.operatingSystemVersionString) · Sauger lightweight shell · \(linux) · cwd . · \(mode)"
         case "curr_time": return ISO8601DateFormatter().string(from:Date())
         case "sleep":
             let ms = number("duration_ms",0)
