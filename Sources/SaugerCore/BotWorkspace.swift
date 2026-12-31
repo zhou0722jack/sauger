@@ -332,7 +332,7 @@ enum BotWorkspace {
             let url = try validatedProjectDirectory(folderID: existing.folderID, in: projectStore)
             let dirFP = try directoryFingerprint(url)
             let gitFP = try gitFingerprint(url)
-            let isLinkedFile = gitFP.hasPrefix("file:")
+            let isLinkedFile = ProjectLayout.descriptor(for: url).layout == .legacyLinkedWorktree
             let updated = try BotProjectBinding(
                 folderID: existing.folderID,
                 projectID: isLinkedFile ? existing.projectID : existing.folderID,
@@ -345,6 +345,50 @@ enum BotWorkspace {
             ).validated()
             try store.save(updated, for: bindingKey(botID))
             return updated
+        }
+    }
+
+    /// Updates pinned directory/Git fingerprints for Bots bound to a project (or its linked worktrees)
+    /// right after a verified safe legacy -> container migration. Preserves all Bot scope/chat/run bindings.
+    @discardableResult
+    static func refreshBindingsAfterMigration(
+        botIDs: [String],
+        projectStore: ProjectStore,
+        store: BotStore = .shared
+    ) throws -> Int {
+        guard !botIDs.isEmpty else { return 0 }
+        return try store.transaction {
+            var count = 0
+            for botID in botIDs {
+                guard let existing = try loadBinding(botID: botID, store: store) else { continue }
+                let url = try validatedProjectDirectory(folderID: existing.folderID, in: projectStore)
+                let dirFP = try directoryFingerprint(url)
+                let gitFP = try gitFingerprint(url)
+                let updated = try BotProjectBinding(
+                    folderID: existing.folderID,
+                    projectID: existing.projectID,
+                    isMainWorktree: existing.isMainWorktree,
+                    worktreeAdminName: existing.worktreeAdminName,
+                    branchHint: existing.branchHint,
+                    directoryFingerprint: dirFP,
+                    gitFingerprint: gitFP,
+                    boundAt: existing.boundAt
+                ).validated()
+                try store.save(updated, for: bindingKey(botID))
+                count += 1
+            }
+            return count
+        }
+    }
+
+    static func restoreBindingForMigration(
+        botID: String,
+        binding: BotProjectBinding,
+        store: BotStore = .shared
+    ) throws {
+        guard UUID(uuidString: botID) != nil else { return }
+        try store.transaction {
+            try store.save(try binding.validated(), for: bindingKey(botID))
         }
     }
 
@@ -474,17 +518,25 @@ enum BotWorkspace {
     static func validatedProjectDirectory(folderID: String, in projectStore: ProjectStore) throws -> URL {
         _ = try ProjectStore.validateNameFormat(folderID)
         let rootCanonical = projectStore.root.standardizedFileURL.resolvingSymlinksInPath()
-        let url = try projectStore.open(folderID)
-        guard !isSymbolicLink(url) else {
+        let containerCandidate = projectStore.root.appendingPathComponent(folderID, isDirectory: true)
+        guard !isSymbolicLink(containerCandidate) else {
             throw Failure("不允许绑定符号链接目录")
         }
-        let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
+        let project = try projectStore.project(named: folderID)
+        guard !isSymbolicLink(project.containerURL), !isSymbolicLink(project.url) else {
+            throw Failure("不允许绑定符号链接目录")
+        }
+        let resolved = project.url.standardizedFileURL.resolvingSymlinksInPath()
         let rootParts = rootCanonical.pathComponents
         let childParts = resolved.pathComponents
-        guard childParts.count == rootParts.count + 1,
-              childParts.starts(with: rootParts),
-              childParts.last == folderID else {
-            throw Failure("绑定目标超出项目根目录")
+        if project.layout == .containerGit {
+            guard childParts == rootParts + [folderID, ProjectLayout.containerMainName] else {
+                throw Failure("绑定目标超出项目根目录")
+            }
+        } else {
+            guard childParts == rootParts + [folderID] else {
+                throw Failure("绑定目标超出项目根目录")
+            }
         }
         return resolved
     }
@@ -605,6 +657,15 @@ enum BotWorkspace {
         let gitURL = url.appendingPathComponent(".git", isDirectory: false)
         if isSymbolicLink(gitURL) {
             throw Failure("不允许绑定包含符号链接 .git 的目录")
+        }
+        let desc = ProjectLayout.descriptor(for: url)
+        if desc.layout == .containerGit, let gitDir = desc.gitDirURL {
+            if isSymbolicLink(gitDir) {
+                throw Failure("不允许绑定包含符号链接 Git 元数据的目录")
+            }
+            let mainGitFP = try regularFileFingerprint(gitURL)
+            let gitDirFP = try directoryFingerprint(gitDir)
+            return "container:\(mainGitFP):\(gitDirFP):gitdir: ../git"
         }
         let fm = FileManager.default
         guard fm.fileExists(atPath: cleanFilePath(gitURL)) else {

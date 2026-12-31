@@ -740,25 +740,145 @@ done:
     return verdict;
 }
 
+typedef struct {
+    struct stat main_st;
+    struct stat container_st;
+    struct stat projects_root_st;
+    char main_leaf[256];
+    int is_container;
+} MainRepoInfo;
+
+static int read_small_regular_nofollow(int dir_fd, const char *filename, char *buf, size_t cap) {
+    int fd = openat(dir_fd, filename, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+        st.st_size <= 0 || (size_t)st.st_size >= cap) {
+        close(fd);
+        return -1;
+    }
+    size_t len = (size_t)st.st_size;
+    size_t got = 0;
+    while (got < len) {
+        ssize_t n = read(fd, buf + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) {
+            close(fd);
+            return -1;
+        }
+        got += (size_t)n;
+    }
+    char extra;
+    if (read(fd, &extra, 1) != 0) {
+        close(fd);
+        return -1;
+    }
+    close(fd);
+    buf[len] = 0;
+    if (memchr(buf, 0, len)) return -1;
+    return 0;
+}
+
+static int replace_regular_file_nofollow(int dir_fd, const char *filename, const char *content, size_t len) {
+    struct stat st;
+    if (fstatat(dir_fd, filename, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+        !S_ISREG(st.st_mode) || st.st_nlink != 1)
+        return -1;
+    int fd = openat(dir_fd, filename, O_WRONLY | O_TRUNC | O_NOFOLLOW);
+    if (fd < 0) return -1;
+    struct stat opened;
+    int rc = -1;
+    if (fstat(fd, &opened) == 0 && same_inode(&opened, &st) &&
+        S_ISREG(opened.st_mode) && opened.st_nlink == 1) {
+        rc = write_all(fd, content, len);
+        if (!rc) fsync(fd);
+    }
+    if (close(fd) != 0) rc = -1;
+    return rc;
+}
+
 static int open_main_repo(const char *repo_path, git_repository **out_repo,
-                          struct stat *main_st, struct stat *parent_st,
-                          char *out, size_t cap) {
+                          MainRepoInfo *info, char *out, size_t cap) {
+    memset(info, 0, sizeof(*info));
     char parent[PATH_MAX], leaf[256];
     if (split_abs_path(repo_path, parent, sizeof(parent), leaf, sizeof(leaf)) < 0)
         return fail_msg(out, cap, "项目路径无效");
-    if (lstat_no_slash(repo_path, main_st) != 0 || !S_ISDIR(main_st->st_mode))
+    if (lstat_no_slash(repo_path, &info->main_st) != 0 || !S_ISDIR(info->main_st.st_mode))
         return fail_msg(out, cap, "主项目目录不可用或为符号链接");
-    if (lstat_no_slash(parent, parent_st) != 0 || !S_ISDIR(parent_st->st_mode))
+    if (lstat_no_slash(parent, &info->container_st) != 0 || !S_ISDIR(info->container_st.st_mode))
         return fail_msg(out, cap, "项目根目录不可用或为符号链接");
 
     int repo_fd = open_dir_nofollow(repo_path);
     if (repo_fd < 0) return fail_msg(out, cap, "无法安全打开项目目录");
-    struct stat git_st, opened_st;
-    int ok = fstat(repo_fd, &opened_st) == 0 && same_inode(&opened_st, main_st) &&
-             fstatat(repo_fd, ".git", &git_st, AT_SYMLINK_NOFOLLOW) == 0 &&
-             S_ISDIR(git_st.st_mode);
+    struct stat git_st, opened_st, expected_common_st;
+    int meta_ok = 0;
+    if (fstat(repo_fd, &opened_st) == 0 && same_inode(&opened_st, &info->main_st) &&
+        fstatat(repo_fd, ".git", &git_st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (S_ISDIR(git_st.st_mode)) {
+            // Legacy layout: `<projectsRoot>/<project>/.git/`
+            if (!is_valid_project_leaf(leaf) || strlen(leaf) >= sizeof(info->main_leaf)) {
+                close(repo_fd);
+                return fail_msg(out, cap, "主项目目录名无效");
+            }
+            info->is_container = 0;
+            info->container_st = info->main_st;
+            info->projects_root_st = (struct stat){0};
+            if (lstat_no_slash(parent, &info->projects_root_st) == 0 && S_ISDIR(info->projects_root_st.st_mode)) {
+                snprintf(info->main_leaf, sizeof(info->main_leaf), "%s", leaf);
+                expected_common_st = git_st;
+                meta_ok = 1;
+            }
+        } else if (S_ISREG(git_st.st_mode) && git_st.st_nlink == 1 && !strcmp(leaf, "main")) {
+            // Container layout: `<projectsRoot>/<project>/{git/, main/}` with `main/.git` -> `gitdir: ../git`
+            char ptr_buf[4096];
+            if (read_small_regular_nofollow(repo_fd, ".git", ptr_buf, sizeof(ptr_buf)) == 0) {
+                size_t plen = strlen(ptr_buf);
+                while (plen > 0 && (ptr_buf[plen - 1] == '\n' || ptr_buf[plen - 1] == '\r'))
+                    ptr_buf[--plen] = 0;
+                if (!strcmp(ptr_buf, "gitdir: ../git") || !strcmp(ptr_buf, "gitdir: ../git/")) {
+                    char projects_root[PATH_MAX], container_leaf[256];
+                    if (split_abs_path(parent, projects_root, sizeof(projects_root),
+                                       container_leaf, sizeof(container_leaf)) == 0 &&
+                        is_valid_project_leaf(container_leaf) &&
+                        strlen(container_leaf) < sizeof(info->main_leaf) &&
+                        lstat_no_slash(projects_root, &info->projects_root_st) == 0 &&
+                        S_ISDIR(info->projects_root_st.st_mode)) {
+                        int container_fd = open_dir_nofollow(parent);
+                        if (container_fd >= 0) {
+                            struct stat c_opened, root_dotgit, c_git, c_head, c_commondir;
+                            int no_root_dotgit = (fstatat(container_fd, ".git", &root_dotgit, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT);
+                            if (fstat(container_fd, &c_opened) == 0 && same_inode(&c_opened, &info->container_st) &&
+                                no_root_dotgit &&
+                                fstatat(container_fd, "git", &c_git, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(c_git.st_mode)) {
+                                int git_fd = openat(container_fd, "git", O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+                                if (git_fd >= 0) {
+                                    struct stat g_opened;
+                                    int no_commondir = (fstatat(git_fd, "commondir", &c_commondir, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT);
+                                    if (fstat(git_fd, &g_opened) == 0 && same_inode(&g_opened, &c_git) &&
+                                        no_commondir &&
+                                        fstatat(git_fd, "HEAD", &c_head, AT_SYMLINK_NOFOLLOW) == 0 &&
+                                        S_ISREG(c_head.st_mode) && c_head.st_nlink == 1) {
+                                        info->is_container = 1;
+                                        snprintf(info->main_leaf, sizeof(info->main_leaf), "%s", container_leaf);
+                                        expected_common_st = c_git;
+                                        meta_ok = 1;
+                                    }
+                                    close(git_fd);
+                                }
+                            }
+                            close(container_fd);
+                        }
+                    }
+                }
+            }
+        }
+    }
     close(repo_fd);
-    if (!ok) return fail_msg(out, cap, "工作树操作仅支持主仓库项目（需要未链接的 .git 目录）");
+    if (!meta_ok) return fail_msg(out, cap, "工作树操作仅支持主仓库项目（需要未链接的主仓库 Git 目录）");
 
     git_repository *repo = NULL;
     int rc = git_repository_open_ext(&repo, repo_path, GIT_REPOSITORY_OPEN_NO_SEARCH, NULL);
@@ -772,9 +892,9 @@ static int open_main_repo(const char *repo_path, git_repository **out_repo,
         return fail_msg(out, cap, "当前项目是链接工作树，请在主仓库项目中管理工作树");
     }
     struct stat work_st, common_st, path_st;
-    if (lstat_no_slash(git_repository_workdir(repo), &work_st) != 0 || !same_inode(&work_st, main_st) ||
-        lstat_no_slash(git_repository_path(repo), &path_st) != 0 || !same_inode(&path_st, &git_st) ||
-        lstat_no_slash(git_repository_commondir(repo), &common_st) != 0 || !same_inode(&common_st, &git_st)) {
+    if (lstat_no_slash(git_repository_workdir(repo), &work_st) != 0 || !same_inode(&work_st, &info->main_st) ||
+        lstat_no_slash(git_repository_path(repo), &path_st) != 0 || !same_inode(&path_st, &expected_common_st) ||
+        lstat_no_slash(git_repository_commondir(repo), &common_st) != 0 || !same_inode(&common_st, &expected_common_st)) {
         git_repository_free(repo);
         return fail_msg(out, cap, "仓库目录与当前项目不一致");
     }
@@ -886,8 +1006,10 @@ static int op_base_oid(git_repository *repo, const char *base_branch, char *out,
     return 0;
 }
 
-static int op_list(git_repository *repo, const struct stat *main_st,
-                   const struct stat *main_parent_st, char *out, size_t cap) {
+static int op_list(git_repository *repo, const MainRepoInfo *info, char *out, size_t cap) {
+    const struct stat *main_st = &info->main_st;
+    const struct stat *container_st = &info->container_st;
+    const struct stat *projects_root_st = &info->projects_root_st;
     git_strarray names = {0};
     int rc = git_worktree_list(&names, repo);
     if (rc < 0) return fail_git_code(out, cap, rc, "无法读取工作树列表");
@@ -924,9 +1046,9 @@ static int op_list(git_repository *repo, const struct stat *main_st,
             split_abs_path(wt_clean_path, wt_parent, sizeof(wt_parent), wt_leaf, sizeof(wt_leaf)) == 0 &&
             is_valid_project_leaf(wt_leaf) &&
             lstat_no_slash(wt_parent, &wt_parent_st) == 0 && S_ISDIR(wt_parent_st.st_mode) &&
-            same_inode(&wt_parent_st, main_parent_st) &&
+            same_inode(&wt_parent_st, projects_root_st) &&
             lstat_no_slash(wt_clean_path, &wt_st) == 0 && S_ISDIR(wt_st.st_mode) &&
-            !same_inode(&wt_st, main_st)) {
+            !same_inode(&wt_st, main_st) && !same_inode(&wt_st, container_st)) {
             is_sibling = 1;
             snprintf(folder, sizeof(folder), "%s", wt_leaf);
 
@@ -1051,23 +1173,25 @@ static void rollback_created_detached(const char *target_parent, const char *tar
     }
 }
 
-static int op_create_detached(git_repository *repo, const struct stat *main_st,
-                              const struct stat *main_parent_st, const char *name,
-                              const char *target_parent, const char *target_leaf,
-                              const char *target_path, const char *base_sha,
-                              char *out, size_t cap) {
-    char common_clean[PATH_MAX], admin_path[PATH_MAX], target_clean[PATH_MAX];
+static int op_create_detached(git_repository *repo, const MainRepoInfo *info,
+                              const char *name, const char *target_parent,
+                              const char *target_leaf, const char *target_path,
+                              const char *base_sha, char *out, size_t cap) {
+    const struct stat *main_st = &info->main_st;
+    const struct stat *projects_root_st = &info->projects_root_st;
+    char common_clean[PATH_MAX], target_clean[PATH_MAX];
     char gitfile_body[PATH_MAX + 32], gitdir_body[PATH_MAX + 16], head_body[48];
     if (copy_no_trailing_slash(git_repository_commondir(repo), common_clean, sizeof(common_clean)) < 0 ||
         copy_no_trailing_slash(target_path, target_clean, sizeof(target_clean)) < 0)
         return fail_msg(out, cap, "工作树路径过长");
 
-    int an = snprintf(admin_path, sizeof(admin_path), "%s/worktrees/%s", common_clean, name);
-    int gn = snprintf(gitfile_body, sizeof(gitfile_body), "gitdir: %s\n", admin_path);
-    int dn = snprintf(gitdir_body, sizeof(gitdir_body), "%s/.git\n", target_clean);
+    // Relative links keep linked worktrees valid across iOS sandbox container UUID changes.
+    const char *common_sub = info->is_container ? "git" : ".git";
+    int gn = snprintf(gitfile_body, sizeof(gitfile_body), "gitdir: ../%s/%s/worktrees/%s\n",
+                      info->main_leaf, common_sub, name);
+    int dn = snprintf(gitdir_body, sizeof(gitdir_body), "../../../../%s/.git\n", target_leaf);
     int hn = snprintf(head_body, sizeof(head_body), "%s\n", base_sha);
-    if (an <= 0 || (size_t)an >= sizeof(admin_path) ||
-        gn <= 0 || (size_t)gn >= sizeof(gitfile_body) ||
+    if (gn <= 0 || (size_t)gn >= sizeof(gitfile_body) ||
         dn <= 0 || (size_t)dn >= sizeof(gitdir_body) ||
         hn <= 0 || (size_t)hn >= sizeof(head_body))
         return fail_msg(out, cap, "工作树元数据路径过长");
@@ -1081,7 +1205,7 @@ static int op_create_detached(git_repository *repo, const struct stat *main_st,
 
     common_fd = open_dir_nofollow(common_clean);
     if (common_fd < 0) {
-        fail_msg(out, cap, "无法安全打开主仓库 .git 目录");
+        fail_msg(out, cap, "无法安全打开主仓库 Git 元数据目录");
         goto rollback;
     }
     if (mkdirat(common_fd, "worktrees", 0755) != 0 && errno != EEXIST) {
@@ -1110,7 +1234,7 @@ static int op_create_detached(git_repository *repo, const struct stat *main_st,
 
     parent_fd = open_dir_nofollow(target_parent);
     if (parent_fd < 0 || fstat(parent_fd, &opened_parent_st) != 0 ||
-        !same_inode(&opened_parent_st, main_parent_st)) {
+        !same_inode(&opened_parent_st, projects_root_st)) {
         fail_msg(out, cap, "项目根目录不可用或已发生变化");
         goto rollback;
     }
@@ -1208,10 +1332,12 @@ rollback:
     return -1;
 }
 
-static int op_create(git_repository *repo, const struct stat *main_st,
-                     const struct stat *main_parent_st, const char *name,
-                     const char *target_path, const char *branch, const char *base_branch,
+static int op_create(git_repository *repo, const MainRepoInfo *info,
+                     const char *name, const char *target_path,
+                     const char *branch, const char *base_branch,
                      char *out, size_t cap) {
+    const struct stat *main_st = &info->main_st;
+    const struct stat *projects_root_st = &info->projects_root_st;
     if (!is_valid_admin_name(name)) return fail_msg(out, cap, "工作树记录名称无效");
     int detached_mode = (!branch || !*branch);
     if (!detached_mode && !is_valid_local_branch(branch))
@@ -1223,9 +1349,12 @@ static int op_create(git_repository *repo, const struct stat *main_st,
         !is_valid_project_leaf(target_leaf))
         return fail_msg(out, cap, "目标目录名无效，必须是可见的单级目录名");
 
+    if (!strcasecmp(target_leaf, info->main_leaf))
+        return fail_msg(out, cap, "工作树目录名不能与主项目重名");
+
     struct stat tp_st;
     if (lstat_no_slash(target_parent, &tp_st) != 0 || !S_ISDIR(tp_st.st_mode) ||
-        !same_inode(&tp_st, main_parent_st))
+        !same_inode(&tp_st, projects_root_st))
         return fail_msg(out, cap, "目标目录必须位于主项目的同级项目目录下，且不能是符号链接");
 
     if (git_repository_state(repo) != GIT_REPOSITORY_STATE_NONE)
@@ -1261,7 +1390,7 @@ static int op_create(git_repository *repo, const struct stat *main_st,
         if (wp && copy_no_trailing_slash(wp, wp_clean, sizeof(wp_clean)) == 0 &&
             split_abs_path(wp_clean, wp_parent, sizeof(wp_parent), wp_leaf, sizeof(wp_leaf)) == 0 &&
             lstat_no_slash(wp_parent, &wp_parent_st) == 0 &&
-            same_inode(&wp_parent_st, main_parent_st) &&
+            same_inode(&wp_parent_st, projects_root_st) &&
             !strcasecmp(wp_leaf, target_leaf)) {
             wt_collided = 1;
         }
@@ -1278,7 +1407,7 @@ static int op_create(git_repository *repo, const struct stat *main_st,
 
     if (detached_mode) {
         git_commit_free(base_commit);
-        return op_create_detached(repo, main_st, main_parent_st, name,
+        return op_create_detached(repo, info, name,
                                   target_parent, target_leaf, target_path,
                                   base_sha, out, cap);
     }
@@ -1335,9 +1464,40 @@ static int op_create(git_repository *repo, const struct stat *main_st,
                        fstat(target_fd, &opened_st) == 0 && same_inode(&opened_st, &target_st) &&
                        fstatat(target_fd, ".git", &gitfile_st, AT_SYMLINK_NOFOLLOW) == 0 &&
                        S_ISREG(gitfile_st.st_mode) && gitfile_st.st_nlink == 1;
-    if (target_fd >= 0) close(target_fd);
-    if (!valid_target)
+    if (!valid_target) {
+        if (target_fd >= 0) close(target_fd);
         return fail_msg(out, cap, "工作树已创建，但校验目标目录或 .git 文件失败，未写入应用归属标记");
+    }
+
+    // Rewrite pointers to relative paths so the linked worktree survives sandbox UUID relocation.
+    const char *common_sub = info->is_container ? "git" : ".git";
+    char rel_gitfile[PATH_MAX + 32], rel_gitdir[PATH_MAX + 16];
+    int gn = snprintf(rel_gitfile, sizeof(rel_gitfile), "gitdir: ../%s/%s/worktrees/%s\n",
+                      info->main_leaf, common_sub, name);
+    int dn = snprintf(rel_gitdir, sizeof(rel_gitdir), "../../../../%s/.git\n", target_leaf);
+    int admin_fd = open_wt_admin_dir(repo, name);
+    int rel_ok = admin_fd >= 0 &&
+                 gn > 0 && (size_t)gn < sizeof(rel_gitfile) &&
+                 dn > 0 && (size_t)dn < sizeof(rel_gitdir) &&
+                 replace_regular_file_nofollow(admin_fd, "commondir", "../..\n", 6) == 0 &&
+                 replace_regular_file_nofollow(admin_fd, "gitdir", rel_gitdir, (size_t)dn) == 0 &&
+                 replace_regular_file_nofollow(target_fd, ".git", rel_gitfile, (size_t)gn) == 0;
+    if (admin_fd >= 0) close(admin_fd);
+    close(target_fd);
+    if (!rel_ok) {
+        return fail_msg(out, cap, "工作树已创建，但写入相对路径指针失败，未写入应用归属标记");
+    }
+
+    git_worktree *verified_wt = NULL;
+    git_repository *verified_wt_repo = NULL;
+    int verify_rc = git_worktree_lookup(&verified_wt, repo, name);
+    if (verify_rc == 0) verify_rc = git_worktree_validate(verified_wt);
+    if (verify_rc == 0) verify_rc = git_repository_open_from_worktree(&verified_wt_repo, verified_wt);
+    git_repository_free(verified_wt_repo);
+    git_worktree_free(verified_wt);
+    if (verify_rc < 0) {
+        return fail_msg(out, cap, "工作树已创建，但相对路径指针校验失败，未写入应用归属标记");
+    }
 
     if (write_marker(repo, name, target_leaf, branch, main_st, &target_st) < 0)
         return fail_msg(out, cap, "工作树已创建，但写入应用归属标记失败，自动清理将不会移除此工作树");
@@ -1352,9 +1512,12 @@ static int op_create(git_repository *repo, const struct stat *main_st,
     return 0;
 }
 
-static int op_remove(git_repository *repo, const struct stat *main_st,
-                     const struct stat *main_parent_st, const char *name,
-                     const char *target_path, char *out, size_t cap) {
+static int op_remove(git_repository *repo, const MainRepoInfo *info,
+                     const char *name, const char *target_path,
+                     char *out, size_t cap) {
+    const struct stat *main_st = &info->main_st;
+    const struct stat *container_st = &info->container_st;
+    const struct stat *projects_root_st = &info->projects_root_st;
     if (!is_valid_admin_name(name)) return fail_msg(out, cap, "工作树记录名称无效");
     char target_parent[PATH_MAX], target_leaf[256];
     if (split_abs_path(target_path, target_parent, sizeof(target_parent),
@@ -1364,11 +1527,11 @@ static int op_remove(git_repository *repo, const struct stat *main_st,
 
     struct stat tp_st, target_st;
     if (lstat_no_slash(target_parent, &tp_st) != 0 || !S_ISDIR(tp_st.st_mode) ||
-        !same_inode(&tp_st, main_parent_st))
+        !same_inode(&tp_st, projects_root_st))
         return fail_msg(out, cap, "目标目录不在主项目的同级项目目录下，已拒绝清理");
     if (lstat_no_slash(target_path, &target_st) != 0 || !S_ISDIR(target_st.st_mode))
         return fail_msg(out, cap, "目标目录不存在或为符号链接，已拒绝清理");
-    if (same_inode(&target_st, main_st))
+    if (same_inode(&target_st, main_st) || same_inode(&target_st, container_st))
         return fail_msg(out, cap, "不能清理主仓库本身");
 
     git_worktree *wt = NULL;
@@ -1428,7 +1591,7 @@ static int op_remove(git_repository *repo, const struct stat *main_st,
         goto done;
     }
     struct stat opened_parent_st, opened_target_st;
-    if (fstat(parent_fd, &opened_parent_st) != 0 || !same_inode(&opened_parent_st, main_parent_st)) {
+    if (fstat(parent_fd, &opened_parent_st) != 0 || !same_inode(&opened_parent_st, projects_root_st)) {
         ret = fail_msg(out, cap, "项目根目录已发生变化，已拒绝清理");
         goto done;
     }
@@ -1490,18 +1653,18 @@ int sg_worktree(const char *repo_path, const char *op, const char *name,
     if (git_libgit2_init() < 0) return fail_msg(out, cap, "无法初始化 libgit2");
 
     git_repository *repo = NULL;
-    struct stat main_st, main_parent_st;
-    int rc = open_main_repo(repo_path, &repo, &main_st, &main_parent_st, out, cap);
+    MainRepoInfo info;
+    int rc = open_main_repo(repo_path, &repo, &info, out, cap);
     if (!rc) {
         if (!strcmp(op, "list")) {
-            rc = op_list(repo, &main_st, &main_parent_st, out, cap);
+            rc = op_list(repo, &info, out, cap);
         } else if (!strcmp(op, "base-oid")) {
             rc = op_base_oid(repo, base_branch, out, cap);
         } else if (!strcmp(op, "create")) {
-            rc = op_create(repo, &main_st, &main_parent_st, name, target_path,
+            rc = op_create(repo, &info, name, target_path,
                            branch, base_branch, out, cap);
         } else if (!strcmp(op, "remove")) {
-            rc = op_remove(repo, &main_st, &main_parent_st, name, target_path, out, cap);
+            rc = op_remove(repo, &info, name, target_path, out, cap);
         } else {
             rc = fail_msg(out, cap, "不支持的工作树操作");
         }

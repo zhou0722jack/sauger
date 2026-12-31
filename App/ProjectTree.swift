@@ -35,7 +35,7 @@ struct ProjectTree: View {
         let listing = Listing(root: root, expanded: expanded, search: query, revision: revision)
         VStack(spacing: 0) {
             HStack(spacing: 0) {
-                Text(root.lastPathComponent).font(.headline).lineLimit(1).truncationMode(.middle)
+                Text(ProjectLayout.projectID(for: root)).font(.headline).lineLimit(1).truncationMode(.middle)
                 Spacer()
                 if loading { ProgressView().controlSize(.small) }
                 Button { expanded.removeAll(); search = "" } label: {
@@ -114,7 +114,7 @@ struct ProjectTree: View {
             Button("取消", role: .cancel) {}
             Button("创建") { create() }.disabled(name.isEmpty)
         } message: {
-            Text(parent == "." ? root.lastPathComponent : parent)
+            Text(parent == "." ? ProjectLayout.projectID(for: root) : parent)
         }
     }
 

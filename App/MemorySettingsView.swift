@@ -32,7 +32,7 @@ struct MemorySettingsView: View {
         Form {
             if let store {
                 Section {
-                    LabeledContent("项目", value: store.root.lastPathComponent)
+                    LabeledContent("项目", value: ProjectLayout.projectID(for: store.root))
                     LabeledContent("主模型", value: session.activeModel.isEmpty ? "未配置" : session.activeModel)
                     Text(verbatim: store.endpoint.absoluteString)
                         .font(.caption.monospaced())

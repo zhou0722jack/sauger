@@ -40,7 +40,7 @@ struct TurnTools {
         team = group
         let scope = try NestedWorkers.Scope.root(workspace:tools.workspace.root,canWrite:true,models:allowed,
             modelEfforts:modelEfforts,budget:.init(maxDepth:4,maxTotalAgents:24,maxTotalTasks:48,maxConcurrency:3))
-        let projectName = tools.workspace.root.lastPathComponent
+        let projectName = ProjectLayout.projectID(for: tools.workspace.root)
         let endpointString = agent.connection.endpoint.absoluteString
         let leadModel = agent.connection.model
         pool = NestedWorkers(scope:scope,onUpdate:{ task,state,detail in

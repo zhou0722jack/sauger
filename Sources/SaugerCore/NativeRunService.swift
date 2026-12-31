@@ -82,6 +82,10 @@ enum NativeRunRedactor {
         var out = text
         if let root = workspaceRoot {
             out = out.replacingOccurrences(of: root.path, with: "<workspace>")
+            let container = ProjectLayout.descriptor(for: root).containerURL
+            if container.path != root.path {
+                out = out.replacingOccurrences(of: container.path, with: "<workspace>")
+            }
         }
         out = out.replacingOccurrences(of: NSHomeDirectory(), with: "<home>")
         out = out.replacingOccurrences(
@@ -468,10 +472,10 @@ struct LocalAppRuntimeService: Sendable {
     }
 
     func signingPreflight(workspace: Workspace, folder: String, now: Date = Date()) -> SigningPreflightReport {
-        let projectKey = workspace.root.standardizedFileURL.resolvingSymlinksInPath().path
+        let projectKey = ProjectLayout.stableSigningKey(for: workspace.root)
         let certStatus = certificateManager.inspect(now: now)
         let profiles = profileStore.list()
-        let config = projectSigningStore.resolved(projectKey: projectKey, status: certStatus, profiles: profiles, now: now)
+        let config = projectSigningStore.resolved(workspaceRoot: workspace.root, status: certStatus, profiles: profiles, now: now)
         let detectedBundle = SigningPreflightValidator.detectProjectBundleID(workspace: workspace, folder: folder)
         return SigningPreflightValidator.validate(
             projectKey: projectKey,
@@ -492,7 +496,7 @@ struct LocalAppRuntimeService: Sendable {
         let profiles = profileStore.list()
         let preflight = signingPreflight(workspace: workspace, folder: folder, now: now)
         let entries = (try? SimulatorScanner.scan(workspace: workspace)) ?? []
-        let projectName = workspace.root.lastPathComponent
+        let projectName = ProjectLayout.projectID(for: workspace.root)
         let latest = runRegistry.latestRecord(workspaceRoot: workspace.root)
 
         var response: Object = [
@@ -637,9 +641,11 @@ struct LocalAppRuntimeService: Sendable {
         ]
     }
 
-    /// Independently verifies an already exported signed `.ipa` inside the current workspace.
+    /// Independently verifies an already exported signed `.ipa` inside the current project
+    /// (supports `<container>/IPA/NativeBuild-*`, `<container>/Builds/NativeBuild-*`, and legacy `NativeBuild-*`).
     func verifySignedIPA(workspace: Workspace, ipaRelativePath: String, now: Date = Date()) throws -> CodeSignatureVerificationReport {
-        let url = try workspace.url(ipaRelativePath)
+        let resolved = try ProjectArtifacts.resolveArtifact(ipaRelativePath, for: workspace)
+        let url = resolved.url
         guard url.pathExtension.lowercased() == "ipa" else {
             throw Failure("verify_signed_ipa 仅支持验签工作区内的 .ipa 文件。")
         }
@@ -665,7 +671,7 @@ struct LocalAppRuntimeService: Sendable {
             mode: .nativeCompile,
             stage: .compiling,
             workspaceRoot: workspace.root,
-            projectName: workspace.root.lastPathComponent,
+            projectName: ProjectLayout.projectID(for: workspace.root),
             targetPath: path,
             bundleID: preflight.effectiveBundleID,
             initialLog: "[本机编译] 阶段=\(stage) · 路径=\(path) · SDK=\(resolvedSDK)",
@@ -720,7 +726,7 @@ struct LocalAppRuntimeService: Sendable {
             mode: .unsignedExport,
             stage: .packaging,
             workspaceRoot: workspace.root,
-            projectName: workspace.root.lastPathComponent,
+            projectName: ProjectLayout.projectID(for: workspace.root),
             targetPath: path,
             bundleID: preflight.effectiveBundleID,
             initialLog: "[手动未签名 IPA 导出] 路径=\(path) · SDK=\(resolvedSDK)",
@@ -780,7 +786,7 @@ struct LocalAppRuntimeService: Sendable {
             mode: .signedExport,
             stage: .signing,
             workspaceRoot: workspace.root,
-            projectName: workspace.root.lastPathComponent,
+            projectName: ProjectLayout.projectID(for: workspace.root),
             targetPath: path,
             bundleID: preflight.effectiveBundleID,
             initialLog: "[本机开发签名与独立验签导出] 路径=\(path) · SDK=\(resolvedSDK) · BundleID=\(preflight.effectiveBundleID)",
@@ -910,8 +916,9 @@ struct LocalAppRuntimeService: Sendable {
             effectiveSigning = nil
         }
 
+        let projectDisplayName = ProjectLayout.projectID(for: workspace.root)
         var stepLogs = [
-            "[纯本机原生流水线] 项目=\(workspace.root.lastPathComponent) · 路径=\(path) · 零 Mac / 零远程依赖",
+            "[纯本机原生流水线] 项目=\(projectDisplayName) · 路径=\(path) · 零 Mac / 零远程依赖",
             "[阶段 1/3 · 本机签名身份与描述文件预检] auto_sign=\(preflight.autoSignEnabled) · preflight_passed=\(preflight.allRequirementsMet) · BundleID=\(preflight.effectiveBundleID)"
         ]
         for check in preflight.checks {
@@ -930,7 +937,7 @@ struct LocalAppRuntimeService: Sendable {
             mode: .nativeRun,
             stage: initialStage,
             workspaceRoot: workspace.root,
-            projectName: workspace.root.lastPathComponent,
+            projectName: projectDisplayName,
             targetPath: path,
             bundleID: preflight.effectiveBundleID,
             initialLog: stepLogs.joined(separator: "\n"),
@@ -1031,7 +1038,7 @@ struct LocalAppRuntimeService: Sendable {
             mode: .nativeRun,
             stage: .preparing,
             workspaceRoot: workspace.root,
-            projectName: workspace.root.lastPathComponent,
+            projectName: ProjectLayout.projectID(for: workspace.root),
             targetPath: path,
             bundleID: bundleID,
             initialLog: "[LiveProcess 一键编译并原生运行] 仅限当前工作区自产源码 · 路径=\(path) · SDK=\(resolvedSDK)",
@@ -1362,9 +1369,13 @@ enum AppRuntimeTool {
         }
         let rawPath = (args["path"] as? String ?? ".").trimmingCharacters(in: .whitespacesAndNewlines)
         let path = rawPath.isEmpty ? "." : rawPath
-        _ = try workspace.url(path)
+        if action == "verify_signed_ipa" {
+            _ = try ProjectArtifacts.resolveArtifact(path, for: workspace)
+        } else {
+            _ = try workspace.url(path)
+        }
         let service = deps.runtimeService
-        let projectName = workspace.root.lastPathComponent
+        let projectName = ProjectLayout.projectID(for: workspace.root)
 
         if panelActions.contains(action) {
             let fingerprint = try BotWorkspace.directoryFingerprint(workspace.root)

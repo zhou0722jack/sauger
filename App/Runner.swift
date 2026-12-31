@@ -67,7 +67,7 @@ struct ProjectRunner: View {
                     }.disabled(running != nil || selected.isEmpty).accessibilityIdentifier("run-source")
                     Button("运行 Python 单元测试",systemImage:"checklist") { requestRun(tests:true) }
                         .disabled(running != nil)
-                } header: { Text(folder.lastPathComponent) }
+                } header: { Text(ProjectLayout.projectID(for: folder)) }
                 footer: {
                     if entries.isEmpty { Text("请先添加 Python、JavaScript、C/C++、Go、Rust、Swift、Objective-C 或 HTML 文件。") }
                     else if web { Text("预览会运行本地 JavaScript，并加载入口目录下的样式和图片。请只运行可信项目。") }
@@ -127,7 +127,7 @@ struct ProjectRunner: View {
                 let details = useNode && !pendingTests
                     ? "代码及依赖可访问应用容器内的其他项目、聊天记录和网络。请只运行已审查的可信代码。"
                     : "程序可直接修改项目文件，不再逐项确认。"
-                Text("\(folder.lastPathComponent) · \(label)\n\(details)失败或停止不会回滚文件。")
+                Text("\(ProjectLayout.projectID(for: folder)) · \(label)\n\(details)失败或停止不会回滚文件。")
             }
             .sheet(isPresented:$toolchains) { ToolchainView() }
             .sheet(item:$preview) { page in

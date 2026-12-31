@@ -87,8 +87,9 @@ struct AgentSettings: View {
 
                     NavigationLink {
                         if let folder = session.folder {
+                            let projectID = ProjectLayout.projectID(for: folder)
                             ComponentCenterView(
-                                scope: .project(key: folder.lastPathComponent, title: folder.lastPathComponent),
+                                scope: .project(key: projectID, title: projectID),
                                 embedded: true
                             )
                         }
@@ -105,7 +106,7 @@ struct AgentSettings: View {
                     .disabled(session.folder == nil)
                     .accessibilityIdentifier("open-project-components")
                 } header: {
-                    Text(session.folder.map { "当前项目 · \($0.lastPathComponent)" } ?? "项目配置")
+                    Text(session.activeProjectID.map { "当前项目 · \($0)" } ?? "项目配置")
                 } footer: {
                     Text("记忆按中转站隔离；配置协作模型后，子代理会额外消耗模型额度。")
                 }
@@ -177,7 +178,7 @@ struct AgentSettings: View {
             projectComponentCounts = (0, 0)
             return
         }
-        let compSummary = ComponentCore.shared.summaryCounts(projectKey: folder.lastPathComponent)
+        let compSummary = ComponentCore.shared.summaryCounts(projectKey: ProjectLayout.projectID(for: folder))
         projectComponentCounts = (compSummary.active, compSummary.total)
         Task {
             let count = await Task.detached(priority: .utility) {

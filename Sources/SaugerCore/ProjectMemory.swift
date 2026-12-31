@@ -65,14 +65,17 @@ struct ProjectMemory: Sendable {
         guard root.isFileURL, info[.type] as? FileAttributeType == .typeDirectory else {
             throw Failure("请重新选择本地项目")
         }
+        let desc = ProjectLayout.descriptor(for: root)
         #if canImport(Darwin)
         // App containers move on update. An unrelated new folder with the
         // same name must not inherit the old project's private notes.
+        // Using `desc.id` also keeps identity stable across legacy -> container migration
+        // (where the working directory inode is preserved as `<container>/main`).
         guard let inode = info[.systemFileNumber] as? NSNumber,
               let volume = info[.systemNumber] as? NSNumber else { throw Failure("无法确认项目标识") }
-        return "\(volume)-\(inode)-\(root.lastPathComponent)"
+        return "\(volume)-\(inode)-\(desc.id)"
         #else
-        return root.standardizedFileURL.resolvingSymlinksInPath().path
+        return desc.containerURL.standardizedFileURL.resolvingSymlinksInPath().path
         #endif
     }
 
@@ -166,7 +169,7 @@ struct ProjectMemory: Sendable {
         next.notes += (next.notes.isEmpty ? "" : "\n") + note
         _ = try next.validated()
         let detail = """
-        \(root.lastPathComponent) · \(endpoint.absoluteString)
+        \(ProjectLayout.projectID(for: root)) · \(endpoint.absoluteString)
 
         \(note)
 

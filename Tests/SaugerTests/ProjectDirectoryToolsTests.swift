@@ -25,7 +25,8 @@ final class ProjectDirectoryToolsTests: XCTestCase {
 
     private func makeGitProject(_ name: String, head: String) async throws -> URL {
         let url = try await store.create(name).url
-        try Data(head.utf8).write(to: url.appendingPathComponent(".git/HEAD"), options: .atomic)
+        let gitDir = try XCTUnwrap(ProjectLayout.descriptor(for: url).gitDirURL)
+        try Data(head.utf8).write(to: gitDir.appendingPathComponent("HEAD"), options: .atomic)
         return url
     }
 
@@ -297,9 +298,19 @@ final class ProjectDirectoryToolsTests: XCTestCase {
         let headProject = try await makeGitProject("sym-head", head: "ref: refs/heads/main\n")
         let secret = documents.appendingPathComponent("secret-head")
         try Data("ref: refs/heads/leaked\n".utf8).write(to: secret)
-        let headURL = headProject.appendingPathComponent(".git/HEAD")
+        let headURL = try XCTUnwrap(ProjectLayout.descriptor(for: headProject).gitDirURL)
+            .appendingPathComponent("HEAD")
         try FileManager.default.removeItem(at: headURL)
         try FileManager.default.createSymbolicLink(at: headURL, withDestinationURL: secret)
+
+        // Also cover a legacy .git/HEAD symlink.
+        let legacyHeadProject = store.root.appendingPathComponent("sym-head-legacy", isDirectory: true)
+        let legacyGitDir = legacyHeadProject.appendingPathComponent(".git", isDirectory: true)
+        try FileManager.default.createDirectory(at: legacyGitDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: legacyGitDir.appendingPathComponent("HEAD"),
+            withDestinationURL: secret
+        )
 
         do {
             _ = try await ProjectDirectoryTools.run(
@@ -325,7 +336,7 @@ final class ProjectDirectoryToolsTests: XCTestCase {
             review: { _ in "ok" }
         )
         let ids = (try object(listRaw)["projects"] as? [Object])?.compactMap { $0["id"] as? String }
-        XCTAssertEqual(ids, ["sym-head"])
+        XCTAssertEqual(ids, ["sym-head", "sym-head-legacy"])
         XCTAssertFalse(listRaw.contains("leaked"))
     }
     #endif

@@ -82,6 +82,7 @@ struct Project: View {
     @State private var editor = false
     @State private var server = false
     @State private var database = false
+    @State private var migratingProjectID: String?
     var body: some View {
         NavigationStack {
             List {
@@ -118,24 +119,35 @@ struct Project: View {
                     ForEach(groups) { group in
                         let main = group.mainProject
                         let mainBranch = group.mainWorktree.actualBranch ?? app.branches[main.id]
-                        Button {
-                            do { try app.select(main.id) }
-                            catch { app.error = error.localizedDescription }
-                        } label: {
-                            HStack(spacing:14) {
-                                ProjectMonogramBadge(name: group.id)
-                                    .frame(width:32,height:36)
-                                VStack(alignment:.leading,spacing:4) {
-                                    Text(main.id).font(.headline).foregroundStyle(.primary)
-                                    Text(main.isRepository
-                                         ? ("Git 仓库" + (mainBranch.map { " · \($0)" } ?? (group.mainWorktree.detached ? " · 分离 HEAD" : "")))
-                                         : "本地目录")
-                                        .font(.caption).foregroundStyle(.secondary)
+                        HStack(spacing: 8) {
+                            Button {
+                                do { try app.select(main.id) }
+                                catch { app.error = error.localizedDescription }
+                            } label: {
+                                HStack(spacing:14) {
+                                    ProjectMonogramBadge(name: group.id)
+                                        .frame(width:32,height:36)
+                                    VStack(alignment:.leading,spacing:4) {
+                                        Text(main.id).font(.headline).foregroundStyle(.primary)
+                                        Text(main.isRepository
+                                             ? ((main.isLegacyMigratable ? "旧版 Git 仓库" : "Git 仓库") + (mainBranch.map { " · \($0)" } ?? (group.mainWorktree.detached ? " · 分离 HEAD" : "")))
+                                             : "本地目录")
+                                            .font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    Spacer()
+                                    if main.url == app.folder { Image(systemName:"checkmark.circle.fill") }
                                 }
-                                Spacer()
-                                if main.url == app.folder { Image(systemName:"checkmark.circle.fill") }
+                            }.disabled(app.busy)
+                            if main.isLegacyMigratable {
+                                Button("安全迁移") {
+                                    migratingProjectID = main.id
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(app.busy || app.workspaceOperationBusy)
+                                .accessibilityIdentifier("migrate-project-" + main.id)
                             }
-                        }.disabled(app.busy)
+                        }
                         ForEach(group.worktrees.dropFirst()) { wt in
                             let wtBranch = wt.actualBranch ?? app.branches[wt.folderID]
                             Button {
@@ -161,6 +173,8 @@ struct Project: View {
                     }
                 }
                 if let folder = app.folder {
+                    let activeName = ProjectLayout.projectID(for: folder)
+                    let activeProject = app.projects.first { $0.url == folder }
                     HStack(spacing:4) {
                         projectAction("编辑器","doc.text","project-editor") { editor = true }
                         Divider()
@@ -168,9 +182,22 @@ struct Project: View {
                         Divider()
                         projectAction("终端","terminal","project-terminal") { console = true }
                     }.buttonStyle(.borderless).disabled(app.busy)
-                    Button("打开 \(folder.lastPathComponent) 的会话") { app.tab = 0 }
-                    if app.projects.contains(where: { $0.url == folder && $0.isRepository }) {
-                        Section("Git · \(folder.lastPathComponent)") {
+                    Button("打开 \(activeName) 的会话") { app.tab = 0 }
+                    if let activeProject, activeProject.isLegacyMigratable {
+                        Section {
+                            Button {
+                                migratingProjectID = activeProject.id
+                            } label: {
+                                Label("可选：安全迁移到新目录布局（git / main / Builds / IPA）", systemImage: "folder.badge.gearshape")
+                            }
+                            .disabled(app.busy || app.workspaceOperationBusy)
+                            .accessibilityIdentifier("migrate-active-project")
+                        } footer: {
+                            Text("旧布局可直接继续使用，无需强制迁移。如需在苹果「文件」App 中分目录查看 git / main / Builds / IPA，可随时通过安全迁移入口完成（含预检、隔离备份、校验与失败自动回滚）。")
+                        }
+                    }
+                    if activeProject?.isRepository == true {
+                        Section("Git · \(activeName)") {
                             NavigationLink {
                                 LocalGitView(session:app).id(app.folder)
                             } label: {
@@ -222,6 +249,15 @@ struct Project: View {
                     NewProjectSheet(openChatOnCreate: false)
                         .environmentObject(app)
                 }
+                .sheet(isPresented: Binding(
+                    get: { migratingProjectID != nil },
+                    set: { if !$0 { migratingProjectID = nil } }
+                )) {
+                    if let projectID = migratingProjectID {
+                        ProjectMigrationSheet(projectID: projectID)
+                            .environmentObject(app)
+                    }
+                }
         }
     }
     private func projectAction(_ title: String, _ icon: String, _ id: String,
@@ -232,6 +268,116 @@ struct Project: View {
                 Text(title).font(.subheadline).lineLimit(1).minimumScaleFactor(0.8)
             }.frame(maxWidth:.infinity,minHeight:52).contentShape(Rectangle())
         }.accessibilityIdentifier(id)
+    }
+}
+
+struct ProjectMigrationSheet: View {
+    @EnvironmentObject var app: Session
+    @Environment(\.dismiss) private var dismiss
+    let projectID: String
+
+    @State private var preflight: ProjectMigration.Preflight?
+    @State private var migrating = false
+    @State private var resultReport = ""
+    @State private var failureMessage = ""
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("目标布局") {
+                    LabeledContent("项目", value: projectID)
+                    Text("Documents/项目/\(projectID)/\n  git/       Git 元数据（HEAD、对象、分支、配置、工作树）\n  main/      主工作区源码（main/.git → ../git）\n  Builds/    原生编译与链接产物\n  IPA/       导出与导入的 IPA 副本")
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                }
+
+                Section("安全机制说明") {
+                    Text("1. 预检：检查符号链接、合并/变基/锁文件、自定义 core.worktree、链接工作树完整性与 Bot 忙碌状态。\n2. 备份：迁移前在项目外创建完整隔离备份。\n3. 迁移：同卷原子移动保留原工作目录节点、完整 Git 历史、远端、分支、索引、未提交/未跟踪文件、旧 NativeBuild-*、聊天记录、签名与 Bot 绑定，并将已有链接工作树更新为相对路径指针。\n4. 校验与回滚：迁移后校验 HEAD、索引、文件清单及工作树指向；任何阶段出错自动回滚并保留原旧布局。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+
+                if let preflight {
+                    Section("预检结果") {
+                        Label(
+                            preflight.canMigrate ? "预检通过，可安全迁移" : "暂无法安全迁移（已保留可用旧布局）",
+                            systemImage: preflight.canMigrate ? "checkmark.shield.fill" : "exclamationmark.shield.fill"
+                        )
+                        .foregroundStyle(preflight.canMigrate ? mint : .orange)
+                        if let branch = preflight.currentBranch {
+                            LabeledContent("当前分支", value: branch)
+                        }
+                        LabeledContent("链接工作树", value: preflight.linkedWorktrees.isEmpty ? "无" : "\(preflight.linkedWorktrees.count) 个（\(preflight.linkedWorktrees.map(\.folderName).joined(separator: "、"))）")
+                        ForEach(preflight.blockingReasons, id: \.self) { reason in
+                            Text("阻断：" + reason).font(.footnote).foregroundStyle(.red)
+                        }
+                        ForEach(preflight.warnings, id: \.self) { note in
+                            Text("提示：" + note).font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                } else {
+                    Section("预检结果") {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("正在执行迁移前只读预检…").font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+
+                if !resultReport.isEmpty {
+                    Section("迁移完成") {
+                        Text(resultReport).font(.footnote).textSelection(.enabled)
+                    }
+                }
+                if !failureMessage.isEmpty {
+                    Section("未完成迁移") {
+                        Text(failureMessage).font(.footnote).foregroundStyle(.red).textSelection(.enabled)
+                    }
+                }
+            }
+            .navigationTitle("安全迁移旧项目")
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(migrating)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button(resultReport.isEmpty ? "取消" : "完成") { dismiss() }
+                        .disabled(migrating)
+                }
+                if resultReport.isEmpty {
+                    ToolbarItem(placement: .confirmationAction) {
+                        if migrating {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Button("确认迁移") { runMigration() }
+                                .fontWeight(.semibold)
+                                .disabled(preflight?.canMigrate != true || app.busy || app.workspaceOperationBusy)
+                                .accessibilityIdentifier("confirm-project-migration")
+                        }
+                    }
+                }
+            }
+            .onAppear {
+                preflight = app.preflightLegacyMigration(projectID: projectID)
+            }
+        }
+        .tint(mint)
+    }
+
+    private func runMigration() {
+        guard preflight?.canMigrate == true, !migrating else { return }
+        migrating = true
+        failureMessage = ""
+        Task { @MainActor in
+            defer { migrating = false }
+            do {
+                let res = try await app.migrateLegacyProject(projectID)
+                resultReport = res.report
+                preflight = app.preflightLegacyMigration(projectID: projectID)
+            } catch {
+                failureMessage = error.localizedDescription
+                preflight = app.preflightLegacyMigration(projectID: projectID)
+            }
+        }
     }
 }
 
@@ -752,7 +898,7 @@ struct SettingsPage: View {
                     icon: "sparkles",
                     title: "Agent 工具与记忆",
                     subtitle: SettingsPresentation.agentToolsSummary(
-                        projectName: app.folder?.lastPathComponent,
+                        projectName: app.activeProjectID,
                         webProvider: webProvider,
                         mcpEnabledCount: mcpCounts.enabled,
                         mcpTotalCount: mcpCounts.total

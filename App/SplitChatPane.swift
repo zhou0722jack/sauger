@@ -128,7 +128,7 @@ struct SplitChatPane: View {
                             .fontWeight(.medium)
                             .foregroundStyle(mint)
                         Text("·")
-                        Text(session.branch ?? session.folder?.lastPathComponent ?? "Sauger")
+                        Text(session.branch ?? session.activeProjectID ?? "Sauger")
                     }
                     .font(.system(size: 11.5))
                     .foregroundStyle(muted)

@@ -220,7 +220,8 @@ enum GitWorktrees {
         return try GitOperations.withLock {
             try Task.checkCancellation()
             let (repoURL, rootURL) = try validateLocations(repository: repository, projectsRoot: projectsRoot)
-            guard folderName.caseInsensitiveCompare(repoURL.lastPathComponent) != .orderedSame else {
+            let mainProjectID = ProjectLayout.projectID(for: repoURL)
+            guard folderName.caseInsensitiveCompare(mainProjectID) != .orderedSame else {
                 throw Failure("工作树目录名不能与主项目重名")
             }
             let targetURL = rootURL.appendingPathComponent(folderName, isDirectory: true)
@@ -312,15 +313,17 @@ enum GitWorktrees {
         catch { throw Failure("工作树工具参数无效。不支持绝对路径、强制删除或删除分支选项。") }
 
         let root = workspace.root
-        let local = root.lastPathComponent
+        let desc = ProjectLayout.descriptor(for: root)
+        let local = desc.id
         guard isVisible(local) else { throw Failure("项目名称包含不可显示字符") }
 
-        let parent = root.deletingLastPathComponent()
+        let parent = desc.projectsRootURL
         guard parent.lastPathComponent == "项目" else {
             throw Failure("工作树功能仅支持应用“项目”目录下的项目")
         }
         try ensureNotSymlink(parent, label: "项目根目录")
-        try ensureNotSymlink(root, label: "当前项目目录")
+        try ensureNotSymlink(desc.containerURL, label: "当前项目目录")
+        try ensureNotSymlink(root, label: "当前项目工作区目录")
         let parentID = try directoryID(parent)
         let repoID = try directoryID(root)
         let store = try ProjectStore(documents: parent.deletingLastPathComponent())
@@ -343,9 +346,9 @@ enum GitWorktrees {
             }
         }
 
-        let isLinkedWorktree = (try? fm.attributesOfItem(atPath: root.appendingPathComponent(".git").path)[.type] as? FileAttributeType) == .typeRegular
+        let isLinkedWorktree = desc.layout == .legacyLinkedWorktree
         let mainRepo = isLinkedWorktree ? try ops.resolveMainRepo(root) : root
-        let mainLocal = mainRepo.lastPathComponent
+        let mainLocal = ProjectLayout.projectID(for: mainRepo)
 
         switch name {
         case "worktree_list":
@@ -528,16 +531,26 @@ enum GitWorktrees {
         if meta.lastPathComponent == ".git" {
             return parent
         }
-        // Linked worktree admin dir: <main>/.git/worktrees/<adminName>
+        if meta.lastPathComponent == ProjectLayout.containerGitName {
+            return parent.appendingPathComponent(ProjectLayout.containerMainName, isDirectory: true)
+        }
+        // Linked worktree admin dir: <main>/.git/worktrees/<adminName> OR <container>/git/worktrees/<adminName>
         let worktrees = parent
         let common = worktrees.deletingLastPathComponent()
-        return common.deletingLastPathComponent()
+        let ownerContainer = common.deletingLastPathComponent()
+        if common.lastPathComponent == ProjectLayout.containerGitName {
+            return ownerContainer.appendingPathComponent(ProjectLayout.containerMainName, isDirectory: true)
+        }
+        return ownerContainer
     }
 
-    /// Validates `.git` metadata for a main repository or app-created linked worktree.
-    /// Accepts both standard relative `commondir` (`../..`) and libgit2's canonical
-    /// absolute `commondir` (`<main>/.git[/]`), while normalizing iOS `/var` vs `/private/var`
-    /// ancestor prefixes without relaxing any symlink or sibling-ownership checks.
+    /// Validates `.git` metadata for:
+    /// - Legacy main repository (`<proj>/.git/` directory)
+    /// - Container main repository (`<proj>/main/.git` -> exact `gitdir: ../git` with `<proj>/git/` directory)
+    /// - App-created linked worktree (`<wt>/.git` -> relative or canonical absolute `<proj>/(git|.git)/worktrees/<admin>`)
+    /// Accepts both relative (`../..`, `../../../../<wt>/.git`, `../<proj>/(git|.git)/worktrees/<admin>`)
+    /// and legacy absolute pointers while normalizing iOS `/var` vs `/private/var` ancestor prefixes
+    /// without relaxing any symlink, hardlink, or sibling-ownership checks.
     static func verifyMetadata(
         _ root: URL,
         listWorktrees: (URL, URL) throws -> [Entry]
@@ -605,38 +618,96 @@ enum GitWorktrees {
         }
 
         let raw = try line(git)
+
+        // Case 1: Split container main repository (`<container>/main/.git` -> exact `gitdir: ../git`).
+        if canonicalRoot.lastPathComponent == ProjectLayout.containerMainName,
+           (raw == "gitdir: ../git" || raw == "gitdir: ../git/") {
+            let container = base
+            try ensureNotSymlink(container, label: "项目容器目录")
+            guard !ProjectLayout.entryExists(container.appendingPathComponent(".git")) else {
+                throw invalid
+            }
+            let containerGit = container.appendingPathComponent(ProjectLayout.containerGitName, isDirectory: true)
+            guard ProjectLayout.isValidContainerGitMetadata(
+                gitDir: containerGit,
+                mainDir: canonicalRoot,
+                mainGitFile: git
+            ) else {
+                throw invalid
+            }
+            return containerGit
+        }
+
+        // Case 2: Linked worktree directly under `Documents/项目/<wtName>`.
         guard base.lastPathComponent == "项目", raw.hasPrefix("gitdir: ") else { throw invalid }
         let rawAdminPath = stripTrailingSlash(String(raw.dropFirst(8)))
-        guard hasCleanAbsolutePath(rawAdminPath) else { throw invalid }
-
-        let parsedAdmin = URL(fileURLWithPath: rawAdminPath, isDirectory: true).standardizedFileURL
-        let parsedWorktrees = parsedAdmin.deletingLastPathComponent()
-        let parsedCommon = parsedWorktrees.deletingLastPathComponent()
-        let parsedMain = parsedCommon.deletingLastPathComponent()
-        guard parsedWorktrees.lastPathComponent == "worktrees",
-              parsedCommon.lastPathComponent == ".git",
-              parsedMain.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path == base.path else {
+        guard !rawAdminPath.utf8.contains(0), !rawAdminPath.contains("\\"),
+              rawAdminPath.rangeOfCharacter(from: .controlCharacters.union(.newlines)) == nil else {
             throw invalid
         }
-        let mainName = parsedMain.lastPathComponent
-        let adminName = parsedAdmin.lastPathComponent
+
+        let mainName: String
+        let commonFolderName: String
+        let adminName: String
+
+        if rawAdminPath.hasPrefix("../") {
+            // Strict relative format: `../<mainName>/(git|.git)/worktrees/<adminName>`
+            let parts = rawAdminPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            guard parts.count == 5,
+                  parts[0] == "..",
+                  parts[2] == ".git" || parts[2] == ProjectLayout.containerGitName,
+                  parts[3] == "worktrees" else {
+                throw invalid
+            }
+            mainName = parts[1]
+            commonFolderName = parts[2]
+            adminName = parts[4]
+        } else {
+            guard hasCleanAbsolutePath(rawAdminPath) else { throw invalid }
+            let parsedAdmin = URL(fileURLWithPath: rawAdminPath, isDirectory: true).standardizedFileURL
+            let parsedWorktrees = parsedAdmin.deletingLastPathComponent()
+            let parsedCommon = parsedWorktrees.deletingLastPathComponent()
+            let parsedMain = parsedCommon.deletingLastPathComponent()
+            guard parsedWorktrees.lastPathComponent == "worktrees",
+                  parsedCommon.lastPathComponent == ".git" || parsedCommon.lastPathComponent == ProjectLayout.containerGitName,
+                  parsedMain.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath().path == base.path else {
+                throw invalid
+            }
+            mainName = parsedMain.lastPathComponent
+            commonFolderName = parsedCommon.lastPathComponent
+            adminName = parsedAdmin.lastPathComponent
+        }
+
         try validateFolderName(mainName)
         try validateAdminName(adminName)
 
-        let main = base.appendingPathComponent(mainName, isDirectory: true)
-        let common = main.appendingPathComponent(".git", isDirectory: true)
+        let mainContainer = base.appendingPathComponent(mainName, isDirectory: true)
+        let common = mainContainer.appendingPathComponent(commonFolderName, isDirectory: true)
         let worktrees = common.appendingPathComponent("worktrees", isDirectory: true)
         let admin = worktrees.appendingPathComponent(adminName, isDirectory: true)
-        guard main.path != canonicalRoot.path else { throw invalid }
+        guard mainContainer.path != canonicalRoot.path else { throw invalid }
 
-        for url in [main, common, worktrees, admin] {
+        for url in [mainContainer, common, worktrees, admin] {
             try ensureNotSymlink(url, label: "Git")
             guard try fm.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeDirectory else {
                 throw invalid
             }
         }
 
-        // Accept standard relative "../..[/]" as well as libgit2's canonical absolute "<main>/.git[/]".
+        let mainRepoURL: URL
+        if commonFolderName == ProjectLayout.containerGitName {
+            let mainDir = mainContainer.appendingPathComponent(ProjectLayout.containerMainName, isDirectory: true)
+            let mainGitFile = mainDir.appendingPathComponent(".git", isDirectory: false)
+            guard !ProjectLayout.entryExists(mainContainer.appendingPathComponent(".git")),
+                  ProjectLayout.isValidContainerGitMetadata(gitDir: common, mainDir: mainDir, mainGitFile: mainGitFile) else {
+                throw invalid
+            }
+            mainRepoURL = mainDir
+        } else {
+            mainRepoURL = mainContainer
+        }
+
+        // Accept standard relative "../..[/]" as well as libgit2's canonical absolute "<common>[/]".
         let commondirRaw = try line(admin.appendingPathComponent("commondir"))
         let commondirValid: Bool
         if commondirRaw == "../.." || commondirRaw == "../../" {
@@ -650,13 +721,26 @@ enum GitWorktrees {
         }
         guard commondirValid else { throw invalid }
 
+        // Accept relative `../../../../<wtFolder>/.git` (sandbox-relocation-safe) or legacy absolute path.
         let gitdirRaw = try line(admin.appendingPathComponent("gitdir"))
-        guard hasCleanAbsolutePath(gitdirRaw) else { throw invalid }
-        let gitdirTarget = URL(fileURLWithPath: stripTrailingSlash(gitdirRaw), isDirectory: false)
-            .standardizedFileURL.resolvingSymlinksInPath()
-        guard gitdirTarget.path == git.path else { throw invalid }
+        let gitdirClean = stripTrailingSlash(gitdirRaw)
+        let gitdirValid: Bool
+        if gitdirClean.hasPrefix("../../../../") {
+            let parts = gitdirClean.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            gitdirValid = parts.count == 6 &&
+                parts[0] == ".." && parts[1] == ".." && parts[2] == ".." && parts[3] == ".." &&
+                parts[4] == canonicalRoot.lastPathComponent &&
+                parts[5] == ".git"
+        } else if hasCleanAbsolutePath(gitdirClean) {
+            let gitdirTarget = URL(fileURLWithPath: gitdirClean, isDirectory: false)
+                .standardizedFileURL.resolvingSymlinksInPath()
+            gitdirValid = gitdirTarget.path == git.path
+        } else {
+            gitdirValid = false
+        }
+        guard gitdirValid else { throw invalid }
 
-        guard try listWorktrees(main, base).contains(where: {
+        guard try listWorktrees(mainRepoURL, base).contains(where: {
             $0.name == adminName &&
             $0.appCreated &&
             $0.valid &&
@@ -674,23 +758,26 @@ enum GitWorktrees {
         guard (try? fm.attributesOfItem(atPath: repo.path)[.type] as? FileAttributeType) == .typeDirectory else {
             throw Failure("请选择有效的主项目目录")
         }
-        let gitDir = repo.appendingPathComponent(".git")
-        try ensureNotSymlink(gitDir, label: ".git 元数据")
-        guard (try? fm.attributesOfItem(atPath: gitDir.path)[.type] as? FileAttributeType) == .typeDirectory else {
-            throw Failure("工作树操作仅支持主仓库项目（需要项目内的 .git 目录）")
+        let desc = ProjectLayout.descriptor(for: repo)
+        guard desc.isMainRepository, let gitDir = desc.gitDirURL else {
+            throw Failure("工作树操作仅支持主仓库项目（需要主仓库的 Git 元数据目录）")
         }
-        let rootInput = (projectsRoot ?? repo.deletingLastPathComponent()).standardizedFileURL
+        try ensureNotSymlink(desc.containerURL, label: "主项目目录")
+        try ensureNotSymlink(gitDir, label: "Git 元数据")
+        guard (try? fm.attributesOfItem(atPath: gitDir.path)[.type] as? FileAttributeType) == .typeDirectory else {
+            throw Failure("工作树操作仅支持主仓库项目（需要主仓库的 Git 元数据目录）")
+        }
+        let rootInput = (projectsRoot ?? desc.projectsRootURL).standardizedFileURL
         try ensureNotSymlink(rootInput, label: "项目根目录")
         let root = rootInput.resolvingSymlinksInPath()
         try ensureNotSymlink(root, label: "项目根目录")
         guard (try? fm.attributesOfItem(atPath: root.path)[.type] as? FileAttributeType) == .typeDirectory else {
             throw Failure("项目根目录必须是本地目录")
         }
-        let repoParent = repo.deletingLastPathComponent()
-        guard try directoryID(repoParent) == directoryID(root) else {
+        guard try directoryID(desc.projectsRootURL) == directoryID(root) else {
             throw Failure("主项目必须直接位于指定的项目根目录下")
         }
-        return (repo, root)
+        return (desc.worktreeURL.standardizedFileURL.resolvingSymlinksInPath(), root)
     }
 
     private static func ensureNotSymlink(_ url: URL, label: String) throws {

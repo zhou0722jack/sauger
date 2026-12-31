@@ -51,7 +51,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
     private let registry = LocalRunSessionRegistry.shared
 
     var componentScopeProjectKey: String? {
-        workspaceMode == .project ? root.lastPathComponent : nil
+        workspaceMode == .project ? ProjectLayout.projectID(for: root) : nil
     }
     @Published private(set) var entries: [SimulatorEntry] = []
     @Published var selectedEntryID: String = ""
@@ -139,9 +139,9 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         self.ownerBotID = ownerBotID
         let cap = SimulatorCapabilityReport.inspect()
         self.capabilityReport = cap
-        let key = self.root.path
+        let key = ProjectLayout.stableSigningKey(for: self.root)
         let profiles = ProvisioningProfileStore.shared.list()
-        let cfg = ProjectSigningStore.shared.resolved(projectKey: key, status: cap.signingStatus, profiles: profiles)
+        let cfg = ProjectSigningStore.shared.resolved(workspaceRoot: self.root, status: cap.signingStatus, profiles: profiles)
         let detectedBundle = (try? Workspace(self.root, mode: workspaceMode))
             .map { SigningPreflightValidator.detectProjectBundleID(workspace: $0, folder: ".") }
             ?? SigningPreflightValidator.defaultBundleID
@@ -156,7 +156,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         )
         self.activeLocalRun = LocalRunSessionRegistry.shared.latestRecord(workspaceRoot: self.root)
         self.customDevicePresets = ComponentWorkspaceBridge.simulatorDevicePresets(
-            projectKey: workspaceMode == .project ? self.root.lastPathComponent : nil,
+            projectKey: workspaceMode == .project ? ProjectLayout.projectID(for: self.root) : nil,
             botID: ownerBotID
         )
         attachmentObserver = NotificationCenter.default.addObserver(
@@ -367,14 +367,14 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         let rootURL = root
         let mode = workspaceMode
         let folderPath = selectedEntry?.folderPath ?? "."
-        let key = canonicalRootPath
+        let key = ProjectLayout.stableSigningKey(for: root)
         let compProjectKey = componentScopeProjectKey
         let compBotID = ownerBotID
         let runner = guestRunner
         Task.detached(priority: .userInitiated) {
             let report = SimulatorCapabilityReport.inspect()
             let profiles = ProvisioningProfileStore.shared.list()
-            let cfg = ProjectSigningStore.shared.resolved(projectKey: key, status: report.signingStatus, profiles: profiles)
+            let cfg = ProjectSigningStore.shared.resolved(workspaceRoot: rootURL, status: report.signingStatus, profiles: profiles)
             let detected = (try? Workspace(rootURL, mode: mode))
                 .map { SigningPreflightValidator.detectProjectBundleID(workspace: $0, folder: folderPath) }
                 ?? SigningPreflightValidator.defaultBundleID
@@ -536,7 +536,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         }
         if let nativeID, let run = try? registry.record(runID: nativeID, workspaceRoot: root), run.launched || run.stage.isActive { _ = try? registry.stop(runID: nativeID, workspaceRoot: root) }
         let run = registry.create(action: "ipa_run_request", mode: .nativeRun, stage: .preparing,
-            workspaceRoot: root, projectName: root.lastPathComponent, targetPath: record.id.uuidString,
+            workspaceRoot: root, projectName: ProjectLayout.projectID(for: root), targetPath: record.id.uuidString,
             bundleID: record.bundleID, initialLog: "用户确认运行项目 IPA 副本")
         nativeID = run.id
         activeLocalRun = run
@@ -884,7 +884,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         }
         stopPreview(silent: true)
         let run = registry.create(action: "preview_run", mode: .interactivePreview, stage: .preparing,
-                                  workspaceRoot: root, projectName: root.lastPathComponent,
+                                  workspaceRoot: root, projectName: ProjectLayout.projectID(for: root),
                                   targetPath: entry.entryFile, bundleID: "", initialLog: "解析 \(entry.entryFile)")
         defer {
             let messages = diagnostics.map { $0.message } + consoleLogs

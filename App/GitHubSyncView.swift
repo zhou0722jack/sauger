@@ -38,7 +38,7 @@ struct GitHubSyncView: View {
                     GitHubAccountView()
                 } label: { LabeledContent("GitHub 账号",value:login ?? "登录") }
                 if !cloning {
-                    LabeledContent("项目",value:session.folder?.lastPathComponent ?? "未选择")
+                    LabeledContent("项目",value:session.activeProjectID ?? "未选择")
                     LabeledContent("本地分支",value:branch.isEmpty ? "未检出分支" : branch)
                     LabeledContent("origin",value:origin?.slug ?? "未配置 GitHub HTTPS")
                 }
@@ -105,7 +105,7 @@ struct GitHubSyncView: View {
             Button("确认") { execute(op) }
         } message: { op in
             if op == .bind {
-                Text("将 \(session.folder?.lastPathComponent ?? "") 的 origin 设置为 \(project?.url ?? "")。已有地址会被替换。")
+                Text("将 \(session.activeProjectID ?? "") 的 origin 设置为 \(project?.url ?? "")。已有地址会被替换。")
             } else if op == .push {
                 Text("将本地 \(branch) 的提交和历史推送至 \(project?.slug ?? "") 的同名分支。可能触发 Actions 构建。不会强制推送。")
             } else {
@@ -142,7 +142,7 @@ struct GitHubSyncView: View {
                     let url = try await Task.detached(priority:.userInitiated) {
                         try ProjectStore(documents:docs).clone(project,as:name,token:key)
                     }.value
-                    try session.select(url.lastPathComponent,openChat:false)
+                    try session.select(ProjectLayout.projectID(for: url),openChat:false)
                     session.creationReport = "已克隆 " + project.slug
                     session.task = nil
                     session.refreshProjects()

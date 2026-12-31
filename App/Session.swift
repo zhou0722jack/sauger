@@ -6,6 +6,10 @@ final class Session: ObservableObject {
     @Published var model = UserDefaults.standard.string(forKey:"model") ?? ""
     @Published private(set) var availableModels = [ModelInfo]()
     @Published private(set) var selectedModel: String?
+    var activeProjectID: String? {
+        folder.map { ProjectLayout.projectID(for: $0) }
+    }
+
     var activeModel: String {
         if let bot = currentBot {
             return selectedModel ?? (bot.model.isEmpty ? model : bot.model)
@@ -13,8 +17,8 @@ final class Session: ObservableObject {
         if let selectedModel, !selectedModel.isEmpty {
             return selectedModel
         }
-        if let folder {
-            return workspaceDefaultModel(folderID: folder.lastPathComponent)
+        if let folderID = activeProjectID {
+            return workspaceDefaultModel(folderID: folderID)
         }
         return model
     }
@@ -65,14 +69,14 @@ final class Session: ObservableObject {
         if currentBot != nil {
             return botWorkspaceResolution?.scopeProjectID
         }
-        return folder?.lastPathComponent
+        return activeProjectID
     }
 
     var activeWorkspaceTitle: String {
         if currentBot != nil {
             return botWorkspaceResolution?.displayLocation ?? "独立工作空间"
         }
-        return folder?.lastPathComponent ?? "Sauger"
+        return activeProjectID ?? "Sauger"
     }
 
     var activeBranch: String? {
@@ -163,7 +167,8 @@ final class Session: ObservableObject {
         guard let url, let store else {
             return (nil, "请先选择项目后再打开终端。")
         }
-        guard let verified = try? store.open(url.lastPathComponent),
+        let projectID = ProjectLayout.projectID(for: url)
+        guard let verified = try? store.open(projectID),
               verified.standardizedFileURL == url.standardizedFileURL,
               let fp = try? BotWorkspace.directoryFingerprint(verified) else {
             return (nil, "项目目录已变化或不可用，请刷新项目后重试。")
@@ -173,7 +178,7 @@ final class Session: ObservableObject {
                 rootPath: verified.standardizedFileURL.resolvingSymlinksInPath().path,
                 fingerprint: fp,
                 mode: .project,
-                scopeTitle: verified.lastPathComponent
+                scopeTitle: projectID
             ),
             nil
         )
@@ -430,8 +435,7 @@ final class Session: ObservableObject {
         let explicitChatModel = currentID.flatMap { WorkspaceModelDefaults.chatModelOverride(chatID: $0) }
         if let explicitChatModel {
             selectedModel = explicitChatModel
-        } else if currentBot == nil, let folder {
-            let folderID = folder.lastPathComponent
+        } else if currentBot == nil, let folderID = activeProjectID {
             selectedModel = WorkspaceModelDefaults.explicitDefaultModel(
                 folderID: folderID,
                 projectID: parentProjectID(for: folderID),
@@ -699,7 +703,7 @@ final class Session: ObservableObject {
             currentConversationSubagents = ConversationSubagentQuery.forConversation(
                 conversationID: id,
                 bot: currentBot,
-                project: currentBot == nil ? folder?.lastPathComponent : nil
+                project: currentBot == nil ? activeProjectID : nil
             )
         } else {
             currentConversationSubagents = []
@@ -764,9 +768,9 @@ final class Session: ObservableObject {
     @Published private(set) var otherConversations = [String:[Conversation]]()
     @Published private(set) var branches = [String:String]()
     private var sidebarScanTask: Task<Void,Never>?
-    var branch: String? { folder.flatMap { branches[$0.lastPathComponent] } }
+    var branch: String? { activeProjectID.flatMap { branches[$0] } }
     var isActiveWorktreeDetached: Bool {
-        guard let folderID = folder?.lastPathComponent else { return false }
+        guard let folderID = activeProjectID else { return false }
         for group in projectGroups {
             if let node = group.worktree(folderID: folderID) {
                 return node.detached
@@ -813,7 +817,7 @@ final class Session: ObservableObject {
     func sourceWorktree(for group: SidebarProjectGroup) -> SidebarWorktreeNode {
         ProjectWorktreeSelection.sourceWorktree(
             for: group,
-            activeFolderID: folder?.lastPathComponent,
+            activeFolderID: activeProjectID,
             lastSelectedWorktreeByProject: lastSelectedWorktreeByProject
         )
     }
@@ -857,7 +861,7 @@ final class Session: ObservableObject {
             }
             self.branches = updatedBranches
             WorkspaceModelDefaults.updateParentCache(from: scanned)
-            if let activeFolder = self.folder?.lastPathComponent,
+            if let activeFolder = self.activeProjectID,
                let activeGroup = scanned.first(where: { $0.worktree(folderID: activeFolder) != nil }) {
                 if self.lastSelectedWorktreeByProject[activeGroup.id] != activeFolder {
                     self.lastSelectedWorktreeByProject[activeGroup.id] = activeFolder
@@ -901,7 +905,7 @@ final class Session: ObservableObject {
     func openBrowser() -> SaugerBrowser {
         let current = browser ?? SaugerBrowser()
         current.configureComponentScope(
-            projectKey: currentBot == nil ? folder?.lastPathComponent : (botWorkspaceResolution?.binding?.folderID),
+            projectKey: currentBot == nil ? activeProjectID : (botWorkspaceResolution?.binding?.folderID),
             botID: currentBot?.id
         )
         browser = current
@@ -964,7 +968,7 @@ final class Session: ObservableObject {
     private var store: ProjectStore?
     private var turnID = UUID()
     var busy: Bool { task != nil }
-    var baseScope: String { ProjectChatCommands.ordinaryScope(folderID: folder?.lastPathComponent ?? "", endpoint: endpoint, globalModel: model) }
+    var baseScope: String { ProjectChatCommands.ordinaryScope(folderID: activeProjectID ?? "", endpoint: endpoint, globalModel: model) }
 
     var scope:String { currentBot.map { BotChats.workspaceTaskScope(botID:$0.id) } ?? baseScope }
     private var activeConversationScope: String {
@@ -1043,7 +1047,7 @@ final class Session: ObservableObject {
         let inheritedCatalog = catalog.isEmpty ? parent.availableModels : catalog
         loadConversation(state)
         if availableModels.isEmpty { availableModels = inheritedCatalog }
-        let parentDefault = parent.folder.map { parent.workspaceDefaultModel(folderID: $0.lastPathComponent) } ?? parent.model
+        let parentDefault = parent.activeProjectID.map { parent.workspaceDefaultModel(folderID: $0) } ?? parent.model
         if !inheritedModel.isEmpty && (inheritedModel != model || inheritedModel != parentDefault) {
             selectedModel = inheritedModel
             WorkspaceModelDefaults.setChatModelOverride(inheritedModel, chatID: state.id)
@@ -1092,7 +1096,8 @@ final class Session: ObservableObject {
             return
         }
         do {
-            let verified = try store.open(folder.lastPathComponent)
+            let folderID = ProjectLayout.projectID(for: folder)
+            let verified = try store.open(folderID)
             guard verified.standardizedFileURL == folder.standardizedFileURL else {
                 error = "项目目录已变化，请刷新项目后重试。"
                 return
@@ -1133,7 +1138,7 @@ final class Session: ObservableObject {
                 autoTitle:initialTitle
             )
             splitSession = secondary
-            refreshConversationList(for:targetScope,project:folder.lastPathComponent)
+            refreshConversationList(for:targetScope,project:folderID)
         } catch {
             self.error = error.localizedDescription
         }
@@ -1142,7 +1147,7 @@ final class Session: ObservableObject {
     func closeSplitChat() {
         guard let secondary = splitSession else { return }
         let targetScope = secondary.scope
-        let targetProject = secondary.folder?.lastPathComponent
+        let targetProject = secondary.activeProjectID
         secondary.shutdownForClose()
         splitSession = nil
         if let targetProject {
@@ -1302,7 +1307,7 @@ final class Session: ObservableObject {
         let result = try await Task.detached(priority: .userInitiated) {
             try await store.createProject(name, initialCommitAuthor: initialCommitAuthor)
         }.value
-        let folderID = result.url.lastPathComponent
+        let folderID = result.id
         WorkspaceModelDefaults.setProjectModel(defaultModel, projectID: folderID, endpoint: endpoint)
         WorkspaceModelDefaults.setCachedParentProject(folderID, for: folderID)
         WorkspaceModelDefaults.setLastSelectedWorktree(folderID, projectID: folderID)
@@ -1434,6 +1439,70 @@ final class Session: ObservableObject {
         return created
     }
 
+    func preflightLegacyMigration(projectID: String) -> ProjectMigration.Preflight {
+        guard let store else {
+            return ProjectMigration.Preflight(
+                projectID: projectID,
+                currentLayout: .plainFolder,
+                canMigrate: false,
+                blockingReasons: ["项目目录不可用"],
+                warnings: [],
+                linkedWorktrees: [],
+                currentBranch: nil,
+                hasLegacyNativeBuilds: false,
+                summary: "项目目录不可用"
+            )
+        }
+        return ProjectMigration.preflight(projectID: projectID, in: store, botStore: .shared)
+    }
+
+    @discardableResult
+    func migrateLegacyProject(_ projectID: String) async throws -> ProjectMigration.Result {
+        guard !isSecondary else { throw Failure("请在主会话中执行项目迁移") }
+        guard !busy else { throw Failure("当前会话正在运行，请等待完成后再执行迁移。") }
+        guard !workspaceOperationBusy else { throw Failure("另一个项目或工作树操作正在进行，请稍候") }
+        if let split = splitSession, split.busy {
+            throw Failure("分屏会话正在运行，请先停止或关闭分屏后再迁移。")
+        }
+        if let term = splitTerminal, term.isRunning {
+            throw Failure("分屏终端正在运行命令，请先停止或关闭终端后再迁移。")
+        }
+        if let sim = splitSimulator, sim.isBuilding {
+            throw Failure("模拟器正在执行原生构建，请先停止或关闭模拟器后再迁移。")
+        }
+        guard let store else { throw Failure("项目目录不可用") }
+
+        let wasSelectedMain = (activeProjectID == projectID)
+        // Release idle split panes before moving directory handles on disk.
+        if splitSession != nil { closeSplitChat() }
+        if splitTerminal != nil { closeSplitTerminal() }
+        if splitSimulator != nil { closeSplitSimulator() }
+
+        workspaceOperationBusy = true
+        defer { workspaceOperationBusy = false }
+
+        let result = try await Task.detached(priority: .userInitiated) {
+            try ProjectMigration.migrate(
+                projectID: projectID,
+                in: store,
+                botStore: .shared,
+                signingStore: .shared
+            )
+        }.value
+
+        projects = try store.projects()
+        if wasSelectedMain {
+            folder = result.worktreeURL
+            changes = ""
+            diagnostics = ""
+        }
+        creationReport = result.report
+        refreshBots()
+        refreshBotWorkspace()
+        updateSidebar()
+        return result
+    }
+
     func select(_ name: String, openChat: Bool = true, preservingBot: BotIdentity? = nil) throws {
         guard !isSecondary else { throw Failure("请在主会话中切换项目") }
         guard let store else { throw Failure("项目目录不可用") }
@@ -1474,17 +1543,17 @@ final class Session: ObservableObject {
     }
 
     func previewProject() throws -> URL {
-        guard let folder, let store else { throw Failure("请先选择项目") }
-        return try store.open(folder.lastPathComponent)
+        guard let projectID = activeProjectID, let store else { throw Failure("请先选择项目") }
+        return try store.open(projectID)
     }
 
     private func activeProject() -> URL? {
-        guard let folder, let store else {
+        guard let projectID = activeProjectID, let store else {
             if !isSecondary { tab = 1 }
             return nil
         }
         do {
-            return try store.open(folder.lastPathComponent)
+            return try store.open(projectID)
         } catch {
             if !isSecondary {
                 refreshProjects()
@@ -1571,7 +1640,7 @@ final class Session: ObservableObject {
         guard let folder, let journal else { return }
         do {
             let targetScope = scope
-            let project = folder.lastPathComponent
+            let project = ProjectLayout.projectID(for: folder)
             let existing = try journal.list(scope:targetScope)
             let protectedID = splitSession.flatMap { $0.scope == targetScope ? $0.currentID : nil }
             let isBlocked: (String) -> Bool = { id in
@@ -1616,7 +1685,7 @@ final class Session: ObservableObject {
             }
             guard let folder else { return }
             let id = try journal.create(scope:scope)
-            let folderID = folder.lastPathComponent
+            let folderID = ProjectLayout.projectID(for: folder)
             if let explicitDefault = WorkspaceModelDefaults.explicitDefaultModel(
                 folderID: folderID,
                 projectID: parentProjectID(for: folderID),
@@ -1636,7 +1705,7 @@ final class Session: ObservableObject {
                 error = "该会话已在分屏中打开，请先关闭分屏后再切换。"
                 return
             }
-            if let project = folder?.lastPathComponent, ProjectChatStatus.shared.isRunning(chatID:id,project:project) {
+            if let project = activeProjectID, ProjectChatStatus.shared.isRunning(chatID:id,project:project) {
                 error = "该会话正在运行中，请等待完成后再切换。"
                 return
             }
@@ -1708,7 +1777,7 @@ final class Session: ObservableObject {
                 options = keptOptions
                 updateContext()
                 refreshTitleList()
-                if let project = folder?.lastPathComponent {
+                if let project = activeProjectID {
                     parentSession?.refreshConversationList(for:scope,project:project)
                 }
             } else {
@@ -1787,7 +1856,7 @@ final class Session: ObservableObject {
     }
 
     private func updateContext() {
-        let projectKey = currentBot == nil ? folder?.lastPathComponent : botWorkspaceResolution?.binding?.folderID
+        let projectKey = currentBot == nil ? activeProjectID : botWorkspaceResolution?.binding?.folderID
         let allSpecs = Tools.specs(customPatch:customPatch) + ProjectSkills.specs() + TurnTools.specs(autonomous:workerCount == 4, projectKey: projectKey, botID: currentBot?.id)
         let active = DynamicToolsets.previouslyActivated(in: history)
         let specs = DynamicToolsets.visibleSpecs(from: allSpecs, active: active)
@@ -1947,7 +2016,7 @@ final class Session: ObservableObject {
 
     private func receive(_ event: Activity, id: UUID) {
         guard id == turnID, task?.isCancelled == false else { return }
-        if isSecondary, let runID = activeStatusRunID, let conversation = currentID, let project = folder?.lastPathComponent {
+        if isSecondary, let runID = activeStatusRunID, let conversation = currentID, let project = activeProjectID {
             ProjectChatStatus.shared.record(chatID:conversation,project:project,event:event,runID:runID)
         }
         switch event {
@@ -2060,7 +2129,7 @@ final class Session: ObservableObject {
             guard let projectFolder = activeProject() else { return }
             executionRoot = projectFolder
             workspaceMode = .project
-            executionScopeID = projectFolder.lastPathComponent
+            executionScopeID = ProjectLayout.projectID(for: projectFolder)
             expectedBinding = nil
             rootFingerprint = nil
         }
@@ -2326,7 +2395,7 @@ extension Session {
     private func projectActions(store:ProjectStore,origin:String,turn:UUID,folder:URL,agent:Agent,
                                 runtime:BotRuntime?,review:@escaping (Review) async -> String?) -> ProjectActions {
         let standalone = runtime?.workspaceMode == .botIsolated
-        let current = standalone ? "" : folder.lastPathComponent
+        let current = standalone ? "" : ProjectLayout.projectID(for: folder)
         let projectKey: String? = standalone ? nil : current
         let expectedPath = folder.standardizedFileURL.resolvingSymlinksInPath().path
         var specs = ProjectDirectoryTools.specs() + ProjectChatCommands.specs()
@@ -2695,11 +2764,11 @@ extension Session {
 
     func refreshBotGroups() {
         guard !isSecondary else { return }
-        guard let folder, !endpoint.isEmpty else {
+        guard let projectID = activeProjectID, !endpoint.isEmpty else {
             botGroups = []
             return
         }
-        botGroups = (try? BotGroups(project:folder.lastPathComponent,endpoint:endpoint).list()) ?? []
+        botGroups = (try? BotGroups(project:projectID,endpoint:endpoint).list()) ?? []
     }
 
     func isCurrentBotHomeChat() -> Bool {

@@ -254,6 +254,16 @@ enum ProjectDirectoryTools {
 
     private static func readGitInfo(project: ProjectStore.Project, rootCanonical: URL,
                                     resolvedURL: URL) -> GitInfo {
+        if project.layout == .containerGit {
+            guard let headData = readHeadBytes(rootCanonical: rootCanonical,
+                                               projectID: project.id,
+                                               gitSubdir: ProjectLayout.containerGitName,
+                                               resolvedContainer: project.containerURL.standardizedFileURL.resolvingSymlinksInPath()) else {
+                return GitInfo(isRepository: project.isRepository, branch: nil, detached: false)
+            }
+            let head = parseHead(headData)
+            return GitInfo(isRepository: project.isRepository, branch: head.branch, detached: head.detached)
+        }
         let fm = FileManager.default
         let gitURL = resolvedURL.appendingPathComponent(".git", isDirectory: false)
         let gitPath = filePath(gitURL)
@@ -273,14 +283,15 @@ enum ProjectDirectoryTools {
         }
         guard let headData = readHeadBytes(rootCanonical: rootCanonical,
                                            projectID: project.id,
-                                           resolvedProject: resolvedURL) else {
+                                           gitSubdir: ".git",
+                                           resolvedContainer: resolvedURL) else {
             return GitInfo(isRepository: project.isRepository, branch: nil, detached: false)
         }
         let head = parseHead(headData)
         return GitInfo(isRepository: project.isRepository, branch: head.branch, detached: head.detached)
     }
 
-    private static func readHeadBytes(rootCanonical: URL, projectID: String, resolvedProject: URL) -> Data? {
+    private static func readHeadBytes(rootCanonical: URL, projectID: String, gitSubdir: String, resolvedContainer: URL) -> Data? {
         #if canImport(Darwin)
         let rootFD = Darwin.open(filePath(rootCanonical), O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard rootFD >= 0 else { return nil }
@@ -290,7 +301,7 @@ enum ProjectDirectoryTools {
         guard projectFD >= 0 else { return nil }
         defer { Darwin.close(projectFD) }
 
-        let gitFD = openat(projectFD, ".git", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        let gitFD = openat(projectFD, gitSubdir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard gitFD >= 0 else { return nil }
         defer { Darwin.close(gitFD) }
 
@@ -326,7 +337,7 @@ enum ProjectDirectoryTools {
         return data.isEmpty ? nil : data
         #else
         let fm = FileManager.default
-        let headURL = resolvedProject.appendingPathComponent(".git", isDirectory: true)
+        let headURL = resolvedContainer.appendingPathComponent(gitSubdir, isDirectory: true)
             .appendingPathComponent("HEAD", isDirectory: false)
         guard !isSymbolicLink(headURL) else { return nil }
         let headPath = filePath(headURL)
@@ -338,7 +349,7 @@ enum ProjectDirectoryTools {
             return nil
         }
         let resolvedHead = headURL.standardizedFileURL.resolvingSymlinksInPath()
-        guard resolvedHead.pathComponents == resolvedProject.pathComponents + [".git", "HEAD"],
+        guard resolvedHead.pathComponents == resolvedContainer.pathComponents + [gitSubdir, "HEAD"],
               let data = try? Data(contentsOf: headURL),
               (1...maxHeadBytes).contains(data.count) else {
             return nil
@@ -412,13 +423,21 @@ enum ProjectDirectoryTools {
         guard attrs[.type] as? FileAttributeType == .typeDirectory else {
             throw Failure("项目必须是本地目录")
         }
+        let desc = ProjectLayout.descriptor(for: url)
+        guard !isSymbolicLink(desc.containerURL) else {
+            throw Failure("不允许访问符号链接项目")
+        }
         let resolved = url.standardizedFileURL.resolvingSymlinksInPath()
         let rootParts = rootCanonical.pathComponents
         let childParts = resolved.pathComponents
-        guard childParts.count == rootParts.count + 1,
-              childParts.starts(with: rootParts),
-              childParts.last == url.lastPathComponent else {
-            throw Failure("项目路径超出“项目”目录")
+        if desc.layout == .containerGit {
+            guard childParts == rootParts + [desc.id, ProjectLayout.containerMainName] else {
+                throw Failure("项目路径超出“项目”目录")
+            }
+        } else {
+            guard childParts == rootParts + [url.lastPathComponent] else {
+                throw Failure("项目路径超出“项目”目录")
+            }
         }
         return resolved
     }

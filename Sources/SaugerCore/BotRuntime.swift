@@ -48,7 +48,7 @@ struct BotRuntime {
         self.expectedBinding = expectedBinding
         self.expectedRootFingerprint = expectedRootFingerprint
         self.enforceBinding = enforceBinding
-        project = scopeProject ?? (workspaceMode == .botIsolated ? BotWorkspace.standaloneScopeID(botID: bot.id) : root.lastPathComponent)
+        project = scopeProject ?? (workspaceMode == .botIsolated ? BotWorkspace.standaloneScopeID(botID: bot.id) : ProjectLayout.projectID(for: root))
         policy = try BotGates.policy(botID:bot.id,store:store)
         workers = BotWorkers(botID:bot.id,project:project,endpoint:agent.connection.endpoint.absoluteString,store:store)
         let docs = try BotDocuments(botID:bot.id,directory:documentsDirectory).guidance()
@@ -135,7 +135,7 @@ struct BotRuntime {
         var all = specs
         all += BotWorkers.specs() + BotRunBinding.specs()
         all += BotMailbox.specs() + BotGates.specs() + BotOrchestration.specs()
-        let scopedProjectKey = workspaceMode == .project ? root.lastPathComponent : nil
+        let scopedProjectKey = workspaceMode == .project ? ProjectLayout.projectID(for: root) : nil
         let filtered = try BotConnectors.filter(
             all,
             botID: bot.id,
@@ -182,7 +182,7 @@ struct BotRuntime {
             })
         }
         if name.hasPrefix("mcp_") {
-            let scopedProjectKey = workspaceMode == .project ? root.lastPathComponent : nil
+            let scopedProjectKey = workspaceMode == .project ? ProjectLayout.projectID(for: root) : nil
             return try await BotConnectors.runMCP(
                 name,
                 args,

@@ -16,7 +16,11 @@ struct SidebarWorktreeNode: Identifiable, Equatable, Sendable {
 
     var displayName: String {
         if isMain {
-            return isRepository ? "master" : "本地目录"
+            guard isRepository else { return "本地目录" }
+            if let branch = actualBranch?.trimmingCharacters(in: .whitespacesAndNewlines), !branch.isEmpty {
+                return branch
+            }
+            return detached ? "分离 HEAD" : "main"
         }
         return folderID
     }
@@ -145,14 +149,19 @@ enum ProjectWorktreeGrouper {
         var groups = [SidebarProjectGroup]()
         groups.reserveCapacity(projects.count)
         for project in projects where !claimed.contains(project.id) {
+            let fallbackHead: (branch: String?, detached: Bool) = {
+                if let cached = branches[project.id], !cached.isEmpty { return (cached, false) }
+                guard project.isRepository else { return (nil, false) }
+                return readHeadFallback(at: project.url)
+            }()
             let mainNode = SidebarWorktreeNode(
                 folderID: project.id,
                 url: project.url,
                 projectID: project.id,
                 isMain: true,
                 isRepository: project.isRepository,
-                actualBranch: branches[project.id],
-                detached: false,
+                actualBranch: fallbackHead.branch,
+                detached: fallbackHead.detached,
                 adminName: nil
             )
             let linked = childrenByMain[project.id] ?? []
@@ -207,11 +216,20 @@ enum ProjectWorktreeGrouper {
                 let adminCanonical = adminURL.standardizedFileURL.resolvingSymlinksInPath()
                 let worktreesDir = adminCanonical.deletingLastPathComponent()
                 let commonDir = worktreesDir.deletingLastPathComponent()
-                let ownerMain = commonDir.deletingLastPathComponent()
+                let ownerContainer = commonDir.deletingLastPathComponent()
+                let ownerMainWorktree: URL
+                if commonDir.lastPathComponent == ProjectLayout.containerGitName {
+                    ownerMainWorktree = ownerContainer
+                        .appendingPathComponent(ProjectLayout.containerMainName, isDirectory: true)
+                        .standardizedFileURL.resolvingSymlinksInPath()
+                } else if commonDir.lastPathComponent == ".git" {
+                    ownerMainWorktree = ownerContainer.standardizedFileURL.resolvingSymlinksInPath()
+                } else {
+                    continue
+                }
                 guard worktreesDir.lastPathComponent == "worktrees",
-                      commonDir.lastPathComponent == ".git",
                       adminCanonical.lastPathComponent == entry.name,
-                      ownerMain.path == mainCanonical.path else {
+                      ownerMainWorktree.path == mainCanonical.path else {
                     continue
                 }
                 claimedSiblings.insert(folderName)
@@ -270,25 +288,14 @@ enum ProjectWorktreeGrouper {
 
     static func isMainGitDirectory(_ project: ProjectStore.Project) -> Bool {
         guard project.isRepository else { return false }
-        let fm = FileManager.default
-        let gitURL = project.url.appendingPathComponent(".git")
-        if (try? fm.destinationOfSymbolicLink(atPath: gitURL.path)) != nil {
-            return false
-        }
-        guard (try? fm.attributesOfItem(atPath: gitURL.path)[.type] as? FileAttributeType) == .typeDirectory else {
-            return false
-        }
-        return fm.fileExists(atPath: gitURL.appendingPathComponent("HEAD").path)
+        let desc = ProjectLayout.descriptor(for: project.url)
+        return desc.isMainRepository
     }
 
     static func isLinkedGitFile(_ project: ProjectStore.Project) -> Bool {
         guard project.isRepository else { return false }
-        let fm = FileManager.default
-        let gitURL = project.url.appendingPathComponent(".git")
-        if (try? fm.destinationOfSymbolicLink(atPath: gitURL.path)) != nil {
-            return false
-        }
-        return (try? fm.attributesOfItem(atPath: gitURL.path)[.type] as? FileAttributeType) == .typeRegular
+        let desc = ProjectLayout.descriptor(for: project.url)
+        return desc.layout == .legacyLinkedWorktree
     }
 
     private static func isCommitSHA(_ value: String) -> Bool {
@@ -298,30 +305,11 @@ enum ProjectWorktreeGrouper {
     }
 
     private static func readHeadFallback(at url: URL) -> (branch: String?, detached: Bool) {
-        let fm = FileManager.default
-        let gitURL = url.appendingPathComponent(".git")
-        guard (try? fm.destinationOfSymbolicLink(atPath: gitURL.path)) == nil,
-              (try? fm.attributesOfItem(atPath: gitURL.path)[.type] as? FileAttributeType) == .typeDirectory else {
+        let desc = ProjectLayout.descriptor(for: url)
+        guard let gitDir = desc.gitDirURL else {
             return (nil, false)
         }
-        let headURL = gitURL.appendingPathComponent("HEAD")
-        guard (try? fm.destinationOfSymbolicLink(atPath: headURL.path)) == nil,
-              let text = try? String(contentsOf: headURL, encoding: .utf8)
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-              !text.isEmpty else {
-            return (nil, false)
-        }
-        if text.hasPrefix("ref:") {
-            let target = text.dropFirst(4).trimmingCharacters(in: .whitespaces)
-            if target.hasPrefix("refs/heads/") {
-                return (String(target.dropFirst("refs/heads/".count)), false)
-            }
-            return (nil, false)
-        }
-        if isCommitSHA(text.lowercased()) {
-            return (nil, true)
-        }
-        return (nil, false)
+        return ProjectLayout.readMainHead(gitDir: gitDir)
     }
 }
 

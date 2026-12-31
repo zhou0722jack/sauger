@@ -110,7 +110,7 @@ final class SidebarWorkspaceTests: XCTestCase {
 
         let agentGroup = try XCTUnwrap(groups.first { $0.id == "agent" })
         XCTAssertEqual(agentGroup.worktrees.map(\.folderID), ["agent", "feat-ui", "sauger"])
-        XCTAssertEqual(agentGroup.mainWorktree.displayName, "master")
+        XCTAssertEqual(agentGroup.mainWorktree.displayName, "main")
         XCTAssertEqual(agentGroup.mainWorktree.actualBranch, "main")
         XCTAssertTrue(agentGroup.mainWorktree.isMain)
         XCTAssertEqual(agentGroup.worktree(folderID: "sauger")?.displayName, "sauger")
@@ -235,14 +235,19 @@ final class SidebarWorkspaceTests: XCTestCase {
     func testProjectCreationUnbornVsValidatedInitialReadmeCommit() async throws {
         let store = try ProjectStore(documents: baseDir)
 
-        // Missing Git identity -> unborn main repo with guidance, never fabricates author.
+        // Missing Git identity -> unborn main repo with visible git/main/Builds/IPA container layout.
         let unborn = try await store.createProject("agent", initialCommitAuthor: nil)
         XCTAssertFalse(unborn.initialCommitCreated)
+        XCTAssertEqual(unborn.id, "agent")
         XCTAssertTrue(unborn.report.contains("main"))
         XCTAssertTrue(unborn.report.contains("尚无提交"))
         XCTAssertEqual(
-            try String(contentsOf: unborn.url.appendingPathComponent(".git/HEAD"), encoding: .utf8),
+            try String(contentsOf: unborn.containerURL.appendingPathComponent("git/HEAD"), encoding: .utf8),
             "ref: refs/heads/main\n"
+        )
+        XCTAssertEqual(
+            try String(contentsOf: unborn.url.appendingPathComponent(".git"), encoding: .utf8),
+            "gitdir: ../git\n"
         )
         XCTAssertEqual(
             try String(contentsOf: unborn.url.appendingPathComponent("README.md"), encoding: .utf8),
@@ -282,7 +287,7 @@ final class SidebarWorkspaceTests: XCTestCase {
         XCTAssertEqual(capturedAuthor, GitAuthor(name: "Ada Lovelace", email: "ada@example.invalid"))
         XCTAssertTrue(committed.report.contains("首次提交"))
         XCTAssertEqual(
-            try String(contentsOf: committed.url.appendingPathComponent(".git/HEAD"), encoding: .utf8),
+            try String(contentsOf: committed.containerURL.appendingPathComponent("git/HEAD"), encoding: .utf8),
             "ref: refs/heads/main\n"
         )
         // Must never create a separate master branch or folder.

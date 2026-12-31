@@ -68,7 +68,7 @@ struct TurnSnapshot: Sendable {
         #if canImport(Darwin)
         if let inode = info[.systemFileNumber] as? NSNumber,
            let volume = info[.systemNumber] as? NSNumber {
-            return "\(volume):\(inode):\(root.lastPathComponent)"
+            return "\(volume):\(inode):\(ProjectLayout.projectID(for: root))"
         }
         #endif
         return root.standardizedFileURL.resolvingSymlinksInPath().path

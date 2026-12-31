@@ -44,7 +44,7 @@ struct SkillsView: View {
                     )
                 }
             } header: {
-                Text(root.lastPathComponent)
+                Text(ProjectLayout.projectID(for: root))
             } footer: {
                 Text("模型可按文件路径从根目录向下读取各级指令。")
             }

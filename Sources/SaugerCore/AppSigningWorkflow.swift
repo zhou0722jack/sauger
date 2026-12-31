@@ -140,11 +140,67 @@ final class ProjectSigningStore: @unchecked Sendable {
         return dir.appendingPathComponent("configs.json")
     }
 
+    func explicitConfig(projectKey: String) -> ProjectSigningConfig? {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        return loadAllLocked()[projectKey]
+    }
+
+    func hasExplicitConfig(projectKey: String) -> Bool {
+        explicitConfig(projectKey: projectKey) != nil
+    }
+
     func load(projectKey: String) -> ProjectSigningConfig {
         Self.lock.lock()
         defer { Self.lock.unlock() }
         let all = loadAllLocked()
         return all[projectKey] ?? ProjectSigningConfig(projectKey: projectKey)
+    }
+
+    /// Loads per-project signing config using a sandbox-relocation-safe stable key
+    /// (`sauger-project-v2:<id>` for projects under `项目/`) while falling back to
+    /// historical absolute worktree/container paths and suffix matches across container UUID changes.
+    func load(workspaceRoot: URL) -> ProjectSigningConfig {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        let all = loadAllLocked()
+        let stableKey = ProjectLayout.stableSigningKey(for: workspaceRoot)
+        for key in ProjectLayout.legacySigningKeys(for: workspaceRoot) {
+            if let found = all[key] {
+                return rekeyed(found, to: stableKey)
+            }
+        }
+        let desc = ProjectLayout.descriptor(for: workspaceRoot)
+        if desc.projectsRootURL.lastPathComponent == "项目" {
+            let suffixes = [
+                "/项目/\(desc.id)/\(ProjectLayout.containerMainName)",
+                "/项目/\(desc.id)"
+            ]
+            let matched = all.values
+                .filter { cfg in suffixes.contains(where: { cfg.projectKey.hasSuffix($0) }) }
+                .max { $0.updatedAt < $1.updatedAt }
+            if let matched {
+                return rekeyed(matched, to: stableKey)
+            }
+        }
+        return ProjectSigningConfig(projectKey: stableKey)
+    }
+
+    private func rekeyed(_ source: ProjectSigningConfig, to key: String) -> ProjectSigningConfig {
+        guard source.projectKey != key else { return source }
+        var copy = ProjectSigningConfig(
+            projectKey: key,
+            autoSignEnabled: source.autoSignEnabled,
+            selectedProfileID: source.selectedProfileID,
+            bundleIdentifierOverride: source.bundleIdentifierOverride,
+            targetDeviceUDID: source.targetDeviceUDID,
+            requestedEntitlements: source.requestedEntitlements,
+            updatedAt: source.updatedAt
+        )
+        copy.automaticProfileID = source.automaticProfileID
+        copy.automaticBundleID = source.automaticBundleID
+        copy.useProjectBundleID = source.useProjectBundleID
+        return copy
     }
 
     // Read, reconcile and persist under one lock so a background refresh cannot undo editing.
@@ -153,6 +209,17 @@ final class ProjectSigningStore: @unchecked Sendable {
         Self.lock.lock()
         defer { Self.lock.unlock() }
         let previous = load(projectKey: projectKey)
+        var next = previous
+        next.reconcile(status, profiles: profiles, now: now)
+        if next != previous { try? save(next) }
+        return next
+    }
+
+    func resolved(workspaceRoot: URL, status: SigningCertificateStatus,
+                  profiles: [ProvisioningProfileMetadata], now: Date = Date()) -> ProjectSigningConfig {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        let previous = load(workspaceRoot: workspaceRoot)
         var next = previous
         next.reconcile(status, profiles: profiles, now: now)
         if next != previous { try? save(next) }

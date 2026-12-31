@@ -35,7 +35,7 @@ struct DatabaseView: View {
                             .disabled(name.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
                     }
                 } header: {
-                    Text(root.lastPathComponent)
+                    Text(ProjectLayout.projectID(for: root))
                 } footer: {
                     Text("新数据库保存在项目根目录，可打开项目中的 .sqlite、.sqlite3、.db、.db3 文件。")
                 }

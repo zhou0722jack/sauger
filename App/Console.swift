@@ -81,7 +81,7 @@ struct Console: View {
                 }.font(.body.monospaced()).padding()
             }
             .background(ink)
-            .navigationTitle(folder.lastPathComponent)
+            .navigationTitle(ProjectLayout.projectID(for: folder))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement:.cancellationAction) { Button("完成") { dismiss() }.accessibilityIdentifier("terminal-close") }

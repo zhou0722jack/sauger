@@ -71,7 +71,7 @@ struct DevelopmentServerView: View {
                     controls(url)
                 } else {
                     Section {
-                        LabeledContent("项目",value:root.lastPathComponent)
+                        LabeledContent("项目",value:ProjectLayout.projectID(for: root))
                         LabeledContent("网页目录") {
                             TextField("项目根目录",text:$folder).accessibilityIdentifier("server-root")
                         }

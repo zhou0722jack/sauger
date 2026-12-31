@@ -20,8 +20,8 @@ struct NewBotGroupSheet: View {
     private let sheetSurface = Color(red: 0.955, green: 0.955, blue: 0.965)
 
     private var store: BotGroups? {
-        guard let folder = session.folder, !session.endpoint.isEmpty else { return nil }
-        return BotGroups(project: folder.lastPathComponent, endpoint: session.endpoint)
+        guard let projectID = session.activeProjectID, !session.endpoint.isEmpty else { return nil }
+        return BotGroups(project: projectID, endpoint: session.endpoint)
     }
 
     private var selectedBots: [BotIdentity] {

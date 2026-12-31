@@ -91,7 +91,8 @@ enum GitHubTools {
         do { try Tools.validate(args,against:spec) }
         catch { throw Failure("GitHub 参数无效。请勿传入令牌或强推选项。") }
         let root = workspace.root
-        let local = root.lastPathComponent
+        let desc = ProjectLayout.descriptor(for: root)
+        let local = desc.id
         guard visible(local) else { throw Failure("项目名称包含不可显示字符") }
 
         func authorize(_ title: String, _ details: String, requiresLogin: Bool) async throws -> String {
@@ -137,7 +138,7 @@ enum GitHubTools {
         if name == "github_clone" {
             let repo = try GitHubProject(args["repository"] as? String ?? "")
             let project = args["project_name"] as? String ?? repo.name
-            let parent = root.deletingLastPathComponent()
+            let parent = desc.projectsRootURL
             guard parent.lastPathComponent == "项目", !project.isEmpty, project.utf8.count <= 160,
                   project == project.trimmingCharacters(in:.whitespacesAndNewlines),
                   !project.hasPrefix("."), !project.hasSuffix("."), visible(project),
@@ -153,7 +154,8 @@ enum GitHubTools {
             }
             try Task.checkCancellation()
             let result = try git.clone(store,repo,project,key)
-            return try json(["operation":"clone","repository":repo.slug,"new_project":result.lastPathComponent,
+            let newProjectID = ProjectLayout.projectID(for: result)
+            return try json(["operation":"clone","repository":repo.slug,"new_project":newProjectID,
                              "current_project":local])
         }
 

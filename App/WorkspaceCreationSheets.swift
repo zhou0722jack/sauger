@@ -251,7 +251,7 @@ struct NewProjectSheet: View {
                 } header: {
                     Text("项目名称")
                 } footer: {
-                    Text("在 Sauger 文稿中新建本地 Git 仓库，默认分支为 main。仓库根目录即主工作树（侧栏显示为 master 和房子标记），不另建 master 分支或目录，也不推送远端。")
+                    Text("在 Sauger 文稿中新建本地 Git 项目容器（含可见的 git / main / Builds / IPA 子目录，main/.git 以相对路径指向 ../git），默认分支为 main；主工作区目录名固定为 main，侧栏按 Git 实际读取显示当前分支，不推送远端。")
                 }
 
                 Section {

@@ -234,18 +234,22 @@ actor IPAContainerStore {
         self.registry = registry
     }
 
-    private func library(_ workspace: Workspace) throws -> URL {
-        // The random iOS home directory prefix may change across updates.
-        let path = workspace.root.path
+    private func appSupportKey(for path: String, mode: Workspace.Mode) -> String {
         let home = URL(fileURLWithPath: NSHomeDirectory()).resolvingSymlinksInPath().path + "/"
-        let key = workspace.mode.rawValue + "|" + (path.hasPrefix(home) ? "~/" + path.dropFirst(home.count) : path)
+        return mode.rawValue + "|" + (path.hasPrefix(home) ? "~/" + path.dropFirst(home.count) : path)
+    }
+
+    private func appSupportFolder(for key: String, workspace: Workspace, create: Bool) throws -> URL {
         let folder = base.appendingPathComponent(NativeZip.digest(Data(key.utf8)))
+        let desc = ProjectLayout.descriptor(for: workspace.root)
+        let containerParts = desc.containerURL.standardizedFileURL.resolvingSymlinksInPath().pathComponents
         for directory in [base, folder] {
             let resolved = directory.resolvingSymlinksInPath().pathComponents
             guard !resolved.starts(with: workspace.root.pathComponents),
-                  !workspace.root.pathComponents.starts(with: resolved)
+                  !workspace.root.pathComponents.starts(with: resolved),
+                  !(desc.layout == .containerGit && (resolved.starts(with: containerParts) || containerParts.starts(with: resolved)))
             else { throw Failure("IPA 存储目录与项目重叠") }
-            if !fm.fileExists(atPath: directory.path) {
+            if create && !fm.fileExists(atPath: directory.path) {
                 try fm.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
                 #if os(iOS)
                 var url = directory
@@ -254,46 +258,144 @@ actor IPAContainerStore {
                 try url.setResourceValues(values)
                 #endif
             }
-            guard try fm.attributesOfItem(atPath: directory.path)[.type] as? FileAttributeType == .typeDirectory
-            else { throw Failure("IPA 存储目录不可用") }
+            if fm.fileExists(atPath: directory.path) {
+                guard try fm.attributesOfItem(atPath: directory.path)[.type] as? FileAttributeType == .typeDirectory
+                else { throw Failure("IPA 存储目录不可用") }
+            }
         }
         return folder
     }
 
+    private func appSupportLibrary(_ workspace: Workspace) throws -> URL {
+        let key = appSupportKey(for: workspace.root.path, mode: workspace.mode)
+        return try appSupportFolder(for: key, workspace: workspace, create: true)
+    }
+
+    /// Visible `<container>/IPA` library for `.containerGit` projects so imported IPAs appear
+    /// genuinely inside Apple's Files app and travel with the project across sandbox moves.
+    private func visibleContainerIPALibrary(_ workspace: Workspace) throws -> URL? {
+        guard workspace.mode == .project else { return nil }
+        let desc = ProjectLayout.descriptor(for: workspace.root)
+        guard desc.layout == .containerGit, let ipaURL = desc.ipaURL else { return nil }
+        guard !ProjectLayout.isSymbolicLink(desc.containerURL), ProjectLayout.isDirectory(desc.containerURL) else {
+            throw Failure("项目容器目录不可用或包含符号链接")
+        }
+        if !ProjectLayout.entryExists(ipaURL) {
+            try fm.createDirectory(at: ipaURL, withIntermediateDirectories: false)
+        }
+        guard !ProjectLayout.isSymbolicLink(ipaURL), ProjectLayout.isDirectory(ipaURL) else {
+            throw Failure("项目 IPA 目录不可用或包含符号链接")
+        }
+        let canonicalIPA = ipaURL.standardizedFileURL.resolvingSymlinksInPath()
+        let canonicalContainer = desc.containerURL.standardizedFileURL.resolvingSymlinksInPath()
+        guard canonicalIPA.pathComponents == canonicalContainer.pathComponents + [ProjectLayout.containerIPAName] else {
+            throw Failure("项目 IPA 目录超出项目范围")
+        }
+        return canonicalIPA
+    }
+
+    /// Returns the primary storage directory for newly imported copies:
+    /// - `.containerGit`: `<container>/IPA` (visible in Apple Files app)
+    /// - Legacy/plain/worktree/botIsolated: private Application Support bucket
+    private func library(_ workspace: Workspace) throws -> URL {
+        // Always validate Application Support base overlap invariant first.
+        let privateLib = try appSupportLibrary(workspace)
+        if let visible = try visibleContainerIPALibrary(workspace) {
+            return visible
+        }
+        return privateLib
+    }
+
+    /// Returns all readable IPA library roots for a workspace, preserving seamless access
+    /// to both visible `<container>/IPA` copies and pre-existing legacy Application Support copies
+    /// (including legacy pre-migration container paths and stable project-ID buckets).
+    private func readableLibraries(_ workspace: Workspace) throws -> [URL] {
+        var roots = [URL]()
+        var seen = Set<String>()
+        func add(_ url: URL) {
+            let p = url.standardizedFileURL.resolvingSymlinksInPath().path
+            if seen.insert(p).inserted {
+                roots.append(url)
+            }
+        }
+        if let visible = try visibleContainerIPALibrary(workspace) {
+            add(visible)
+        }
+        add(try appSupportLibrary(workspace))
+        let desc = ProjectLayout.descriptor(for: workspace.root)
+        if desc.layout == .containerGit {
+            // Check pre-migration legacy Application Support key (`Documents/项目/<id>` before moving to `.../main`).
+            let legacyKey = appSupportKey(for: desc.containerURL.standardizedFileURL.resolvingSymlinksInPath().path, mode: workspace.mode)
+            if let legacyFolder = try? appSupportFolder(for: legacyKey, workspace: workspace, create: false),
+               fm.fileExists(atPath: legacyFolder.path) {
+                add(legacyFolder)
+            }
+        }
+        if workspace.mode == .project, desc.projectsRootURL.lastPathComponent == "项目" {
+            let stableKey = workspace.mode.rawValue + "|" + ProjectLayout.signingKeyPrefix + desc.id
+            if let stableFolder = try? appSupportFolder(for: stableKey, workspace: workspace, create: false),
+               fm.fileExists(atPath: stableFolder.path) {
+                add(stableFolder)
+            }
+        }
+        return roots
+    }
+
     private func directory(_ id: UUID, in workspace: Workspace) throws -> URL {
-        let folder = try library(workspace).appendingPathComponent(id.uuidString)
-        guard try fm.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType == .typeDirectory
-        else { throw Failure("找不到当前项目的应用副本") }
-        return folder
+        for root in try readableLibraries(workspace) {
+            let folder = root.appendingPathComponent(id.uuidString)
+            if !ProjectLayout.isSymbolicLink(folder),
+               (try? fm.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType) == .typeDirectory,
+               fm.fileExists(atPath: folder.appendingPathComponent("record.json").path) {
+                return folder
+            }
+        }
+        throw Failure("找不到当前项目的应用副本")
+    }
+
+    /// Private directory holding unpacked Guest `Runtime/` (`Bundle/` + `Data/`).
+    /// Always kept inside private Application Support (`0o700`, excluded from backup) when the
+    /// IPA record itself lives in a Files-visible `<container>/IPA/<UUID>` folder.
+    private func runtimeStorageDirectory(_ id: UUID, containerDir: URL, in workspace: Workspace) throws -> URL {
+        if let visible = try visibleContainerIPALibrary(workspace),
+           containerDir.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+            .starts(with: visible.standardizedFileURL.resolvingSymlinksInPath().pathComponents) {
+            let privateRoot = try appSupportLibrary(workspace)
+            let dir = privateRoot.appendingPathComponent(id.uuidString, isDirectory: true)
+            if !fm.fileExists(atPath: dir.path) {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            }
+            return dir
+        }
+        return containerDir
     }
 
     func list(in workspace: Workspace) throws -> [IPAContainer] {
-        let names = try fm.contentsOfDirectory(atPath: library(workspace).path)
-        return names.compactMap { name -> IPAContainer? in
-            guard let id = UUID(uuidString: name), id.uuidString == name,
-                  let folder = try? directory(id, in: workspace),
-                  let data = try? NativePackage.read(folder.appendingPathComponent("record.json"), limit: 16 << 10),
-                  let record = try? JSONDecoder().decode(IPAContainer.self, from: data), record.id == id else { return nil }
-            return record
-        }.sorted { $0.importedAt > $1.importedAt }
+        var recordsByID = [UUID: IPAContainer]()
+        for root in try readableLibraries(workspace) {
+            guard let names = try? fm.contentsOfDirectory(atPath: root.path) else { continue }
+            for name in names {
+                guard let id = UUID(uuidString: name), id.uuidString == name,
+                      recordsByID[id] == nil else { continue }
+                let folder = root.appendingPathComponent(name)
+                guard !ProjectLayout.isSymbolicLink(folder),
+                      (try? fm.attributesOfItem(atPath: folder.path)[.type] as? FileAttributeType) == .typeDirectory,
+                      let data = try? NativePackage.read(folder.appendingPathComponent("record.json"), limit: 64 << 10),
+                      let record = try? JSONDecoder().decode(IPAContainer.self, from: data),
+                      record.id == id else { continue }
+                recordsByID[id] = record
+            }
+        }
+        return recordsByID.values.sorted { $0.importedAt > $1.importedAt }
     }
 
     func products(in workspace: Workspace) throws -> [Product] {
         let records = registry.ipaDigests(workspaceRoot: workspace.root)
-        var results = [Product]()
-        for name in try fm.contentsOfDirectory(atPath: workspace.root.path) where name.hasPrefix("NativeBuild-") {
-            try Task.checkCancellation()
-            guard UUID(uuidString: String(name.dropFirst("NativeBuild-".count))) != nil,
-                  let children = try? workspace.list(name) else { continue }
-            for path in children where path.lowercased().hasSuffix(".ipa") {
-                guard let url = try? workspace.url(path),
-                      let attrs = try? fm.attributesOfItem(atPath: url.path),
-                      attrs[.type] as? FileAttributeType == .typeRegular else { continue }
-                results.append(Product(id: path, modified: attrs[.modificationDate] as? Date ?? .distantPast,
-                                       digest: records[path], owner: workspace.root))
-            }
+        let discovered = try ProjectArtifacts.discoverIPABuildArtifacts(in: workspace)
+        return discovered.map { item in
+            Product(id: item.relativePath, modified: item.modified,
+                    digest: records[item.relativePath], owner: workspace.root)
         }
-        return results.sorted { $0.modified > $1.modified }
     }
 
     /// Freeze the exact build output before giving it to Files, Share or OTA.
@@ -302,10 +404,10 @@ actor IPAContainerStore {
               let digest = record.artifactSHA256, digest.count == 64,
               record.mode == .unsignedExport || (record.mode == .signedExport && record.signed && record.signingVerified)
         else { throw Failure("没有可复核的导出记录。") }
-        let file = try workspace.url(path)
-        let snapshot = try IPAExportSnapshot(bundleID: file.deletingPathExtension().lastPathComponent)
+        let resolved = try ProjectArtifacts.resolveArtifact(path, for: workspace)
+        let snapshot = try IPAExportSnapshot(bundleID: resolved.url.deletingPathExtension().lastPathComponent)
         let check = try IPAStage.run("导出复核") {
-            try Self.stream(file, to: snapshot.url, projectRoot: workspace.root)
+            try Self.stream(resolved.url, to: snapshot.url, projectRoot: resolved.anchorRoot)
         }
         guard check.sha256 == digest.lowercased(), try Self.stream(snapshot.url).sha256 == check.sha256 else {
             throw Failure("导出 IPA 与原构建 SHA-256 不符。")
@@ -315,19 +417,20 @@ actor IPAContainerStore {
 
     func add(_ product: Product, in workspace: Workspace) throws -> IPAContainer {
         guard product.owner == workspace.root else { throw Failure("构建产物不属于当前项目") }
-        let url = try IPAStage.run("导入项目原包") { try workspace.url(product.id) }
-        return try store(url, origin: .project, digest: product.digest, in: workspace)
+        let resolved = try IPAStage.run("导入项目原包") { try ProjectArtifacts.resolveArtifact(product.id, for: workspace) }
+        return try store(resolved.url, origin: .project, digest: product.digest, projectAnchor: resolved.anchorRoot, in: workspace)
     }
 
-    /// Imports a freshly built IPA artifact located strictly inside the current workspace
-    /// (always tagged `origin: .project`). Never reads external picker paths or other workspaces.
+    /// Imports a freshly built IPA artifact located strictly inside the current project
+    /// (supports `<container>/IPA/NativeBuild-*`, `<container>/Builds/NativeBuild-*`, and legacy `NativeBuild-*`;
+    /// always tagged `origin: .project`). Never reads external picker paths or other workspaces.
     func importProjectArtifact(
         relativePath: String,
         expectedDigest: String?,
         in workspace: Workspace
     ) throws -> IPAContainer {
-        let url = try IPAStage.run("导入项目原包") { try workspace.url(relativePath) }
-        return try store(url, origin: .project, digest: expectedDigest, in: workspace)
+        let resolved = try IPAStage.run("导入项目原包") { try ProjectArtifacts.resolveArtifact(relativePath, for: workspace) }
+        return try store(resolved.url, origin: .project, digest: expectedDigest, projectAnchor: resolved.anchorRoot, in: workspace)
     }
 
     func importPickedFile(_ url: URL, in workspace: Workspace) throws -> IPAContainer {
@@ -335,10 +438,11 @@ actor IPAContainerStore {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
         #endif
-        return try store(url, origin: .picker, digest: nil, in: workspace)
+        return try store(url, origin: .picker, digest: nil, projectAnchor: nil, in: workspace)
     }
 
-    private func store(_ url: URL, origin: IPAContainer.Origin, digest: String?, in workspace: Workspace) throws -> IPAContainer {
+    private func store(_ url: URL, origin: IPAContainer.Origin, digest: String?,
+                       projectAnchor: URL?, in workspace: Workspace) throws -> IPAContainer {
         guard url.isFileURL, url.pathExtension.lowercased() == "ipa" else { throw Failure("请选择 .ipa 文件") }
         try Task.checkCancellation()
         let root = try IPAStage.run("暂存目录") { try library(workspace) }
@@ -347,7 +451,7 @@ actor IPAContainerStore {
         defer { try? fm.removeItem(at: stage) }
         let copy = stage.appendingPathComponent("original.ipa")
         let source = try IPAStage.run(origin == .project ? "导入项目原包" : "导入文件原包") {
-            try Self.stream(url, to: copy, projectRoot: origin == .project ? workspace.root : nil)
+            try Self.stream(url, to: copy, projectRoot: origin == .project ? (projectAnchor ?? workspace.root) : nil)
         }
         let record = try IPAStage.run("暂存复核") {
             try IPAContainer.inspect(copy, origin: origin, expectedDigest: digest)
@@ -485,10 +589,19 @@ actor IPAContainerStore {
     }
 
     func delete(_ id: UUID, in workspace: Workspace) throws {
-        try fm.removeItem(at: directory(id, in: workspace))
+        let dir = try directory(id, in: workspace)
+        try fm.removeItem(at: dir)
+        if let privateLib = try? appSupportLibrary(workspace) {
+            let privateDir = privateLib.appendingPathComponent(id.uuidString)
+            if privateDir.standardizedFileURL.resolvingSymlinksInPath().path !=
+               dir.standardizedFileURL.resolvingSymlinksInPath().path,
+               fm.fileExists(atPath: privateDir.path) {
+                try? fm.removeItem(at: privateDir)
+            }
+        }
     }
 
-    /// Unpacks `original.ipa` into an isolated staging directory under `<uuid>/`, creates
+    /// Unpacks `original.ipa` into an isolated staging directory under private Application Support, creates
     /// `Runtime/Bundle/<App>.app` and `Runtime/Data/{Documents,Library/Preferences,Library/Caches,tmp}`,
     /// patches the Guest executable to `MH_DYLIB`, recursively re-signs via Keychain, runs
     /// mandatory independent verification + kernel `F_CHECK_LV`, and atomically swaps `Runtime/`
@@ -502,6 +615,7 @@ actor IPAContainerStore {
     ) throws -> PreparedGuestRuntime {
         try Task.checkCancellation()
         let containerDir = try directory(record.id, in: workspace)
+        let runtimeHostDir = try runtimeStorageDirectory(record.id, containerDir: containerDir, in: workspace)
 
 
         // 1. Verify read-only original.ipa integrity before unpacking.
@@ -521,7 +635,7 @@ actor IPAContainerStore {
         }
 
         // 3. Stage unpacking & resigning in an atomic temp directory (cleaned on any failure).
-        let stageDir = containerDir.appendingPathComponent(".runtime-stage-" + UUID().uuidString, isDirectory: true)
+        let stageDir = runtimeHostDir.appendingPathComponent(".runtime-stage-" + UUID().uuidString, isDirectory: true)
         try fm.createDirectory(at: stageDir, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? fm.removeItem(at: stageDir) }
 
@@ -570,7 +684,7 @@ actor IPAContainerStore {
             throw Failure("[内核验签] F_CHECK_LV 拒绝运行（errno=\(outcome.kernelLV.errnoValue ?? 0)），请核对宿主与重签身份、设备权限。")
         }
 
-        // 5. Build persisted RuntimeState and atomically swap `<uuid>/Runtime` + `record.json`.
+        // 5. Build persisted RuntimeState and atomically swap `<runtimeHostDir>/Runtime` + `<containerDir>/record.json`.
         let appRelPath = "Runtime/Bundle/\(appFolderName)"
         let execRelPath = "\(appRelPath)/\(outcome.executableName)"
         let runtimeState = IPAContainer.RuntimeState(
@@ -588,8 +702,8 @@ actor IPAContainerStore {
         updatedRecord.runtime = runtimeState
         let encodedRecord = try JSONEncoder().encode(updatedRecord)
 
-        let finalRuntimeRoot = containerDir.appendingPathComponent("Runtime", isDirectory: true)
-        let backupRuntimeRoot = containerDir.appendingPathComponent(".runtime-backup-" + UUID().uuidString, isDirectory: true)
+        let finalRuntimeRoot = runtimeHostDir.appendingPathComponent("Runtime", isDirectory: true)
+        let backupRuntimeRoot = runtimeHostDir.appendingPathComponent(".runtime-backup-" + UUID().uuidString, isDirectory: true)
         let hadExistingRuntime = fm.fileExists(atPath: finalRuntimeRoot.path)
 
         do {
@@ -612,8 +726,8 @@ actor IPAContainerStore {
             throw error
         }
 
-        let finalAppURL = containerDir.appendingPathComponent(appRelPath, isDirectory: true)
-        let finalExecURL = containerDir.appendingPathComponent(execRelPath)
+        let finalAppURL = runtimeHostDir.appendingPathComponent(appRelPath, isDirectory: true)
+        let finalExecURL = runtimeHostDir.appendingPathComponent(execRelPath)
         let finalDataURL = finalRuntimeRoot.appendingPathComponent("Data", isDirectory: true)
 
         return PreparedGuestRuntime(
@@ -636,6 +750,7 @@ actor IPAContainerStore {
     /// Returns `nil` if the container has not yet been prepared or if runtime files are missing.
     func preparedRuntime(for record: IPAContainer, in workspace: Workspace) throws -> PreparedGuestRuntime? {
         let containerDir = try directory(record.id, in: workspace)
+        let runtimeHostDir = try runtimeStorageDirectory(record.id, containerDir: containerDir, in: workspace)
         let recordURL = containerDir.appendingPathComponent("record.json")
         let latestRecord: IPAContainer
         if let data = try? NativePackage.read(recordURL, limit: 64 << 10),
@@ -653,10 +768,10 @@ actor IPAContainerStore {
             return nil
         }
 
-        let rootComponents = containerDir.resolvingSymlinksInPath().pathComponents
+        let rootComponents = runtimeHostDir.resolvingSymlinksInPath().pathComponents
         func confinedURL(_ relative: String) -> URL? {
             guard !relative.hasPrefix("/"), !relative.contains(".."), !relative.contains("\\") else { return nil }
-            let url = containerDir.appendingPathComponent(relative)
+            let url = runtimeHostDir.appendingPathComponent(relative)
             guard url.resolvingSymlinksInPath().pathComponents.starts(with: rootComponents) else { return nil }
             return url
         }

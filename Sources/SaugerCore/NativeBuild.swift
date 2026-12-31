@@ -131,8 +131,11 @@ enum NativeBuild {
         #endif
     }
 
-    static func redact(_ text: String, environment: NativeEnvironment) -> String {
+    static func redact(_ text: String, environment: NativeEnvironment, projectContainer: URL? = nil) -> String {
         var clean = text
+        if let projectContainer {
+            clean = clean.replacingOccurrences(of: projectContainer.path, with: "<project>")
+        }
         for (url,alias) in [(environment.scratch,"<build>"),(environment.sdk,"<sdk>"),(environment.tools,"<tools>")] {
             clean = clean.replacingOccurrences(of:url.path,with:alias)
         }
@@ -170,9 +173,10 @@ enum NativeBuild {
         let docs = fm.urls(for:.documentDirectory,in:.userDomainMask).first ?? URL(fileURLWithPath:NSHomeDirectory()).appendingPathComponent("Documents")
         let env = NativeEnvironment(tools:NativeEnvironment.resolveToolsDirectory(),
                                     sdk:docs.resolvingSymlinksInPath().appendingPathComponent("iPhoneOS.sdk"),scratch:temp)
+        let projectContainer = ProjectLayout.descriptor(for: workspace.root).containerURL
         var log = ["native_build \(action.rawValue) · \(NativePlan.target) · input=\(path)"]
         func report(_ code: Int) -> String {
-            "exit_code=\(code) elapsed_ms=\(elapsed(start))\n" + redact(log.joined(separator:"\n"),environment:env)
+            "exit_code=\(code) elapsed_ms=\(elapsed(start))\n" + redact(log.joined(separator:"\n"),environment:env,projectContainer:projectContainer)
         }
         do {
             if action == .probe {
@@ -240,8 +244,8 @@ enum NativeBuild {
             }
             if let bundle {
                 let begin = ProcessInfo.processInfo.systemUptime
-                let projectKey = workspace.root.standardizedFileURL.resolvingSymlinksInPath().path
-                let signingConfig = signingDeps.projectSigningStore.load(projectKey: projectKey)
+                let projectKey = ProjectLayout.stableSigningKey(for: workspace.root)
+                let signingConfig = signingDeps.projectSigningStore.load(workspaceRoot: workspace.root)
                 let shouldSign: Bool
                 switch signingMode {
                 case "signed":
@@ -261,7 +265,7 @@ enum NativeBuild {
                     let certStatus = signingDeps.certificateManager.inspect(now: now)
                     let profiles = signingDeps.profileStore.list()
                     let signingConfig = signingDeps.projectSigningStore.resolved(
-                        projectKey: projectKey, status: certStatus, profiles: profiles, now: now)
+                        workspaceRoot: workspace.root, status: certStatus, profiles: profiles, now: now)
                     let detectedBundle = SigningPreflightValidator.detectProjectBundleID(
                         workspace: workspace,
                         folder: plan?.folder ?? path
@@ -313,6 +317,8 @@ enum NativeBuild {
             guard !outputs.isEmpty else { return report(0) }
             progress("正在复核 SHA-256 并保存到项目…")
             let name = "NativeBuild-" + UUID().uuidString
+            let isIPAOutput = action == .package || outputs.allSatisfy { $0.pathExtension.lowercased() == "ipa" }
+            let publish = try ProjectArtifacts.publishTarget(for: workspace, buildFolderName: name, isIPA: isIPAOutput)
             var details = [String]()
             var total = 0
             for file in outputs {
@@ -320,19 +326,26 @@ enum NativeBuild {
                 let data = try NativePackage.read(file,limit:100<<20)
                 total += data.count
                 guard total <= 100<<20 else { throw Failure("产物总大小超过 100 MiB") }
-                details.append("artifact=\(name)/\(file.lastPathComponent) bytes=\(data.count) SHA256=\(NativeZip.digest(data))")
+                details.append("artifact=\(publish.relativePrefix)/\(file.lastPathComponent) bytes=\(data.count) SHA256=\(NativeZip.digest(data))")
             }
             try ParallelWorkspace.serialized {
                 try checkCancellation()
                 // The project and temporary directory can be on different
                 // volumes. Publish via a unique sibling for an atomic rename.
-                let destination = try workspace.url(name)
-                let staging = try workspace.url("." + name)
+                let destination = publish.baseDir.appendingPathComponent(name, isDirectory: true)
+                let staging = publish.baseDir.appendingPathComponent("." + name, isDirectory: true)
+                guard !ProjectLayout.isSymbolicLink(publish.baseDir), ProjectLayout.isDirectory(publish.baseDir) else {
+                    throw Failure("项目输出目录不可用或包含符号链接")
+                }
                 try fm.createDirectory(at:staging,withIntermediateDirectories:false)
                 defer { try? fm.removeItem(at:staging) }
                 for file in outputs {
                     try checkCancellation()
-                    let target = try workspace.url("." + name + "/" + file.lastPathComponent)
+                    let leaf = file.lastPathComponent
+                    guard !leaf.isEmpty, !leaf.contains("/"), !leaf.contains("\\"), leaf != ".", leaf != ".." else {
+                        throw Failure("构建输出文件名无效")
+                    }
+                    let target = staging.appendingPathComponent(leaf, isDirectory: false)
                     try fm.copyItem(at:file,to:target)
                 }
                 try checkCancellation()
@@ -342,7 +355,10 @@ enum NativeBuild {
             return report(0)
         } catch is CancellationError { throw CancellationError() }
         catch {
-            log.append("失败 · " + error.localizedDescription.replacingOccurrences(of:workspace.root.path,with:"<project>"))
+            let cleaned = error.localizedDescription
+                .replacingOccurrences(of:workspace.root.path,with:"<project>")
+                .replacingOccurrences(of:projectContainer.path,with:"<project>")
+            log.append("失败 · " + cleaned)
             return report(1)
         }
     }

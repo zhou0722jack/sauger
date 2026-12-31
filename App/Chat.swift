@@ -98,7 +98,7 @@ struct ChatHeader: View {
                             if app.branch != nil { Text("分支 ·").foregroundStyle(muted).fixedSize() }
                             Text(app.currentTitle).fontWeight(.semibold)
                         }.font(.system(size:15)).lineLimit(1)
-                        Text(app.branch ?? (app.isActiveWorktreeDetached ? "分离 HEAD" : (app.folder?.lastPathComponent ?? "Sauger")))
+                        Text(app.branch ?? (app.isActiveWorktreeDetached ? "分离 HEAD" : (app.activeProjectID ?? "Sauger")))
                             .font(.system(size:12.5)).foregroundStyle(muted).lineLimit(1)
                     }
                 }
@@ -423,7 +423,7 @@ struct Chat: View {
             } else {
                 HStack(spacing:10) {
                     ModelEmblem().frame(width:19,height:19)
-                    Text(app.folder?.lastPathComponent ?? "Sauger").lineLimit(1)
+                    Text(app.activeProjectID ?? "Sauger").lineLimit(1)
                 }.font(.callout.weight(.medium)).foregroundStyle(muted)
                 Text(app.folder == nil ? "选择工作项目" : "今天想做什么？")
                     .font(.system(size:compact ? 22 : 29,weight:.semibold)).accessibilityIdentifier("chat-welcome")

@@ -31,12 +31,13 @@ final class ProjectTests: XCTestCase {
         let shell = Shell(author:GitAuthor(name:"Tester",email:"test@example.invalid"))
         let stage = try await shell.start("git add README.md && echo unstaged >> README.md",cwd:repo,wait:5000)
         XCTAssertEqual(stage.exitCode,0,stage.text)
-        let before = try Data(contentsOf:repo.appendingPathComponent(".git/index"))
+        let gitDir = try XCTUnwrap(ProjectLayout.descriptor(for: repo).gitDirURL)
+        let before = try Data(contentsOf:gitDir.appendingPathComponent("index"))
         let report = try await RepositoryReport.read(repo,includeDiff:true)
         XCTAssertTrue(report.contains("AM README.md"), report)
         XCTAssertTrue(report.contains("未暂存\n") && report.contains("+unstaged"),report)
         XCTAssertTrue(report.contains("已暂存\n") && report.contains("+# 1"),report)
-        XCTAssertEqual(before,try Data(contentsOf:repo.appendingPathComponent(".git/index")))
+        XCTAssertEqual(before,try Data(contentsOf:gitDir.appendingPathComponent("index")))
         do {
             _ = try await shell.start("git commit -m first",cwd:repo,wait:5000) { _ in false }
             XCTFail("Should require consent")
@@ -74,11 +75,18 @@ final class ProjectTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at:documents) }
         let first = try await store.create("我的 Project")
         let fallback = try await store.create("offline")
-        for project in [first,fallback] {
-            let directory = project.url.appendingPathComponent(".git")
-            XCTAssertEqual(try String(contentsOf:directory.appendingPathComponent("HEAD"),encoding:.utf8),"ref: refs/heads/main\n")
-            XCTAssertTrue(FileManager.default.fileExists(atPath:directory.appendingPathComponent("objects").path))
-            XCTAssertEqual(try Workspace(project.url).read("README.md"),"# "+project.url.lastPathComponent+"\n")
+        for (expectedID, project) in [("我的 Project", first), ("offline", fallback)] {
+            let desc = ProjectLayout.descriptor(for: project.url)
+            XCTAssertEqual(desc.layout, .containerGit)
+            XCTAssertEqual(desc.id, expectedID)
+            XCTAssertEqual(project.url.lastPathComponent, "main")
+            let gitDir = try XCTUnwrap(desc.gitDirURL)
+            XCTAssertEqual(try String(contentsOf:gitDir.appendingPathComponent("HEAD"),encoding:.utf8),"ref: refs/heads/main\n")
+            XCTAssertTrue(FileManager.default.fileExists(atPath:gitDir.appendingPathComponent("objects").path))
+            XCTAssertEqual(try String(contentsOf:project.url.appendingPathComponent(".git"),encoding:.utf8),"gitdir: ../git\n")
+            XCTAssertTrue(FileManager.default.fileExists(atPath:desc.containerURL.appendingPathComponent("Builds").path))
+            XCTAssertTrue(FileManager.default.fileExists(atPath:desc.containerURL.appendingPathComponent("IPA").path))
+            XCTAssertEqual(try Workspace(project.url).read("README.md"),"# "+expectedID+"\n")
         }
         for bad in ["", " .. ", ".git", "a/b", "abc\\def", "OFFLINE", "offline", "a:b", "a\nb"] {
             do { _ = try await store.create(bad); XCTFail("Invalid name accepted") }
@@ -90,7 +98,7 @@ final class ProjectTests: XCTestCase {
         try FileManager.default.createDirectory(at:store.root.appendingPathComponent("Imported"),withIntermediateDirectories:false)
         XCTAssertEqual(try reopened.projects().filter { !$0.isRepository }.count,1)
         XCTAssertThrowsError(try reopened.open("../outside"))
-        try FileManager.default.removeItem(at:fallback.url)
+        try FileManager.default.removeItem(at:ProjectLayout.descriptor(for: fallback.url).containerURL)
         XCTAssertThrowsError(try reopened.open("offline"))
     }
 }

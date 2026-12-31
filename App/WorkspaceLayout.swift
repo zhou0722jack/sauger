@@ -56,7 +56,7 @@ struct WorkspaceLayout: View {
         if app.currentBot != nil {
             guard id != app.botSummaries[app.currentBot?.id ?? ""]?.homeID else { return }
         } else {
-            guard let project = app.folder?.lastPathComponent,
+            guard let project = app.activeProjectID,
                   !chatStatus.isRunning(chatID:id,project:project) else { return }
         }
         let scope = app.scope
@@ -347,7 +347,7 @@ struct WorkspaceLayout: View {
             relativeClock = Date()
             app.updateSidebar()
             chatStatus.prune()
-            if let activeFolder = app.folder?.lastPathComponent {
+            if let activeFolder = app.activeProjectID {
                 revealWorktree(activeFolder)
             }
         }
@@ -379,13 +379,13 @@ struct WorkspaceLayout: View {
         }
         .onChange(of:app.folder) { _,folder in
             if let folder {
-                revealWorktree(folder.lastPathComponent)
+                revealWorktree(ProjectLayout.projectID(for: folder))
             }
         }
         .onChange(of:app.currentID) { _,id in
             if let id { hiddenTabs[app.scope]?.remove(id) }
             if let folder = app.folder {
-                revealWorktree(folder.lastPathComponent)
+                revealWorktree(ProjectLayout.projectID(for: folder))
             }
         }
         .onChange(of:app.sidebarRevealWorktree) { _,folderID in
@@ -436,7 +436,7 @@ struct WorkspaceLayout: View {
         let matchedBotGroups = app.botGroups.filter { search.isEmpty || $0.name.localizedCaseInsensitiveContains(search) }
         let matchedGroups = groups.filter { matches($0) }
         let activeExclusions: [String: Set<String>] = {
-            guard app.currentBot == nil, let activeFolder = app.folder?.lastPathComponent,
+            guard app.currentBot == nil, let activeFolder = app.activeProjectID,
                   let activeID = app.currentID else { return [:] }
             return [activeFolder: [activeID]]
         }()
@@ -599,7 +599,7 @@ struct WorkspaceLayout: View {
             switch sheet {
             case .newProject:
                 NewProjectSheet(openChatOnCreate: true) { result in
-                    revealWorktree(result.url.lastPathComponent)
+                    revealWorktree(result.id)
                 }
                 .environmentObject(app)
             case .newWorktree(let group):

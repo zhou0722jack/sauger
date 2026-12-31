@@ -25,7 +25,7 @@ struct WorkspaceSource: View {
             }
         }
     }
-    private var branch: String { git?.branch ?? app.branch ?? root.lastPathComponent }
+    private var branch: String { git?.branch ?? app.branch ?? ProjectLayout.projectID(for: root) }
     private var blocked: Bool { updating || app.busy }
     private var commitMessage: String { message.trimmingCharacters(in:.whitespacesAndNewlines) }
 

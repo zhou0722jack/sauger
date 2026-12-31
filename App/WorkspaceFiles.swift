@@ -16,7 +16,7 @@ struct WorkspaceFiles: View {
     @State private var revision = 0
     @State private var loading = false
     private var query: String { search.trimmingCharacters(in:.whitespacesAndNewlines) }
-    private var location: String { path == "." ? root.lastPathComponent : path }
+    private var location: String { path == "." ? ProjectLayout.projectID(for: root) : path }
     private struct Key: Equatable {
         let path, query: String
         let revision: Int

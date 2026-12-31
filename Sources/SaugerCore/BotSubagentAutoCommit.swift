@@ -184,8 +184,7 @@ protocol SubagentGitCommitter: Sendable {
 
 struct NativeSubagentGitCommitter: SubagentGitCommitter {
     func inspectRepository(root: URL) throws -> SubagentGitRepoStatus {
-        let gitURL = root.appendingPathComponent(".git")
-        guard FileManager.default.fileExists(atPath: gitURL.path) else {
+        guard ProjectLayout.descriptor(for: root).isRepository else {
             return SubagentGitRepoStatus(isGitRepository: false, state: "non-git", branch: nil, headOID: nil, hasConflicts: false)
         }
         #if SAUGER_NATIVE_GIT

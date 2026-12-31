@@ -584,19 +584,27 @@ enum ProjectChatReader {
         if isSymbolicLink(candidateURL) {
             throw Failure("不允许访问符号链接项目")
         }
-        let opened = try store.open(requested)
-        let exactID = opened.lastPathComponent
+        let project = try store.project(named: requested)
+        let exactID = project.id
         guard isValidProjectID(exactID), exactID.utf8.elementsEqual(requested.utf8) else {
             throw Failure("项目标识无效或与所选项目不完全匹配")
         }
-        guard !isSymbolicLink(opened),
+        let opened = project.url
+        guard !isSymbolicLink(project.containerURL),
+              !isSymbolicLink(opened),
               let attrs = try? fm.attributesOfItem(atPath: filePath(opened)),
               attrs[.type] as? FileAttributeType == .typeDirectory else {
             throw Failure("项目必须是本地目录，不能是符号链接")
         }
         let resolved = opened.standardizedFileURL.resolvingSymlinksInPath()
-        guard resolved.pathComponents == rootCanonical.pathComponents + [exactID] else {
-            throw Failure("项目路径超出“项目”目录")
+        if project.layout == .containerGit {
+            guard resolved.pathComponents == rootCanonical.pathComponents + [exactID, ProjectLayout.containerMainName] else {
+                throw Failure("项目路径超出“项目”目录")
+            }
+        } else {
+            guard resolved.pathComponents == rootCanonical.pathComponents + [exactID] else {
+                throw Failure("项目路径超出“项目”目录")
+            }
         }
         return ResolvedProject(
             id: exactID,

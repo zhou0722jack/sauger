@@ -24,7 +24,7 @@ struct WorkspaceTray: View {
     private var project: String { app.activeWorkspaceScopeID ?? "" }
     private var headerTitle: String {
         if app.currentBot != nil { return app.activeWorkspaceTitle }
-        return app.folder?.lastPathComponent ?? "工作区"
+        return app.activeProjectID ?? "工作区"
     }
     private var headerSubtitle: String {
         if let bot = app.currentBot {

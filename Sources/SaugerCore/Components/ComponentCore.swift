@@ -96,7 +96,7 @@ final class ComponentCore: @unchecked Sendable {
     /// Canonical project scope key for a workspace (`nil` for isolated Bot workspaces).
     static func projectKey(for workspace: Workspace) -> String? {
         guard workspace.mode == .project else { return nil }
-        let key = workspace.root.standardizedFileURL.resolvingSymlinksInPath().lastPathComponent
+        let key = ProjectLayout.projectID(for: workspace.root)
         return key.isEmpty ? nil : key
     }
 

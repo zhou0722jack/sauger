@@ -309,7 +309,7 @@ actor WorkerApprovals {
     static let names: Set<String> = ["worker_approvals", "worker_approve", "worker_deny"]
 
     static func projectID(for root: URL) -> String {
-        root.resolvingSymlinksInPath().standardizedFileURL.lastPathComponent
+        ProjectLayout.projectID(for: root)
     }
 
     static func mergeRequest(

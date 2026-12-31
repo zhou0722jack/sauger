@@ -10,8 +10,8 @@ struct BotGroupsView: View {
     @State private var problem = ""
 
     private var store: BotGroups? {
-        guard let folder = session.folder, !session.endpoint.isEmpty else { return nil }
-        return BotGroups(project:folder.lastPathComponent,endpoint:session.endpoint)
+        guard let projectID = session.activeProjectID, !session.endpoint.isEmpty else { return nil }
+        return BotGroups(project:projectID,endpoint:session.endpoint)
     }
 
     var body: some View {
@@ -22,7 +22,7 @@ struct BotGroupsView: View {
                         .disabled(session.busy || bots.count < 2)
                         .accessibilityIdentifier("bot-group-create")
                     if bots.count < 2 { Text("请先创建至少两个 Bot。").foregroundStyle(.secondary) }
-                } header: { Text(session.folder?.lastPathComponent ?? "") }
+                } header: { Text(session.activeProjectID ?? "") }
                 footer: { Text("群聊按项目和中转站保存。使用 @ 指定回复者，不指定则由所有已启用成员回答。") }
                 ForEach(groups) { room in
                     let roomMembers = bots.filter { room.members.contains($0.id) }
@@ -183,7 +183,7 @@ struct BotGroupRoomView: View {
     @State private var sending = false
 
     private var current: Bool {
-        session.folder?.lastPathComponent == room.project && session.endpoint == room.endpoint
+        session.activeProjectID == room.project && session.endpoint == room.endpoint
     }
 
     var body: some View {

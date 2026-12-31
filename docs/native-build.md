@@ -63,7 +63,11 @@
 | `link` | 从源码重新编译，交给 Mach-O LLD，生成名为 `App` 的 iOS arm64 可执行文件。 |
 | `package` | 从源码编译、链接、组装应用并写入 IPA。输入为已有 `.app` 时直接检查包内容并导出。 |
 
-在「文件」App 中进入 Sauger 的「项目」目录，在当前项目下查找返回的 `NativeBuild-<UUID>/`。例如 `HelloC` 使用默认配置，输出 `SaugerDemo.ipa`。每次成功调用都会新建独立目录。失败或取消不会发布不完整产物。
+在「文件」App 中进入 Sauger 的「项目」目录：
+- **新容器布局项目**（`Documents/项目/<项目名>/{git, main, Builds, IPA}`）：`compile` / `link` 产物输出到 `<项目名>/Builds/NativeBuild-<UUID>/`（返回 `artifact=Builds/NativeBuild-<UUID>/...`），`package` 导出的 `.ipa` 输出到 `<项目名>/IPA/NativeBuild-<UUID>/`（返回 `artifact=IPA/NativeBuild-<UUID>/...`）。源码工作区保持在 `<项目名>/main/`，不会把 `git/`、`Builds/`、`IPA/` 当作源码扫描。
+- **旧布局或普通目录项目**：保持输出在项目根目录下 `NativeBuild-<UUID>/`（返回 `artifact=NativeBuild-<UUID>/...`）。旧项目迁移后仍保留对 `main/NativeBuild-*` 历史产物的读取与复核支持。
+
+每次成功调用都会新建独立目录。失败或取消不会发布不完整产物。布局与可选安全迁移说明见 [项目目录布局与安全迁移](project-layout.md)。
 
 ### SDK 与输入
 
