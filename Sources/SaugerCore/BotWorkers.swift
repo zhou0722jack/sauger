@@ -71,6 +71,8 @@ struct BotWorker: Codable, Identifiable, Equatable, Sendable {
     fileprivate(set) var originConversationID: String?
     fileprivate(set) var originKind: OriginKind?
     fileprivate(set) var startedAt: Date?
+    fileprivate(set) var completedAt: Date?
+    fileprivate(set) var rootFingerprint: String?
     var autoCommit: BotWorkerAutoCommit?
 
     fileprivate static let emptyPayload = Data("[]".utf8)
@@ -80,7 +82,7 @@ struct BotWorker: Codable, Identifiable, Equatable, Sendable {
         case id, botID, taskName, project, endpoint, model, effort, writable
         case created, updated, attempt, message, status, issue, turns, process, payload
         case lifecycle, keptOpenAt, lifecycleUpdated, lifecycleNote, reviewedAt, releasedBytes
-        case originConversationID, originKind, startedAt, autoCommit
+        case originConversationID, originKind, startedAt, completedAt, rootFingerprint, autoCommit
     }
 
     fileprivate init(id: String, botID: String, taskName: String, project: String, endpoint: String,
@@ -149,6 +151,8 @@ struct BotWorker: Codable, Identifiable, Equatable, Sendable {
         originConversationID = try box.decodeIfPresent(String.self, forKey: .originConversationID)
         originKind = try box.decodeIfPresent(OriginKind.self, forKey: .originKind)
         startedAt = try box.decodeIfPresent(Date.self, forKey: .startedAt)
+        rootFingerprint = try box.decodeIfPresent(String.self, forKey: .rootFingerprint)
+        completedAt = try box.decodeIfPresent(Date.self, forKey: .completedAt)
         autoCommit = try box.decodeIfPresent(BotWorkerAutoCommit.self, forKey: .autoCommit)
     }
 
@@ -191,7 +195,7 @@ struct BotWorker: Codable, Identifiable, Equatable, Sendable {
                                      model:model,history:history,writable:writable,effort:effort)
     }
 
-    fileprivate static func check(_ text: String) throws {
+    static func check(_ text: String) throws {
         guard !text.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
               !text.contains("\0"), text.utf8.count <= 16384 else {
             throw Failure("跟进内容不能为空或超过 16 KiB")
@@ -209,7 +213,7 @@ struct BotWorker: Codable, Identifiable, Equatable, Sendable {
         return trimmed
     }
 
-    fileprivate static func encodeHistory(_ history: [Object]) throws -> Data {
+    static func encodeHistory(_ history: [Object]) throws -> Data {
         try TaskRecovery.validate(history)
         guard JSONSerialization.isValidJSONObject(history) else { throw Failure("无法保存子代理历史") }
         let data = try JSONSerialization.data(withJSONObject:history,options:.sortedKeys)
@@ -234,9 +238,13 @@ struct BotWorker: Codable, Identifiable, Equatable, Sendable {
     /// encrypted provider fields and image data remain out of the interface.
     func transcript() throws -> [Line] {
         guard hasContext else { return [] }
+        return Self.transcript(try history, taskName: taskName)
+    }
+
+    static func transcript(_ history: [Object], taskName: String) -> [Line] {
         var names = [String:String]()
         var lines = [Line]()
-        for (index,item) in try history.enumerated() {
+        for (index,item) in history.enumerated() {
             let id = item["call_id"] as? String ?? ""
             switch item["type"] as? String ?? "message" {
             case "message":
@@ -348,7 +356,8 @@ struct BotWorkers: Sendable {
         _ request: AgentPool.Request,
         model: String,
         originConversationID: String? = nil,
-        originKind: BotWorker.OriginKind? = nil
+        originKind: BotWorker.OriginKind? = nil,
+        rootFingerprint: String? = nil
     ) throws -> BotWorker {
         try Task.checkCancellation()
         try BotWorker.check(request.message)
@@ -362,7 +371,7 @@ struct BotWorkers: Sendable {
             var records = try read()
             let now = Date()
             let attempt = Foundation.UUID().uuidString
-            let record: BotWorker
+            var record: BotWorker
             if let i = records.firstIndex(where:{ $0.id == request.id }) {
                 let prior = records[i]
                 try checkScope(prior)
@@ -370,6 +379,14 @@ struct BotWorkers: Sendable {
                 guard prior.hasContext else {
                     throw Failure(prior.lifecycle == .abandoned ? "此中断记录已放弃，无法继续跟进" : "此子代理上下文已释放，无法继续跟进")
                 }
+                // Direct ledger follow-ups may omit the origin. They retain the existing binding.
+                if let originConversationID, let previous = prior.originConversationID, previous != originConversationID {
+                    throw Failure("子代理来源会话已变化")
+                }
+                guard prior.rootFingerprint == nil || prior.rootFingerprint == rootFingerprint else {
+                    throw Failure("原工作目录已更换，请勿在新目录续接旧子代理")
+                }
+                records[i].rootFingerprint = rootFingerprint
                 guard prior.model == selected, prior.effort == request.effort, prior.taskName == request.taskName,
                       prior.writable == request.writable, prior.payload == data else {
                     throw Failure("子代理权限、模型或会话内容已变化，请刷新后重试")
@@ -378,6 +395,7 @@ struct BotWorkers: Sendable {
                 records[i].process = process
                 records[i].attempt = attempt
                 records[i].startedAt = now
+                records[i].completedAt = nil
                 records[i].updated = now
                 records[i].issue = nil
                 records[i].status = .running
@@ -404,6 +422,7 @@ struct BotWorkers: Sendable {
                                    lifecycle:.open,
                                    originConversationID:(cleanOrigin?.isEmpty == false ? cleanOrigin : nil),
                                    originKind:originKind,startedAt:now,autoCommit:nil)
+                record.rootFingerprint = rootFingerprint
                 records.append(record)
             }
             try store.save(records,for:key)
@@ -426,6 +445,7 @@ struct BotWorkers: Sendable {
                 records[i].lifecycle = .open
             }
             records[i].updated = Date()
+            records[i].completedAt = records[i].updated
             try store.save(records,for:key)
         }
     }

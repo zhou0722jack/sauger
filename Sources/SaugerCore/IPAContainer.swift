@@ -4,7 +4,24 @@ import CryptoKit
 #endif
 #if canImport(Darwin)
 import Darwin
+#elseif canImport(Glibc)
+import Glibc
 #endif
+
+enum IPAStage {
+    static func run<T>(_ stage: String, _ work: () throws -> T) throws -> T {
+        do { return try work() }
+        catch is CancellationError { throw CancellationError() }
+        catch let error as Failure { throw Failure("[\(stage)] " + error.localizedDescription) }
+        catch {
+            let e = error as NSError
+            let underlying = e.userInfo[NSUnderlyingErrorKey] as? NSError
+            let posix = e.domain == NSPOSIXErrorDomain ? e : underlying
+            let code = posix?.domain == NSPOSIXErrorDomain ? "errno=\(posix!.code)" : "code=\(e.code)"
+            throw Failure("[\(stage)] 文件操作失败（\(code)），请检查文件权限、可用空间和文件是否仍在本机。")
+        }
+    }
+}
 
 /// A copy of an archive, never a registered or installed app. No paths from the
 /// archive or its metadata are used as storage keys.
@@ -279,9 +296,26 @@ actor IPAContainerStore {
         return results.sorted { $0.modified > $1.modified }
     }
 
+    /// Freeze the exact build output before giving it to Files, Share or OTA.
+    func snapshot(_ record: LocalRunRecord, in workspace: Workspace) throws -> IPAExportSnapshot {
+        guard record.ok, let path = record.artifactPath, path.hasSuffix(".ipa"),
+              let digest = record.artifactSHA256, digest.count == 64,
+              record.mode == .unsignedExport || (record.mode == .signedExport && record.signed && record.signingVerified)
+        else { throw Failure("没有可复核的导出记录。") }
+        let file = try workspace.url(path)
+        let snapshot = try IPAExportSnapshot(bundleID: file.deletingPathExtension().lastPathComponent)
+        let check = try IPAStage.run("导出复核") {
+            try Self.stream(file, to: snapshot.url, projectRoot: workspace.root)
+        }
+        guard check.sha256 == digest.lowercased(), try Self.stream(snapshot.url).sha256 == check.sha256 else {
+            throw Failure("导出 IPA 与原构建 SHA-256 不符。")
+        }
+        return snapshot
+    }
+
     func add(_ product: Product, in workspace: Workspace) throws -> IPAContainer {
         guard product.owner == workspace.root else { throw Failure("构建产物不属于当前项目") }
-        let url = try workspace.url(product.id)
+        let url = try IPAStage.run("导入项目原包") { try workspace.url(product.id) }
         return try store(url, origin: .project, digest: product.digest, in: workspace)
     }
 
@@ -292,7 +326,7 @@ actor IPAContainerStore {
         expectedDigest: String?,
         in workspace: Workspace
     ) throws -> IPAContainer {
-        let url = try workspace.url(relativePath)
+        let url = try IPAStage.run("导入项目原包") { try workspace.url(relativePath) }
         return try store(url, origin: .project, digest: expectedDigest, in: workspace)
     }
 
@@ -307,49 +341,105 @@ actor IPAContainerStore {
     private func store(_ url: URL, origin: IPAContainer.Origin, digest: String?, in workspace: Workspace) throws -> IPAContainer {
         guard url.isFileURL, url.pathExtension.lowercased() == "ipa" else { throw Failure("请选择 .ipa 文件") }
         try Task.checkCancellation()
-        let root = try library(workspace)
+        let root = try IPAStage.run("暂存目录") { try library(workspace) }
         let stage = root.appendingPathComponent(".import-" + UUID().uuidString)
-        try fm.createDirectory(at: stage, withIntermediateDirectories: false)
+        try IPAStage.run("暂存目录") { try fm.createDirectory(at: stage, withIntermediateDirectories: false) }
         defer { try? fm.removeItem(at: stage) }
         let copy = stage.appendingPathComponent("original.ipa")
-        let source = try Self.stream(url, to: copy, projectFile: origin == .project)
-        let record = try IPAContainer.inspect(copy, origin: origin, expectedDigest: digest)
+        let source = try IPAStage.run(origin == .project ? "导入项目原包" : "导入文件原包") {
+            try Self.stream(url, to: copy, projectRoot: origin == .project ? workspace.root : nil)
+        }
+        let record = try IPAStage.run("暂存复核") {
+            try IPAContainer.inspect(copy, origin: origin, expectedDigest: digest)
+        }
         guard record.sha256 == source.sha256 else { throw Failure("IPA 暂存副本与原文件不符") }
         try JSONEncoder().encode(record).write(to: stage.appendingPathComponent("record.json"), options: .withoutOverwriting)
         try Task.checkCancellation()
-        try fm.moveItem(at: stage, to: root.appendingPathComponent(record.id.uuidString))
+        try IPAStage.run("保存副本") { try fm.moveItem(at: stage, to: root.appendingPathComponent(record.id.uuidString)) }
         return record
     }
 
     // Recheck the actual byte count while reading, even if a file provider or
     // concurrent project edit changes the input after the initial size check.
     fileprivate static func stream(_ url: URL, to destination: URL? = nil,
-                                   projectFile: Bool = false) throws -> (size: Int, sha256: String) {
+                                   projectRoot: URL? = nil) throws -> (size: Int, sha256: String) {
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
         let limit = Int(IPAContainer.limits.maxArchiveBytes)
         guard attrs[.type] as? FileAttributeType == .typeRegular,
               (attrs[.referenceCount] as? NSNumber)?.intValue ?? 1 == 1,
               let size = (attrs[.size] as? NSNumber)?.intValue, (22...limit).contains(size)
         else { throw Failure("请选择不超过 512 MiB 的普通 IPA 文件，不能使用链接") }
-        #if canImport(Darwin)
-        // Workspace paths are canonical. Refuse a concurrent swap of any path
-        // component between the user's selection and opening the file.
-        let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | (projectFile ? O_NOFOLLOW_ANY : O_NOFOLLOW)
-        let fd = open(url.path, flags)
-        guard fd >= 0 else { throw Failure("无法打开 IPA，请重新选择文件") }
+        #if canImport(Darwin) || canImport(Glibc)
+        // Foundation may present /private/var as /var on iOS. Allow platform
+        // aliases only above the validated workspace, never in a project path.
+        let flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW
+        func openFailure(_ code: Int32) -> Failure {
+            Failure("打开 IPA 失败（errno=\(code)），请检查文件权限、链接或项目是否已移动。")
+        }
+        let fd: Int32
+        if let root = projectRoot {
+            let components = url.pathComponents.dropFirst(root.pathComponents.count)
+            guard url.pathComponents.starts(with: root.pathComponents), !components.isEmpty,
+                  components.allSatisfy({ $0 != "." && $0 != ".." && !$0.contains("/") }) else {
+                throw Failure("IPA 路径超出项目")
+            }
+            #if canImport(Darwin)
+            // Resolve only the trusted workspace root. Compare its directory
+            // identity before/after opening, and reject links below the root.
+            var rootStatus = stat()
+            guard lstat(root.path, &rootStatus) == 0 else { throw openFailure(errno) }
+            guard rootStatus.st_mode & S_IFMT == S_IFDIR else { throw Failure("项目根目录不可用或已被替换。") }
+            guard let canonical = realpath(root.path, nil) else { throw openFailure(errno) }
+            defer { free(canonical) }
+            var parent = open(canonical, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW_ANY)
+            #else
+            var parent = open(root.path, flags | O_DIRECTORY)
+            #endif
+            guard parent >= 0 else { throw openFailure(errno) }
+            defer { close(parent) }
+            #if canImport(Darwin)
+            var openedRoot = stat()
+            guard fstat(parent, &openedRoot) == 0, rootStatus.st_dev == openedRoot.st_dev,
+                  rootStatus.st_ino == openedRoot.st_ino else { throw Failure("打开 IPA 时项目目录被替换。") }
+            #endif
+            for part in components.dropLast() {
+                let child = openat(parent, part, flags | O_DIRECTORY)
+                guard child >= 0 else { throw openFailure(errno) }
+                close(parent)
+                parent = child
+            }
+            fd = openat(parent, url.lastPathComponent, flags)
+            guard fd >= 0 else { throw openFailure(errno) }
+        } else {
+            fd = url.withUnsafeFileSystemRepresentation { open($0!, flags) }
+            guard fd >= 0 else { throw openFailure(errno) }
+        }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        var status = stat()
-        guard fstat(fd, &status) == 0, status.st_mode & S_IFMT == S_IFREG,
-              status.st_nlink == 1, status.st_size == size,
-              (attrs[.systemFileNumber] as? NSNumber)?.uint64Value == status.st_ino
-        else { throw Failure("文件已改变或不是普通文件，请重新选择") }
+        func validateOpenFile() throws {
+            var status = stat()
+            var current = stat()
+            guard fstat(fd, &status) == 0, lstat(url.path, &current) == 0,
+                  status.st_mode & S_IFMT == S_IFREG, status.st_nlink == 1, status.st_size == size,
+                  status.st_dev == current.st_dev, status.st_ino == current.st_ino,
+                  (attrs[.systemFileNumber] as? NSNumber)?.uint64Value == UInt64(status.st_ino)
+            else { throw Failure("文件已改变或不是普通文件，请重新选择") }
+        }
+        try validateOpenFile()
         #else
         let handle = try FileHandle(forReadingFrom: url)
         #endif
         defer { try? handle.close() }
         let output = try destination.map { file in
-            try Data().write(to: file, options: .withoutOverwriting)
-            return try FileHandle(forWritingTo: file)
+            try IPAStage.run("创建暂存副本") {
+                #if canImport(Darwin) || canImport(Glibc)
+                let dest = open(file.path, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_CREAT | O_EXCL, 0o600)
+                guard dest >= 0 else { throw Failure("errno=\(errno)") }
+                return FileHandle(fileDescriptor: dest, closeOnDealloc: true)
+                #else
+                try Data().write(to: file, options: .withoutOverwriting)
+                return try FileHandle(forWritingTo: file)
+                #endif
+            }
         }
         defer { try? output?.close() }
         #if canImport(CryptoKit)
@@ -363,10 +453,13 @@ actor IPAContainerStore {
             count += block.count
             guard count <= size else { throw Failure("读取时 IPA 已更改") }
             hash.update(data: block)
-            try output?.write(contentsOf: block)
+            try IPAStage.run("写入暂存副本") { try output?.write(contentsOf: block) }
         }
         guard count == size else { throw Failure("未能完整读取 IPA") }
-        try output?.synchronize()
+        #if canImport(Darwin) || canImport(Glibc)
+        try validateOpenFile()
+        #endif
+        try IPAStage.run("同步暂存副本") { try output?.synchronize() }
         #if canImport(CryptoKit)
         return (count, hash.finalize().map { String(format: "%02x", $0) }.joined())
         #else
@@ -386,7 +479,7 @@ actor IPAContainerStore {
 
     private func verify(_ record: IPAContainer, in workspace: Workspace, copyingTo destination: URL?) throws {
         let url = try directory(record.id, in: workspace).appendingPathComponent("original.ipa")
-        let checked = try Self.stream(url, to: destination)
+        let checked = try IPAStage.run("副本复核") { try Self.stream(url, to: destination) }
         guard checked.size == record.byteCount, checked.sha256 == record.sha256
         else { throw Failure("副本 SHA-256 与导入时不符，已阻止导出") }
     }
@@ -409,13 +502,14 @@ actor IPAContainerStore {
     ) throws -> PreparedGuestRuntime {
         try Task.checkCancellation()
         let containerDir = try directory(record.id, in: workspace)
-        let originalIPA = containerDir.appendingPathComponent("original.ipa")
+
 
         // 1. Verify read-only original.ipa integrity before unpacking.
-        try verify(record, in: workspace, copyingTo: nil)
+        let verified = try export(record, in: workspace)
+        defer { withExtendedLifetime(verified) {} }
 
         // 2. Open Keychain signing session & fail-fast on Team ID mismatch before unpacking.
-        let session = try certificateManager.openActiveSigningSession(now: now)
+        let session = try IPAStage.run("重签身份预检") { try certificateManager.openActiveSigningSession(now: now) }
         guard let certTeamID = LiveProcessProbe.normalizeTeamID(session.context.record.organizationalUnit),
               !certTeamID.isEmpty else {
             throw Failure("本机钥匙串 P12 证书缺少 Team ID（OU 字段），无法准备 Guest 运行容器。")
@@ -432,7 +526,7 @@ actor IPAContainerStore {
         defer { try? fm.removeItem(at: stageDir) }
 
         let extractDir = stageDir.appendingPathComponent("extract", isDirectory: true)
-        _ = try SafeZipExtractor.extract(archive: originalIPA, to: extractDir, limits: IPAContainer.limits)
+        _ = try IPAStage.run("解包") { try SafeZipExtractor.extract(archive: verified.url, to: extractDir, limits: IPAContainer.limits) }
 
         // Locate single Payload/<App>.app directory.
         let payloadDir = extractDir.appendingPathComponent("Payload", isDirectory: true)
@@ -471,6 +565,10 @@ actor IPAContainerStore {
             signingTime: now
         )
         try Task.checkCancellation()
+
+        if outcome.kernelLV.evaluated && !outcome.kernelLV.passed {
+            throw Failure("[内核验签] F_CHECK_LV 拒绝运行（errno=\(outcome.kernelLV.errnoValue ?? 0)），请核对宿主与重签身份、设备权限。")
+        }
 
         // 5. Build persisted RuntimeState and atomically swap `<uuid>/Runtime` + `record.json`.
         let appRelPath = "Runtime/Bundle/\(appFolderName)"

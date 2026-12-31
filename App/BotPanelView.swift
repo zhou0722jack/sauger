@@ -130,6 +130,12 @@ struct BotPanelView: View {
         .background(panelSurface.ignoresSafeArea())
         .accessibilityIdentifier("bot-panel-root")
         .onAppear { reloadAll() }
+        .task {
+            while !Task.isCancelled {
+                relativeClock = Date()
+                do { try await Task.sleep(for: .seconds(30)) } catch { break }
+            }
+        }
         .onChange(of: bot.id) { _, _ in
             filesSubpath = "."
             filesSearch = ""
@@ -752,7 +758,7 @@ struct BotPanelView: View {
                             if showHome {
                                 let isHomeSelected = session.currentBot?.id == bot.id &&
                                     (homeChat == nil || session.currentID == homeChat?.id)
-                                let homeBusy = isHomeSelected && session.busy
+                                let homeBusy = isHomeSelected && session.busy && session.sendingToWorker == nil
                                 let homeSubtitle: String = {
                                     if homeBusy { return "正在回复..." }
                                     if let id = homeChat?.id, let preview = chatPreviews[id], !preview.isEmpty {
@@ -767,8 +773,8 @@ struct BotPanelView: View {
                                         icon: "house",
                                         title: "主聊天",
                                         subtitle: homeSubtitle,
-                                        date: homeChat?.modified,
-                                        isActive: isHomeSelected,
+                                        date: homeChat?.turnEndedAt,
+                                        isActive: isHomeSelected && session.workerChat == nil,
                                         isBusy: homeBusy
                                     )
                                 }
@@ -780,7 +786,7 @@ struct BotPanelView: View {
                             ForEach(Array(filteredTaskChats.enumerated()), id: \.element.id) { idx, chat in
                                 if showHome || idx > 0 { Divider().padding(.leading, 44).opacity(0.5) }
                                 let isSelected = session.currentBot?.id == bot.id && session.currentID == chat.id
-                                let isBusy = isSelected && session.busy
+                                let isBusy = isSelected && session.busy && session.sendingToWorker == nil
                                 let subtitle = isBusy ? "正在回复..." : (chatPreviews[chat.id] ?? "\(chat.count) 条记录")
                                 Button {
                                     switchToChat(chat.id)
@@ -789,8 +795,8 @@ struct BotPanelView: View {
                                         icon: chat.pinned ? "pin.fill" : "bubble.left",
                                         title: chat.title,
                                         subtitle: subtitle,
-                                        date: chat.modified,
-                                        isActive: isSelected,
+                                        date: chat.turnEndedAt,
+                                        isActive: isSelected && session.workerChat == nil,
                                         isBusy: isBusy
                                     )
                                 }
@@ -897,12 +903,17 @@ struct BotPanelView: View {
 
                         VStack(spacing: 0) {
                             ForEach(Array(filteredWorkers.prefix(15).enumerated()), id: \.element.id) { idx, worker in
-                                Button { inspectingWorker = worker } label: {
+                                Button {
+                                    if worker.originConversationID == nil {
+                                        inspectingWorker = worker
+                                    } else {
+                                        session.openWorkerChat(.init(source: .bot(worker, botName: bot.name)))
+                                        if compact { onClose() }
+                                    }
+                                } label: {
                                     HStack(spacing: 10) {
-                                        Image(systemName: "person.crop.circle")
-                                            .font(.system(size: 16))
-                                            .foregroundStyle(worker.status == .running ? .orange : muted)
-                                            .frame(width: 24)
+                                        ModelFamilyIcon(modelID: worker.model)
+                                            .frame(width: 20, height: 20)
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(verbatim: worker.taskName)
                                                 .font(.system(size: 14.5, weight: .medium))
@@ -919,9 +930,9 @@ struct BotPanelView: View {
                                                 .lineLimit(1)
                                         }
                                         Spacer(minLength: 4)
-                                        Text(SidebarRelativeTime.format(worker.updated, relativeTo: relativeClock))
-                                            .font(.caption)
-                                            .foregroundStyle(muted)
+                                        if worker.status != .running, let age = SidebarRelativeTime.sinceEnd(worker.completedAt, now: relativeClock) {
+                                            Text(verbatim: age).font(.caption).foregroundStyle(muted)
+                                        }
                                         Image(systemName: "chevron.right")
                                             .font(.caption2.weight(.semibold))
                                             .foregroundStyle(muted.opacity(0.65))
@@ -931,6 +942,9 @@ struct BotPanelView: View {
                                     .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button("查看详情与管理上下文") { inspectingWorker = worker }
+                                }
                                 if idx < min(filteredWorkers.count, 15) - 1 {
                                     Divider().padding(.leading, 48).opacity(0.5)
                                 }
@@ -1011,8 +1025,8 @@ struct BotPanelView: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 6)
-            if let date {
-                Text(SidebarRelativeTime.format(date, relativeTo: relativeClock))
+            if !isBusy, let age = SidebarRelativeTime.sinceEnd(date, now: relativeClock) {
+                Text(verbatim: age)
                     .font(.caption)
                     .foregroundStyle(muted)
                     .fixedSize()

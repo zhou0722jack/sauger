@@ -933,6 +933,7 @@ struct ToolchainView: View {
                 certStatus = await Task.detached(priority: .userInitiated) {
                     manager.inspect()
                 }.value
+                NotificationCenter.default.post(name: .signingMaterialsChanged, object: nil)
                 certNotice = "已将「\(record.commonName)」安全保存到本机钥匙串（未自动签名或运行任何项目）。"
             } catch is CancellationError {
                 certError = "已取消导入，原有签名证书未受影响。"
@@ -957,6 +958,7 @@ struct ToolchainView: View {
                     try manager.remove()
                 }.value
                 certStatus = .notConfigured
+                NotificationCenter.default.post(name: .signingMaterialsChanged, object: nil)
                 certNotice = "已从本机钥匙串移除 Sauger 管理的签名证书。"
             } catch {
                 certError = error.localizedDescription
@@ -1115,6 +1117,7 @@ struct ToolchainView: View {
                         try store.importProfile(data: data, fileName: fileName)
                     }.value
                     profiles = store.list()
+                    NotificationCenter.default.post(name: .signingMaterialsChanged, object: nil)
                     profileNotice = "已导入描述文件「\(imported.name)」（\(imported.profileKind.displayTitle)）。"
                 } catch {
                     profileError = error.localizedDescription
@@ -1130,6 +1133,7 @@ struct ToolchainView: View {
         do {
             try profileStore.remove(id: profile.id)
             profiles = profileStore.list()
+            NotificationCenter.default.post(name: .signingMaterialsChanged, object: nil)
             profileNotice = "已移除描述文件「\(profile.name)」。"
         } catch {
             profileError = error.localizedDescription
@@ -1180,7 +1184,7 @@ struct ToolchainView: View {
 /// Avoids SwiftUI multi-`.fileImporter` presentation drops inside `.background {}` and
 /// avoids `DOCRemoteViewController` child-VC hosting glitches inside SwiftUI `.sheet`.
 @MainActor
-private final class ToolchainSystemFilePicker: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+final class ToolchainSystemFilePicker: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
     private static var activeSession: ToolchainSystemFilePicker?
 
     private let onPick: (URL) -> Void
@@ -1205,7 +1209,10 @@ private final class ToolchainSystemFilePicker: NSObject, UIDocumentPickerDelegat
         onCancel: @escaping () -> Void = {},
         onError: @escaping (String) -> Void
     ) {
-        activeSession = nil
+        guard activeSession == nil else {
+            onError("已有文件选择器打开，请先完成选择或取消。")
+            return
+        }
         let session = ToolchainSystemFilePicker(onPick: onPick, onCancel: onCancel, onError: onError)
         activeSession = session
         session.presentWithRetry(contentTypes: contentTypes, asCopy: asCopy, attemptsRemaining: 5)
@@ -1245,6 +1252,10 @@ private final class ToolchainSystemFilePicker: NSObject, UIDocumentPickerDelegat
         picker.delegate = self
         picker.presentationController?.delegate = self
         presenter.present(picker, animated: true)
+        picker.presentationController?.delegate = self
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self, weak picker] in
+            if picker?.presentingViewController == nil { self?.finishWithError("文件选择器未能打开，请重试。") }
+        }
     }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
@@ -1312,4 +1323,8 @@ private final class ToolchainSystemFilePicker: NSObject, UIDocumentPickerDelegat
         }
         return current
     }
+}
+
+extension Notification.Name {
+    static let signingMaterialsChanged = Notification.Name("Sauger.signingMaterialsChanged")
 }

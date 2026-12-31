@@ -646,10 +646,9 @@ actor NestedWorkers {
     }
 
     func run(_ name: String, _ args: Object) async throws -> String {
-        try Task.checkCancellation()
+        try await scope.budget.checkActive(nodeID: nodeID, executionID: scope.executionID)
         guard !closed else { throw Failure("本轮子代理已关闭") }
         try ensureCanDelegate()
-        try await scope.budget.checkActive(nodeID: nodeID, executionID: scope.executionID)
         guard let schema = Self.specs.first(where: { $0["name"] as? String == name }) else {
             throw Failure("未知的子代理操作")
         }
@@ -822,9 +821,10 @@ actor NestedWorkers {
             nodeID: nodeID,
             parentNodeID: scope.parentNodeID,
             ownerExecutionID: scope.executionID,
-            stop: { [weak self] in
-                guard let self else { return }
-                await self.stopAll()
+            // The parent execution owns descendant pools until it checks pending work
+            // and detaches their handles, even if its delegate already returned.
+            stop: { [weak self, child = scope.parentNodeID == nil ? nil : self] in
+                await (child ?? self)?.stopAll()
             },
             isPending: { [weak self] in
                 guard let self else { return false }

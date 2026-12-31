@@ -31,6 +31,7 @@ struct BotPanelSettingsView: View {
         case documents
         case connectors
         case skills
+        case components
         case hub
         var id: String {
             switch self {
@@ -38,6 +39,7 @@ struct BotPanelSettingsView: View {
             case .documents: return "documents"
             case .connectors: return "connectors"
             case .skills: return "skills"
+            case .components: return "components"
             case .hub: return "hub"
             }
         }
@@ -140,6 +142,11 @@ struct BotPanelSettingsView: View {
         skillFilesCount + projectSkillsCount
     }
 
+    private var botComponentSummary: String {
+        let counts = ComponentCore.shared.summaryCounts(botID: currentBot.id)
+        return counts.total == 0 ? "未导入" : "\(counts.active)/\(counts.total) 激活"
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             settingsHeader
@@ -186,6 +193,13 @@ struct BotPanelSettingsView: View {
                         ContentUnavailableView("工作空间不可用", systemImage: "folder", description: Text(workspaceResolution?.issueMessage ?? "请在工作空间设置中修复或解除绑定，或在“文件 → skills”中维护专属技能。"))
                             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { sheet = nil } } }
                     }
+                case .components:
+                    ComponentCenterView(
+                        scope: .bot(id: currentBot.id, name: currentBot.name),
+                        embedded: true,
+                        showDismissToolbar: false
+                    )
+                    .toolbar { ToolbarItem(placement: .cancellationAction) { Button("完成") { sheet = nil } } }
                 case .hub:
                     BotHub(session: session)
                 }
@@ -410,6 +424,14 @@ struct BotPanelSettingsView: View {
                 id: "bot-settings-skills"
             ) {
                 sheet = .skills
+            }
+            cardDivider
+            drillRow(
+                title: "组件装配",
+                value: botComponentSummary,
+                id: "bot-settings-components"
+            ) {
+                sheet = .components
             }
         }
 

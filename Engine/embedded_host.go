@@ -5,6 +5,7 @@ package main
 import "embed"
 
 const onDemand = false
+const liteEmbedded = false
 
 // Host integration tests run all supported languages directly.
 //

@@ -9,6 +9,7 @@ struct BotHub: View {
     @State private var path = [Route]()
     @State private var loaded = false
     @State private var draft: BotIdentity?
+    @State private var draftTemplate: BotTemplates.Template?
     @State private var query = ""
     @State private var counts = [String:BotHubCounts]()
     @State private var refreshID = UUID()
@@ -36,12 +37,21 @@ struct BotHub: View {
                 .navigationDestination(for:Route.self) { route in
                     switch route {
                     case .templates:
-                        BotTemplatesView(session:session) { draft = $0 }
+                        BotTemplatesView(session:session, onSelect:{
+                            draftTemplate = nil
+                            draft = $0
+                        }, onSelectTemplate:{ identity, template in
+                            draftTemplate = template
+                            draft = identity
+                        })
                     case .groups:
                         BotGroupsView(session:session)
                     case .bot(let id):
                         if let bot = session.bots.first(where:{ $0.id == id }) {
-                            BotHomeDashboard(bot:bot,session:session) { draft = bot }
+                            BotHomeDashboard(bot:bot,session:session) {
+                                draftTemplate = nil
+                                draft = bot
+                            }
                         } else {
                             ContentUnavailableView("未找到这个 Bot",systemImage:"person.crop.circle.badge.questionmark")
                         }
@@ -50,13 +60,14 @@ struct BotHub: View {
         }
         .tint(.black)
         .preferredColorScheme(.light)
-        .sheet(item:$draft) { bot in
-            BotIdentityEditor(bot:bot,session:session,onDelete:{ id in
+        .sheet(item:$draft, onDismiss:{ draftTemplate = nil }) { bot in
+            BotIdentityEditor(bot:bot,session:session,template:draftTemplate,onDelete:{ id in
                 session.refreshBots()
                 path = []
                 updateCatalog { $0.forget(id) }
                 refreshID = UUID()
             },onSave:{ value in
+                draftTemplate = nil
                 session.refreshBots()
                 query = ""
                 path = [.bot(value.id)]
@@ -168,7 +179,10 @@ struct BotHub: View {
                 }
             }
         }
-        Button("编辑 Bot",systemImage:"pencil") { draft = bot }.disabled(session.busy)
+        Button("编辑 Bot",systemImage:"pencil") {
+            draftTemplate = nil
+            draft = bot
+        }.disabled(session.busy)
     }
 
     private func refresh() {
@@ -187,7 +201,10 @@ struct BotHub: View {
         } catch { issue = error.localizedDescription }
     }
 
-    private func create() { draft = BotIdentity(name:"",avatar:BotAvatar.randomMascot(),avatarColor:BotAvatar.defaultColorHex) }
+    private func create() {
+        draftTemplate = nil
+        draft = BotIdentity(name:"",avatar:BotAvatar.randomMascot(),avatarColor:BotAvatar.defaultColorHex)
+    }
 }
 
 private struct BotHubCounts: Sendable {

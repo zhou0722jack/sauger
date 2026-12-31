@@ -7,20 +7,85 @@ import WebKit
 /// interactions execute fixed scripts inside BrowserDOM's isolated world.
 @MainActor
 enum BrowserTools {
-    static let names: Set<String> = BrowserCommands.names
+    static let names: Set<String> = BrowserCommands.allNames
     static let guidance: String = BrowserCommands.guidance
 
     private static var bindings = [ObjectIdentifier: BrowserDOM.Binding]()
 
-    static func specs() -> [Object] {
-        BrowserCommands.specs()
+    static func specs(
+        componentCore: ComponentCore = .shared,
+        projectKey: String? = nil,
+        botID: String? = nil
+    ) -> [Object] {
+        BrowserCommands.specs(componentCore: componentCore, projectKey: projectKey, botID: botID)
     }
 
-    static func run(_ name: String, _ args: Object, browser: SaugerBrowser) async throws -> String {
+    static func run(
+        _ name: String,
+        _ args: Object,
+        browser: SaugerBrowser,
+        componentCore: ComponentCore = .shared,
+        projectKey: String? = nil,
+        botID: String? = nil,
+        review: ((Review) async -> String?)? = nil
+    ) async throws -> String {
         try Task.checkCancellation()
-        let command = try BrowserCommands.decode(name, args)
         pruneDeadBindings()
         guard !browser.isShutDown else { throw Failure("浏览器已关闭") }
+
+        if name == BrowserCommands.componentToolName {
+            guard !browser.activeTab.showHomePage, !browser.webView.isLoading else {
+                throw Failure("请先打开网页并等待加载完成，再调用浏览器扩展工具。")
+            }
+            let webView = browser.webView
+            let page = try currentValidatedPage(webView)
+            let available = ComponentWorkspaceBridge.browserTools(
+                componentCore: componentCore,
+                projectKey: projectKey,
+                botID: botID
+            )
+            let decoded = try BrowserCommands.decodeComponentTool(args, availableTools: available, currentURL: page.url)
+            let detail = """
+            扩展组件：\(decoded.tool.componentName)（\(decoded.tool.componentID)）
+            工具：\(decoded.tool.toolName)
+            当前页面：\(decoded.page.sanitizedURL)
+
+            将在隔离内容世界执行该扩展脚本，返回结果将脱敏并作为不受信任网页数据交给当前模型。
+
+            参数：\(decoded.argumentsJSON)
+            """
+            try Task.checkCancellation()
+            guard let review, await review(Review(title: "允许运行浏览器扩展工具？", detail: detail)) != nil else {
+                throw Failure("用户拒绝运行浏览器扩展工具，请勿重试")
+            }
+            try Task.checkCancellation()
+            guard !browser.isShutDown, browser.webView === webView else {
+                throw Failure("浏览器已关闭或标签页已切换")
+            }
+            let livePage = try currentValidatedPage(webView)
+            guard livePage.origin == decoded.page.origin,
+                  livePage.path == decoded.page.path,
+                  decoded.tool.matches(validatedPage: livePage) else {
+                throw Failure("页面地址已变化或不再符合扩展白名单，已取消执行")
+            }
+            let rawOutput = try await BrowserDOM.runComponentTool(
+                decoded.tool.script,
+                argumentsJSON: decoded.argumentsJSON,
+                expectedOrigin: livePage.origin,
+                expectedPath: livePage.path,
+                in: webView,
+                timeout: BrowserCommands.domTimeoutSeconds
+            )
+            try Task.checkCancellation()
+            return try BrowserCommands.formatComponentToolResult(
+                componentID: decoded.tool.componentID,
+                toolName: decoded.tool.toolName,
+                page: livePage,
+                rawOutput: rawOutput
+            )
+        }
+
+        let command = try BrowserCommands.decode(name, args)
         switch command {
         case .open, .back, .forward, .reload: break
         default:

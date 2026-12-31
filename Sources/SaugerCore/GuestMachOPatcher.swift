@@ -45,6 +45,7 @@ enum GuestMachOPatcher {
     static let lcLoadDylib: UInt32 = 0x0C
     static let lcIdDylib: UInt32 = 0x0D
     static let lcSegment64: UInt32 = 0x19
+    static let lcRPath: UInt32 = 0x8000001C
     static let lcCodeSignature: UInt32 = 0x1D
     static let lcSegmentSplitInfo: UInt32 = 0x1E
     static let lcReexportDylib: UInt32 = 0x8000001F
@@ -416,6 +417,64 @@ enum GuestMachOPatcher {
         return (unsignedData, report)
     }
 
+    /// Reads all non-system dylib dependency install names (`LC_LOAD_DYLIB` / weak / reexport / upward)
+    /// from an unsigned or signed thin arm64 Mach-O binary.
+    static func readDylibDependencies(_ data: Data) throws -> [String] {
+        try validateThinArm64Header(data)
+        let (commands, _, _) = try parseLoadCommands(data)
+        var deps = [String]()
+        for command in commands where isDylibDependencyCommand(command.cmd) {
+            deps.append(try readDylibCommandPath(command.bytes))
+        }
+        return deps
+    }
+
+    /// Ensures each requested `LC_RPATH` entry exists in an unsigned thin arm64 Mach-O binary,
+    /// inserting missing entries strictly within existing header padding before the first section.
+    static func ensureRPaths(_ data: Data, requiredRPaths: [String]) throws -> Data {
+        try validateThinArm64Header(data)
+        let (commands, oldSizeofcmds, minSectionOffset) = try parseLoadCommands(data)
+        var existing = Set<String>()
+        for command in commands where command.cmd == lcRPath {
+            if let path = try? readRPathCommandPath(command.bytes) {
+                existing.insert(path)
+            }
+        }
+
+        var updated = commands
+        var addedAny = false
+        for rawPath in requiredRPaths {
+            let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  trimmed.utf8.count <= 255,
+                  !trimmed.contains("\0"),
+                  trimmed.rangeOfCharacter(from: .controlCharacters) == nil else {
+                throw Failure("非法的 LC_RPATH 路径：\(rawPath)")
+            }
+            if existing.contains(trimmed) { continue }
+            let cmdBytes = buildRPathCommand(path: trimmed)
+            updated.append(RawLoadCommand(cmd: lcRPath, originalOffset: 0, bytes: cmdBytes))
+            existing.insert(trimmed)
+            addedAny = true
+        }
+        guard addedAny else { return data }
+
+        let newCmdTable = concatCommands(updated)
+        guard 32 + newCmdTable.count <= minSectionOffset else {
+            throw Failure("Mach-O 头部空闲空间不足，无法安全追加 LC_RPATH（需要 \(32 + newCmdTable.count) 字节，首节偏移 \(minSectionOffset)）。")
+        }
+
+        var out = data
+        out.replaceSubrange(32..<(32 + newCmdTable.count), with: newCmdTable)
+        if newCmdTable.count < oldSizeofcmds {
+            out.replaceSubrange((32 + newCmdTable.count)..<(32 + oldSizeofcmds),
+                                with: [UInt8](repeating: 0, count: oldSizeofcmds - newCmdTable.count))
+        }
+        writeLE32(&out, UInt32(updated.count), at: 16)
+        writeLE32(&out, UInt32(newCmdTable.count), at: 20)
+        return out
+    }
+
     // MARK: - Internal Helpers
 
     private static func validateThinArm64Header(_ data: Data) throws {
@@ -557,6 +616,36 @@ enum GuestMachOPatcher {
             throw Failure("Mach-O dylib 路径字符串无效。")
         }
         return path
+    }
+
+    private static func readRPathCommandPath(_ cmdBytes: Data) throws -> String {
+        guard cmdBytes.count >= 12 else {
+            throw Failure("Mach-O LC_RPATH 命令长度不足 12 字节。")
+        }
+        let nameOff = Int(readLE32(cmdBytes, at: 8))
+        guard nameOff >= 12, nameOff < cmdBytes.count else {
+            throw Failure("Mach-O LC_RPATH 路径偏移无效。")
+        }
+        let slice = cmdBytes[nameOff...].prefix { $0 != 0 }
+        guard let path = String(bytes: slice, encoding: .utf8), !path.isEmpty else {
+            throw Failure("Mach-O LC_RPATH 路径字符串无效。")
+        }
+        return path
+    }
+
+    private static func buildRPathCommand(path: String) -> Data {
+        let pathBytes = Array(path.utf8) + [0]
+        let rawSize = 12 + pathBytes.count
+        let alignedSize = ((rawSize + 7) / 8) * 8
+        var cmd = Data(capacity: alignedSize)
+        appendLE32(&cmd, lcRPath)
+        appendLE32(&cmd, UInt32(alignedSize))
+        appendLE32(&cmd, 12)
+        cmd.append(contentsOf: pathBytes)
+        if alignedSize > rawSize {
+            cmd.append(contentsOf: [UInt8](repeating: 0, count: alignedSize - rawSize))
+        }
+        return cmd
     }
 
     private static func normalizeInstallName(_ raw: String?) throws -> String {

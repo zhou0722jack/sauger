@@ -1,6 +1,6 @@
 #pragma once
 #include "Frontend.h"
-#if defined(__APPLE__)
+#if defined(__APPLE__) && !defined(SAUGER_LITE)
 int sg_node_host(const char *script, const char *directory);
 #endif
 #include <stdint.h>
@@ -8,8 +8,10 @@ int sg_node_host(const char *script, const char *directory);
 unsigned long long sg_runtime_begin(void);
 int sg_toolchain_root(const char *path);
 int sg_toolchain_manage(const char *language, const char *operation, const char *archive);
+int sg_component_runtimes_sync(const char *manifest_json);
 void sg_runtime_cancel(unsigned long long id);
 char *sg_runtime_execute(unsigned long long id, const char *request, int seconds);
+char *sg_mcp_wasi_call(const char *request_json);
 void sg_runtime_free(char *result);
 int sg_git_action(const char *path, const char *op, const char *arg,
                   const char *name, const char *email, char *text, size_t capacity);
@@ -37,5 +39,8 @@ void *sg_guest_copy_scene_view_controller(const char *session_id);
 int sg_guest_set_foreground(const char *session_id, int foreground);
 void sg_guest_terminate(const char *session_id);
 int sg_guest_is_running(const char *session_id);
+int sg_dynamic_compiler_load_json(const char *dylib_paths_json, char **error_out);
+int sg_dynamic_compiler_is_loaded(void);
+char *sg_dynamic_compiler_step(const char *request_json);
 #endif
 #endif

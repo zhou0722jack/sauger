@@ -136,6 +136,24 @@ struct NativeEnvironment {
          "lib/libclang_rt.ios.a"].filter { !fm.fileExists(atPath:tools.appendingPathComponent($0).path) }
     }
 
+    /// Locates the `NativeToolchain` support directory: prefers `Bundle.main/NativeToolchain`
+    /// (full `-Nyxian` build), and falls back to an active `.trusted` `native_dylib` component's
+    /// `NativeToolchain` directory (Stage 4 sideloaded lite build).
+    static func resolveToolsDirectory(
+        bundleURL: URL = Bundle.main.bundleURL,
+        componentLoader: NativeDylibToolchainLoader = .shared
+    ) -> URL {
+        let bundled = bundleURL.appendingPathComponent("NativeToolchain")
+        let dummy = URL(fileURLWithPath: NSTemporaryDirectory())
+        if NativeEnvironment(tools: bundled, sdk: dummy, scratch: dummy).missing.isEmpty {
+            return bundled
+        }
+        if let componentTools = componentLoader.resolveNativeToolchainDirectory() {
+            return componentTools
+        }
+        return bundled
+    }
+
     func stage(_ plan: NativePlan) throws {
         guard missing.isEmpty else { throw Failure("缺少 NativeToolchain/\(missing.joined(separator:", "))") }
         var roots = [scratch,tools]

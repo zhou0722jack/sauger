@@ -1,6 +1,7 @@
 import Foundation
 #if SAUGER_LIVE_PROCESS && os(iOS)
 import DeviceShell
+import UIKit
 #endif
 
 // MARK: - Guest Launch Stage & Preflight Models
@@ -174,6 +175,10 @@ struct GuestLaunchOutcome: Equatable, Sendable {
     let buildLog: String
 }
 
+extension Notification.Name {
+    static let guestSceneAttachment = Notification.Name("Sauger.guestSceneAttachment")
+}
+
 enum GuestRunnerEvent: Equatable, Sendable {
     case stageChanged(GuestLaunchStage)
     case logAppended(String)
@@ -183,7 +188,30 @@ enum GuestRunnerEvent: Equatable, Sendable {
 
 // MARK: - GuestLaunchBackend Protocol & LiveProcessBridgeBackend
 
+enum GuestWindowState: String, Sendable {
+    case detached = "窗口未挂载"
+    case inactive = "窗口未处于前台活动状态"
+    case blocked = "场景触控路径受阻"
+    case interactive = "窗口挂载且触控命中原生场景"
+}
+
+private final class GuestExitReceipt: @unchecked Sendable {
+    private let lock = NSLock()
+    private var exits = [String: (Int32, String)]()
+    func record(_ id: String, _ code: Int32, _ reason: String) {
+        lock.withLock { exits[id] = (code, reason) }
+    }
+    func message(_ id: String) -> String? {
+        lock.withLock {
+            guard let (code, reason) = exits[id] ?? exits[""] else { return nil }
+            return "进程提前退出（退出码 \(code)）：\(reason)"
+        }
+    }
+}
+
 protocol GuestLaunchBackend: Sendable {
+    @MainActor func windowState(sessionID: String) -> GuestWindowState
+
     func probeRuntime(now: Date) -> LiveProcessProbeReport
     func launch(
         request: GuestLaunchRequest,
@@ -329,6 +357,30 @@ final class LiveProcessBridgeBackend: GuestLaunchBackend, @unchecked Sendable {
         #endif
     }
 
+    @MainActor
+    func windowState(sessionID: String) -> GuestWindowState {
+        #if SAUGER_LIVE_PROCESS && os(iOS)
+        guard let ptr = Self.copySceneViewControllerOpaque(sessionID: sessionID) else { return .detached }
+        let host = Unmanaged<UIViewController>.fromOpaque(ptr).takeRetainedValue()
+        guard host.parent != nil, let container = host.viewIfLoaded, let window = container.window,
+              let content = host.children.first?.viewIfLoaded, content.window === window,
+              content.isDescendant(of: container), !content.bounds.isEmpty else { return .detached }
+        guard window.windowScene?.activationState == .foregroundActive, !window.isHidden else { return .inactive }
+        guard content.isUserInteractionEnabled, !content.isHidden else { return .blocked }
+        // Probe the actual embedded scene, never a placeholder or the outer host.
+        // A keyboard or a floating control can obscure the center.
+        for (x, y) in [(0.5,0.5), (0.25,0.3), (0.75,0.3), (0.5,0.7)] {
+            let point = CGPoint(x: content.bounds.width*x, y: content.bounds.height*y)
+            let p = content.convert(point, to: window)
+            if window.bounds.contains(p), let target = window.hitTest(p, with: nil),
+               target === content || target.isDescendant(of: content) { return .interactive }
+        }
+        return .blocked
+        #else
+        return .detached
+        #endif
+    }
+
     /// Returns a +1 retained opaque pointer to `SGGuestSceneHostViewController` (as `UIViewController`)
     /// on iOS `-LiveProcess` builds. Caller must balance with `Unmanaged<UIViewController>.fromOpaque(ptr).takeRetainedValue()`.
     static func copySceneViewControllerOpaque(sessionID: String) -> UnsafeMutableRawPointer? {
@@ -404,6 +456,8 @@ actor GuestNativeRunner {
 
     private(set) var stage: GuestLaunchStage = .idle
     private(set) var activeSession: GuestActiveSession?
+    private var launchToken = UUID()
+    private var sessionRoot: String?
     private var logTailerTask: Task<Void, Never>?
     private var activeLogTailer: GuestLogTailer?
     private var eventSink: (@Sendable (GuestRunnerEvent) -> Void)?
@@ -490,7 +544,7 @@ actor GuestNativeRunner {
 
         let parsed = Self.parseBuildOutput(rawBuildOutput)
         guard parsed.succeeded, let artifactPath = parsed.artifactPath,
-              artifactPath.lowercased().hasSuffix(".ipa") else {
+              artifactPath.lowercased().hasSuffix(".ipa"), parsed.artifactSHA256?.count == 64 else {
             let msg = "源码编译或未签名 IPA 打包未通过，未产出有效 .ipa 产物。"
             emitLog("[打包失败] \(msg)")
             setStage(.failed(msg))
@@ -522,8 +576,8 @@ actor GuestNativeRunner {
             setStage(.idle)
             throw CancellationError()
         } catch {
-            let msg = "容器解包、Dylib 化或本机重签失败：\(error.localizedDescription)"
-            emitLog("[重签失败] \(msg)")
+            let msg = "准备 IPA 失败：\(error.localizedDescription)"
+            emitLog("[准备失败] \(msg)")
             setStage(.failed(msg))
             throw Failure(msg)
         }
@@ -569,13 +623,17 @@ actor GuestNativeRunner {
 
         await stopActiveSession(quiet: true)
 
+        try await containerStore.verify(record, in: workspace)
         var prepared: PreparedGuestRuntime? = forceReprepare
             ? nil
             : (try await containerStore.preparedRuntime(for: record, in: workspace))
 
         let needsPrepare: Bool = {
             guard let existing = prepared else { return true }
-            if !existing.runtimeState.patchedToDylib { return true }
+            if !existing.runtimeState.patchedToDylib || existing.runtimeState.kernelLVVerified == false { return true }
+            #if os(iOS)
+            if existing.runtimeState.kernelLVVerified != true { return true }
+            #endif
             let existingTeam = LiveProcessProbe.normalizeTeamID(existing.runtimeState.resignedTeamID)
             if let hostTeam = check.hostTeamID, existingTeam != hostTeam { return true }
             return false
@@ -641,16 +699,13 @@ actor GuestNativeRunner {
     }
 
     func stopActiveSession(quiet: Bool = false) async {
-        logTailerTask?.cancel()
-        logTailerTask = nil
-        if let tailer = activeLogTailer, let finalChunk = tailer.readNewText(), !finalChunk.isEmpty {
-            emitLog(finalChunk)
-        }
-        activeLogTailer = nil
+        launchToken = UUID()
+        finishLogs()
 
         if let session = activeSession {
             activeSession = nil
             backend.terminate(sessionID: session.sessionID)
+            await Self.notify(session, root: sessionRoot, state: "stopped")
             if !quiet {
                 emitLog("[已停止] Guest 原生进程已终止（\(session.appName) · PID \(session.pid)）。")
                 setStage(.idle)
@@ -675,6 +730,12 @@ actor GuestNativeRunner {
         let logFileURL = tmpDir.appendingPathComponent("guest-stdout.log")
         try Data().write(to: logFileURL, options: .atomic)
 
+        let token = UUID()
+        launchToken = token
+        sessionRoot = workspace.root.path
+        let receipt = GuestExitReceipt()
+        startLogTailer(fileURL: logFileURL, workspaceRoot: workspace.root)
+        defer { if launchToken == token && activeSession == nil { finishLogs() } }
         setStage(.spawningExtension)
         emitLog("[3/4 · 拉起 LiveProcess] 正在启动 \(container.name)（\(prepared.bundleID)）…")
 
@@ -696,6 +757,7 @@ actor GuestNativeRunner {
         let result: GuestLaunchResult
         do {
             result = try await backend.launch(request: request) { [weak self] sid, code, reason in
+                receipt.record(sid, code, reason)
                 Task {
                     await self?.handleBackendExit(sessionID: sid, exitCode: code, reason: reason)
                 }
@@ -711,11 +773,14 @@ actor GuestNativeRunner {
         }
 
         // Strict honesty invariant: must have ok == true, valid PID, AND activated scene.
-        guard result.ok, result.pid > 0, result.sceneActivated else {
+        guard launchToken == token, !Task.isCancelled, receipt.message(result.sessionID) == nil, result.ok, result.pid > 0, result.sceneActivated, !result.sessionID.isEmpty,
+              backend.isRunning(sessionID: result.sessionID) else {
+            let exitMessage = receipt.message(result.sessionID)
             if !result.sessionID.isEmpty {
                 backend.terminate(sessionID: result.sessionID)
             }
-            let msg = result.error ?? "LiveProcess 进程拉起或原生 FBScene 激活未成功（pid=\(result.pid), sceneActivated=\(result.sceneActivated)）。"
+            guard launchToken == token, !Task.isCancelled else { throw CancellationError() }
+            let msg = exitMessage ?? result.error ?? "LiveProcess 进程拉起或原生 FBScene 激活未成功（pid=\(result.pid), sceneActivated=\(result.sceneActivated)）。"
             emitLog("[激活失败] \(msg)")
             setStage(.failed(msg))
             throw Failure(msg)
@@ -736,13 +801,75 @@ actor GuestNativeRunner {
             startedAt: now
         )
 
+        var previous: GuestWindowState?
+        var mounted = false
+        let rootPath = workspace.root.path
+        for attempt in 0..<80 {
+            guard !Task.isCancelled, launchToken == token, receipt.message(session.sessionID) == nil,
+                  backend.isRunning(sessionID: session.sessionID) else { break }
+            if attempt == 0 || (previous == .detached && attempt.isMultiple(of: 5)) {
+                await Self.notify(session, root: rootPath, state: "attach")
+            }
+            let state = await backend.windowState(sessionID: session.sessionID)
+            if previous != state { emitLog("[窗口] " + state.rawValue) }
+            if state == .interactive && previous == .interactive { mounted = true; break }
+            previous = state
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        guard mounted, !Task.isCancelled, launchToken == token, receipt.message(session.sessionID) == nil,
+              backend.isRunning(sessionID: session.sessionID) else {
+            let reason = receipt.message(session.sessionID) ?? (backend.isRunning(sessionID: session.sessionID)
+                ? (previous == .interactive ? "原生场景触控未稳定" : (previous ?? .detached).rawValue) : "进程提前退出")
+            backend.terminate(sessionID: session.sessionID)
+            await Self.notify(session, root: rootPath, state: "failed")
+            guard launchToken == token, !Task.isCancelled else { throw CancellationError() }
+            let message = "启动失败 · " + NativeRunRedactor.redact(reason, workspaceRoot: workspace.root)
+            emitLog(message)
+            setStage(.failed(message))
+            throw Failure(message)
+        }
+        await Self.notify(session, root: rootPath, state: "mounted")
+        guard launchToken == token, !Task.isCancelled, receipt.message(session.sessionID) == nil,
+              backend.isRunning(sessionID: session.sessionID) else {
+            let reason = receipt.message(session.sessionID) ?? "原生场景挂载后进程已退出"
+            backend.terminate(sessionID: session.sessionID)
+            await Self.notify(session, root: rootPath, state: "failed")
+            guard launchToken == token, !Task.isCancelled else { throw CancellationError() }
+            emitLog(reason)
+            setStage(.failed(reason))
+            throw Failure(reason)
+        }
         activeSession = session
         setStage(.running)
         emitLog("[4/4 · 原生运行中] \(session.appName) 已激活原生场景（PID \(session.pid) · 分支 \(session.iosBranch)）。")
         eventSink?(.sessionStarted(session))
 
-        startLogTailer(fileURL: logFileURL, workspaceRoot: workspace.root)
         return session
+    }
+
+    @MainActor private static func notify(_ session: GuestActiveSession, root: String?, state: String) {
+        guard let root else { return }
+        NotificationCenter.default.post(name: .guestSceneAttachment, object: session,
+                                        userInfo: ["root": root, "state": state])
+    }
+
+    private func finishLogs() {
+        logTailerTask?.cancel()
+        logTailerTask = nil
+        if let tailer = activeLogTailer {
+            for _ in 0..<32 {
+                guard let text = tailer.readNewText() else { break }
+                emitLog(text)
+            }
+        }
+        activeLogTailer = nil
+    }
+
+    private func pollLog(_ tailer: GuestLogTailer) {
+        // Offset advancement and delivery must be atomic with respect to the
+        // final drain. An early process exit must not strand a pending chunk.
+        guard activeLogTailer === tailer, let text = tailer.readNewText() else { return }
+        emitLog(text)
     }
 
     private func startLogTailer(fileURL: URL, workspaceRoot: URL) {
@@ -750,27 +877,20 @@ actor GuestNativeRunner {
         let tailer = GuestLogTailer(fileURL: fileURL, workspaceRoot: workspaceRoot)
         activeLogTailer = tailer
         let interval = logPollIntervalNanoseconds
-        logTailerTask = Task.detached(priority: .utility) { [weak self] in
+        logTailerTask = Task(priority: .utility) { [weak self] in
             while !Task.isCancelled {
-                if let chunk = tailer.readNewText(), !chunk.isEmpty {
-                    await self?.emitLog(chunk)
-                }
+                await self?.pollLog(tailer)
                 try? await Task.sleep(nanoseconds: interval)
             }
         }
     }
 
-    private func handleBackendExit(sessionID: String, exitCode: Int32, reason: String) {
+    private func handleBackendExit(sessionID: String, exitCode: Int32, reason: String) async {
         guard let current = activeSession,
               sessionID.isEmpty || current.sessionID == sessionID else {
             return
         }
-        logTailerTask?.cancel()
-        logTailerTask = nil
-        if let tailer = activeLogTailer, let finalChunk = tailer.readNewText(), !finalChunk.isEmpty {
-            emitLog(finalChunk)
-        }
-        activeLogTailer = nil
+        finishLogs()
         activeSession = nil
 
         let note = reason.isEmpty
@@ -779,6 +899,7 @@ actor GuestNativeRunner {
         emitLog(note)
         setStage(.exited(code: exitCode))
         eventSink?(.sessionExited(sessionID: current.sessionID, exitCode: exitCode, reason: reason))
+        await Self.notify(current, root: sessionRoot, state: "exited")
     }
 
     private func setStage(_ next: GuestLaunchStage) {
@@ -788,7 +909,7 @@ actor GuestNativeRunner {
 
     private func emitLog(_ text: String) {
         guard !text.isEmpty else { return }
-        eventSink?(.logAppended(text))
+        eventSink?(.logAppended(NativeRunRedactor.redact(text, workspaceRoot: sessionRoot.map { URL(fileURLWithPath: $0) })))
     }
 
     private struct ParsedBuild {

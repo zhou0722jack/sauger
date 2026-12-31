@@ -61,6 +61,7 @@ enum SafeZipExtractor {
         archive: URL,
         to destination: URL,
         limits: Limits = Limits(),
+        rejectSymlinks: Bool = false,
         onProgress: ((Int) -> Void)? = nil
     ) throws -> Result {
         let fm = FileManager.default
@@ -141,6 +142,9 @@ enum SafeZipExtractor {
             }
 
             if entry.isSymlink {
+                if rejectSymlinks {
+                    throw Failure("组件压缩包不允许包含符号链接：\(cleanPath)")
+                }
                 guard let linkTarget = String(data: payload, encoding: .utf8),
                       !linkTarget.isEmpty,
                       linkTarget.utf8.count <= limits.maxSymlinkBytes else {
@@ -200,11 +204,13 @@ enum SafeZipExtractor {
         )
     }
 
-    private static func shouldIgnoreMetadataPath(_ raw: String) -> Bool {
+    static func shouldIgnoreMetadataPath(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        if trimmed == "__MACOSX" || trimmed.hasPrefix("__MACOSX/") { return true }
-        let last = trimmed.split(separator: "/").last.map(String.init) ?? trimmed
-        return last == ".DS_Store" || last.hasPrefix("._")
+        if trimmed.isEmpty { return true }
+        let segments = trimmed.split(separator: "/").map(String.init)
+        if segments.contains("__MACOSX") || segments.contains(".git") { return true }
+        let last = segments.last ?? trimmed
+        return last == ".DS_Store" || last.caseInsensitiveCompare("Thumbs.db") == .orderedSame || last.hasPrefix("._")
     }
 
     static func sanitizeEntryPath(_ raw: String) throws -> String {
@@ -329,55 +335,190 @@ enum SafeZipExtractor {
     static func inspectFiles(_ archive: URL, limits: Limits,
                              prefixLimit: (String) -> Int,
                              visit: (String, Data?, Int) throws -> Void) throws {
+        try inspectFiles(
+            archive,
+            limits: limits,
+            allowZIP64: false,
+            ignoreMetadata: false,
+            allowConfinedSymlinks: false,
+            prefixLimit: prefixLimit,
+            visit: visit
+        )
+    }
+
+    /// Extended in-memory ZIP inspector supporting optional ZIP64 central directories,
+    /// OS metadata skipping (`__MACOSX/`, `.DS_Store`, `Thumbs.db`), and optional confined
+    /// symlink validation for legacy Apple SDK archives.
+    static func inspectFiles(_ archive: URL, limits: Limits,
+                             allowZIP64: Bool,
+                             ignoreMetadata: Bool,
+                             allowConfinedSymlinks: Bool = false,
+                             prefixLimit: (String) -> Int,
+                             visit: (String, Data?, Int) throws -> Void) throws {
+        let strictIPA = !allowZIP64 && !ignoreMetadata && !allowConfinedSymlinks
         let file = try FileHandle(forReadingFrom: archive)
         defer { try? file.close() }
         let length = try file.seekToEnd()
-        guard length >= 22, length <= limits.maxArchiveBytes else { throw Failure("IPA 为空或超过大小上限") }
-        let tailSize = min(Int(length), 65_557)
-        let tail = try read(file, offset: Int(length) - tailSize, count: tailSize)
-        let eocd = try endOfDirectory(tail)
-        let count = Int(try readU16(tail, at: eocd + 10))
-        let size = Int(try readU32(tail, at: eocd + 12))
-        let offset = Int(try readU32(tail, at: eocd + 16))
-        guard count > 0, count <= limits.maxEntries,
-              try readU32(tail, at: eocd + 4) == 0, try readU16(tail, at: eocd + 8) == count,
-              size <= 8 << 20, offset + size == Int(length) - tailSize + eocd else {
-            throw Failure("IPA 需要单卷 ZIP32 格式和完整的中央目录，且条目数不能超过上限")
+        guard length >= 22, length <= UInt64(limits.maxArchiveBytes) else {
+            throw Failure(strictIPA ? "IPA 为空或超过大小上限" : "ZIP 压缩包无效、为空或超过大小上限")
         }
-        let directory = try read(file, offset: offset, count: size)
-        let entries = try parseEntries(directory, start: 0, end: size, count: count, strict: true)
+        let tailSize = min(Int(length), 65_557)
+        let tailBase = Int(length) - tailSize
+        let tail = try read(file, offset: tailBase, count: tailSize)
+        let eocd = try endOfDirectory(tail)
+        let eocdFileOffset = tailBase + eocd
+        var count = UInt64(try readU16(tail, at: eocd + 10))
+        var size = UInt64(try readU32(tail, at: eocd + 12))
+        var offset = UInt64(try readU32(tail, at: eocd + 16))
+        if strictIPA {
+            guard count > 0, count <= UInt64(limits.maxEntries),
+                  try readU32(tail, at: eocd + 4) == 0,
+                  UInt64(try readU16(tail, at: eocd + 8)) == count,
+                  size <= 8 << 20, Int(offset + size) == eocdFileOffset else {
+                throw Failure("IPA 需要单卷 ZIP32 格式和完整的中央目录，且条目数不能超过上限")
+            }
+        } else {
+            // Check ZIP64 EOCD Locator immediately preceding EOCD.
+            if eocdFileOffset >= 20 {
+                let locator = try read(file, offset: eocdFileOffset - 20, count: 20)
+                if try readU32(locator, at: 0) == 0x07064b50 {
+                    let zip64Offset = try readU64(locator, at: 8)
+                    guard length >= 56, zip64Offset <= length - 56 else {
+                        throw Failure("无效的 ZIP64 中央目录")
+                    }
+                    let z64 = try read(file, offset: Int(zip64Offset), count: 56)
+                    guard try readU32(z64, at: 0) == 0x06064b50 else {
+                        throw Failure("无效的 ZIP64 中央目录")
+                    }
+                    if count == 0xFFFF { count = try readU64(z64, at: 32) }
+                    if size == 0xFFFFFFFF { size = try readU64(z64, at: 40) }
+                    if offset == 0xFFFFFFFF { offset = try readU64(z64, at: 48) }
+                }
+            }
+            guard count > 0, count <= UInt64(limits.maxEntries),
+                  size <= 64 << 20,
+                  offset <= length, size <= length - offset else {
+                throw Failure("ZIP 中央目录无效或条目数超过上限")
+            }
+        }
+        let directory = try read(file, offset: Int(offset), count: Int(size))
+        let entries = try parseEntries(directory, start: 0, end: Int(size), count: Int(count), strict: strictIPA)
         var paths = Set<String>(), files = Set<String>()
         var remaining = limits.maxTotalBytes
+        var filteredEntries = [CentralEntry]()
+        filteredEntries.reserveCapacity(entries.count)
         for entry in entries {
             try Task.checkCancellation()
-            let path = try sanitizeEntryPath(entry.name).lowercased()
-            guard path.split(separator: "/").count <= 32, paths.insert(path).inserted,
-                  [0, 0o040000, 0o100000].contains(entry.fileType),
-                  entry.isDirectory == entry.name.hasSuffix("/"),
-                  !(entry.isDirectory && entry.fileType == 0o100000),
-                  !entry.isDirectory || entry.uncompressedSize == 0,
-                  entry.uncompressedSize <= min(limits.maxFileBytes, remaining) else {
-                throw Failure("IPA 含重复路径、链接、特殊文件或超过解包上限")
+            if ignoreMetadata && shouldIgnoreMetadataPath(entry.name) { continue }
+            guard (entry.generalPurposeFlag & 0x1) == 0 else {
+                throw Failure(strictIPA ? "IPA 本地文件头、数据范围或校验值与中央目录不符" : "不支持加密的 ZIP 压缩包")
             }
-            remaining -= Int64(entry.uncompressedSize)
+            guard !entry.isSpecialFile else {
+                throw Failure("压缩包包含不允许的特殊设备文件：\(entry.name)")
+            }
+            if entry.isSymlink {
+                guard allowConfinedSymlinks else {
+                    throw Failure(strictIPA ? "IPA 含重复路径、链接、特殊文件或超过解包上限" : "压缩包禁止包含符号链接：\(entry.name)")
+                }
+            }
+            let path = try sanitizeEntryPath(entry.name).lowercased()
+            let maxDepth = strictIPA ? 32 : 64
+            let allowedTypes: [UInt32] = allowConfinedSymlinks
+                ? [0, 0o040000, 0o100000, 0o120000]
+                : [0, 0o040000, 0o100000]
+            guard path.split(separator: "/").count <= maxDepth,
+                  allowedTypes.contains(entry.fileType),
+                  !entry.isDirectory || entry.uncompressedSize == 0 else {
+                throw Failure(strictIPA ? "IPA 含重复路径、链接、特殊文件或超过解包上限" : "压缩包包含不支持的条目类型或超深目录：\(entry.name)")
+            }
+            if strictIPA {
+                guard paths.insert(path).inserted,
+                      entry.isDirectory == entry.name.hasSuffix("/"),
+                      !(entry.isDirectory && entry.fileType == 0o100000) else {
+                    throw Failure("IPA 含重复路径、链接、特殊文件或超过解包上限")
+                }
+            } else {
+                if !entry.isDirectory {
+                    guard paths.insert(path).inserted else {
+                        throw Failure("压缩包存在重复路径：\(entry.name)")
+                    }
+                } else {
+                    paths.insert(path)
+                }
+            }
+            let budget = entry.isSymlink ? Int64(limits.maxSymlinkBytes) : min(limits.maxFileBytes, remaining)
+            guard budget >= 0, entry.uncompressedSize <= UInt64(budget) else {
+                throw Failure(strictIPA ? "IPA 含重复路径、链接、特殊文件或超过解包上限" : "压缩包文件大小或总解包大小超过安全上限：\(entry.name)")
+            }
+            if !entry.isSymlink {
+                remaining -= Int64(entry.uncompressedSize)
+            }
             if !entry.isDirectory { files.insert(path) }
+            filteredEntries.append(entry)
         }
         for path in paths {
             for slash in path.indices where path[slash] == "/" {
-                guard !files.contains(String(path[..<slash])) else { throw Failure("IPA 中的文件和目录冲突") }
+                guard !files.contains(String(path[..<slash])) else {
+                    throw Failure(strictIPA ? "IPA 中的文件和目录冲突" : "压缩包中的文件和目录路径冲突")
+                }
             }
         }
-        let offsets = try checkLocalHeaders(entries, file: file, end: offset)
+        let offsets: [String: Int] = strictIPA
+            ? try checkLocalHeaders(filteredEntries, file: file, end: Int(offset))
+            : try checkComponentLocalHeaders(filteredEntries, file: file, end: Int(offset))
         // Process plists first even when an executable precedes Info.plist.
         for plist in [true, false] {
-            for entry in entries where entry.name.hasSuffix("/Info.plist") == plist {
+            for entry in filteredEntries where entry.name.hasSuffix("/Info.plist") == plist {
                 try Task.checkCancellation()
-                guard let start = offsets[entry.name] else { throw Failure("找不到 IPA 数据") }
+                guard let start = offsets[entry.name] else {
+                    throw Failure(strictIPA ? "找不到 IPA 数据" : "找不到压缩包数据：\(entry.name)")
+                }
+                if entry.isSymlink {
+                    let targetData = try inspectPayload(entry, file: file, start: start, captureStart: 0, limit: limits.maxSymlinkBytes)
+                    guard let linkTarget = String(data: targetData, encoding: .utf8),
+                          !linkTarget.isEmpty else {
+                        throw Failure("压缩包包含无效的符号链接：\(entry.name)")
+                    }
+                    let cleanPath = try sanitizeEntryPath(entry.name)
+                    if !isKnownExternalAppleXcodeTestSymlink(relativePath: cleanPath, target: linkTarget) {
+                        try validateSymlinkTarget(linkTarget, linkRelativePath: cleanPath)
+                    }
+                    continue
+                }
                 let limit = min(1 << 20, max(0, prefixLimit(entry.name)))
                 let prefix = try inspectPayload(entry, file: file, start: start, captureStart: 0, limit: limit)
                 try visit(entry.name, entry.isDirectory ? nil : prefix, Int(entry.uncompressedSize))
             }
         }
+    }
+
+    private static func checkComponentLocalHeaders(_ entries: [CentralEntry], file: FileHandle, end: Int) throws -> [String: Int] {
+        var offsets = [String: Int]()
+        offsets.reserveCapacity(entries.count)
+        for entry in entries {
+            try Task.checkCancellation()
+            let local = Int(entry.localHeaderOffset)
+            guard local >= 0, local + 30 <= end else {
+                throw Failure("ZIP 本地文件头越界：\(entry.name)")
+            }
+            let header = try read(file, offset: local, count: 30)
+            guard try readU32(header, at: 0) == 0x04034b50,
+                  (try readU16(header, at: 6) & 0x1) == 0,
+                  try readU16(header, at: 8) == entry.compressionMethod else {
+                throw Failure("ZIP 本地文件头损坏或与中央目录不符：\(entry.name)")
+            }
+            let nameLength = Int(try readU16(header, at: 26))
+            let extraLength = Int(try readU16(header, at: 28))
+            let start = local + 30 + nameLength + extraLength
+            guard start <= end,
+                  nameLength == entry.name.utf8.count,
+                  try read(file, offset: local + 30, count: nameLength).elementsEqual(entry.name.utf8),
+                  entry.compressedSize <= UInt64(end - start) else {
+                throw Failure("ZIP 条目数据范围无效：\(entry.name)")
+            }
+            offsets[entry.name] = start
+        }
+        return offsets
     }
 
     /// Reads a bounded byte window `[offset ..< offset + length)` from a single verified entry

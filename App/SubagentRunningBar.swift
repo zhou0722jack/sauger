@@ -84,11 +84,9 @@ struct SubagentRunningBar: View {
                                 .background(surface, in: Capsule())
                         }
 
-                        Text(verbatim: lead.formattedTimer(at: now))
-                            .font(.system(size: 13, weight: .medium, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(lead.isCountdownActive ? mint : muted)
-                            .fixedSize()
+                        if let age = SidebarRelativeTime.sinceEnd(lead.turnEndedAt, now: now) {
+                            Text(verbatim: age).font(.caption).foregroundStyle(muted).fixedSize()
+                        }
                     }
                     .padding(.horizontal, 13)
                     .frame(height: 44)
@@ -134,7 +132,6 @@ struct SubagentRunningBar: View {
 struct SubagentRunningSheet: View {
     @ObservedObject var session: Session
     @Environment(\.dismiss) private var dismiss
-    @State private var selectedItem: ConversationSubagent?
 
     private var activeItems: [ConversationSubagent] {
         session.currentConversationSubagents.filter { $0.isRunning || $0.isCountdownActive }
@@ -187,9 +184,6 @@ struct SubagentRunningSheet: View {
                     }
                 }
             }
-            .navigationDestination(item: $selectedItem) { item in
-                SubagentDetailContent(item: item, session: session, onCloseSheet: { dismiss() })
-            }
         }
         .preferredColorScheme(.light)
         .presentationDetents([.medium, .large])
@@ -233,7 +227,8 @@ struct SubagentRunningSheet: View {
     private func workerCard(_ item: ConversationSubagent, now: Date) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Button {
-                selectedItem = item
+                dismiss()
+                session.openWorkerChat(item)
             } label: {
                 HStack(spacing: 11) {
                     ModelFamilyIcon(modelID: item.model, accented: true)
@@ -251,11 +246,9 @@ struct SubagentRunningSheet: View {
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
-                    Text(verbatim: item.formattedTimer(at: now))
-                        .font(.system(size: 13, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(item.isCountdownActive ? mint : muted)
-                        .fixedSize()
+                    if let age = SidebarRelativeTime.sinceEnd(item.turnEndedAt, now: now) {
+                        Text(verbatim: age).font(.caption).foregroundStyle(muted).fixedSize()
+                    }
                 }
                 .contentShape(Rectangle())
             }
@@ -315,8 +308,7 @@ struct SubagentRunningSheet: View {
     }
 }
 
-/// Shared detail destination opened from Running Bar sheet, Sidebar expansion,
-/// Inspector, and Bot panel — guarantees all entry points refer to the exact same record.
+/// Inspector and management views retain access to lifecycle details.
 @MainActor
 struct SubagentDetailContent: View {
     let item: ConversationSubagent

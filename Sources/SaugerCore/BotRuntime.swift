@@ -21,6 +21,7 @@ struct BotRuntime {
     let enforceBinding: Bool
     let conversation: String?
     let originKind: BotWorker.OriginKind?
+    let componentCore: ComponentCore
 
     private static let boundProjectOnlyTools: Set<String> = [
         "git_status", "git_diff", "native_build", "app_runtime",
@@ -34,13 +35,14 @@ struct BotRuntime {
          originKind: BotWorker.OriginKind? = nil,
          scopeProject: String? = nil, workspaceMode: Workspace.Mode = .project,
          expectedBinding: BotProjectBinding? = nil, expectedRootFingerprint: String? = nil,
-         enforceBinding: Bool = false) throws {
+         enforceBinding: Bool = false, componentCore: ComponentCore = .shared) throws {
         guard bot.enabled, try store.bots().contains(bot) else { throw Failure("Bot 已暂停或已修改，请重新打开") }
         self.bot = bot
         self.agent = agent
         self.conversation = conversation
         self.originKind = originKind
         self.store = store
+        self.componentCore = componentCore
         self.root = root.standardizedFileURL.resolvingSymlinksInPath()
         self.workspaceMode = workspaceMode
         self.expectedBinding = expectedBinding
@@ -54,6 +56,7 @@ struct BotRuntime {
         if workspaceMode == .botIsolated {
             workspaceNote = """
             Workspace mode: isolated Bot standalone directory (not bound to any user project).
+            Your workspace remains isolated. If project_chats is advertised, a user may explicitly direct you to create separate ordinary chats in an exact project/worktree via that group. Each operation requires host approval. Never read project files directly or change the Bot binding for this.
             Never assume access to any user project directory or Git repository. Never attempt to read or modify private Bot configuration, SOUL.md, MEMORY.md, bot.json, or credentials.
             """
         } else if let binding = expectedBinding {
@@ -101,6 +104,10 @@ struct BotRuntime {
     }
 
     func permits(_ name:String) -> Bool {
+        if DynamicToolsetID.projectChats.toolNames.contains(name) {
+            guard conversation?.isEmpty == false, policy.canDelegate, policy.canWrite else { return false }
+            if workspaceMode == .botIsolated { return ProjectChatCommands.standaloneTools.contains(name) }
+        }
         if workspaceMode == .botIsolated {
             if Self.boundProjectOnlyTools.contains(name) ||
                 name.hasPrefix("github_") || name.hasPrefix("actions_") ||
@@ -128,7 +135,14 @@ struct BotRuntime {
         var all = specs
         all += BotWorkers.specs() + BotRunBinding.specs()
         all += BotMailbox.specs() + BotGates.specs() + BotOrchestration.specs()
-        let filtered = try BotConnectors.filter(all,botID:bot.id,store:store)
+        let scopedProjectKey = workspaceMode == .project ? root.lastPathComponent : nil
+        let filtered = try BotConnectors.filter(
+            all,
+            botID: bot.id,
+            store: store,
+            componentCore: componentCore,
+            projectKey: scopedProjectKey
+        )
         return filtered.filter { spec in
             guard let name = spec["name"] as? String else { return false }
             return permits(name)
@@ -168,7 +182,18 @@ struct BotRuntime {
             })
         }
         if name.hasPrefix("mcp_") {
-            return try await BotConnectors.runMCP(name,args,botID:bot.id,review:parent.review,store:store)
+            let scopedProjectKey = workspaceMode == .project ? root.lastPathComponent : nil
+            return try await BotConnectors.runMCP(
+                name,
+                args,
+                botID: bot.id,
+                review: parent.review,
+                store: store,
+                workspace: parent.workspace,
+                componentCore: componentCore,
+                projectKey: scopedProjectKey,
+                localExecutor: parent.localMCPExecutor
+            )
         }
         return nil
     }
@@ -188,7 +213,8 @@ struct BotRuntime {
             request,
             model: agent.connection.model,
             originConversationID: conversation,
-            originKind: originKind
+            originKind: originKind,
+            rootFingerprint: expectedRootFingerprint
         )
         parent.emit(.agent(request.taskName,"running",request.message))
         do {

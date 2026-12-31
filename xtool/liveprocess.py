@@ -80,6 +80,7 @@ def prepare(stage, sdk, cfg, bundle=None, remove_host_rpath=None):
     bridge_src = bridge_dir / "GuestProcessHost.m"
     bridge_scene_hdr = bridge_dir / "GuestSceneHostViewController.h"
     bridge_scene_src = bridge_dir / "GuestSceneHostViewController.m"
+    bridge_compiler_src = bridge_dir / "DynamicCompilerBridge.m"
     bridge_hdr = bridge_inc / "LiveContainerBridge.h"
     lp_dir = stage / "LiveProcess"
     lp_bootstrap_dir = lp_dir / "Bootstrap"
@@ -111,6 +112,7 @@ def prepare(stage, sdk, cfg, bundle=None, remove_host_rpath=None):
         bridge_src,
         bridge_scene_hdr,
         bridge_scene_src,
+        bridge_compiler_src,
         bridge_hdr,
         lp_src,
         lp_plist,
@@ -127,12 +129,13 @@ def prepare(stage, sdk, cfg, bundle=None, remove_host_rpath=None):
         p for p in lp_dir.rglob("*")
         if p.is_file() and p.suffix in (".h", ".c", ".m")
     )
-    _check_clean_sources((bridge_src, bridge_scene_hdr, bridge_scene_src, bridge_hdr, *all_lp_code))
+    _check_clean_sources((bridge_src, bridge_scene_hdr, bridge_scene_src, bridge_compiler_src, bridge_hdr, *all_lp_code))
 
     # 1. Compile host-side dynamic bridge objects linked into Sauger.
-    for src_path, out_name in (
-        (bridge_src, "GuestProcessHost.o"),
-        (bridge_scene_src, "GuestSceneHostViewController.o"),
+    for src_path, out_name, extra_flags in (
+        (bridge_src, "GuestProcessHost.o", []),
+        (bridge_scene_src, "GuestSceneHostViewController.o", []),
+        (bridge_compiler_src, "DynamicCompilerBridge.o", ["-Wall", "-Wextra", "-Werror"]),
     ):
         subprocess.run(
             [
@@ -141,6 +144,7 @@ def prepare(stage, sdk, cfg, bundle=None, remove_host_rpath=None):
                 "-isysroot", str(sdk),
                 "-fobjc-arc",
                 "-Os",
+                *extra_flags,
                 "-DSAUGER_LIVE_PROCESS=1",
                 "-I", str(bridge_dir),
                 "-I", str(bridge_inc),
@@ -249,5 +253,6 @@ def prepare(stage, sdk, cfg, bundle=None, remove_host_rpath=None):
 def linker_settings(stage):
     return (
         f'.unsafeFlags(["-Xlinker", "{stage / "GuestProcessHost.o"}", '
-        f'"-Xlinker", "{stage / "GuestSceneHostViewController.o"}"]),\n'
+        f'"-Xlinker", "{stage / "GuestSceneHostViewController.o"}", '
+        f'"-Xlinker", "{stage / "DynamicCompilerBridge.o"}"]),\n'
     )

@@ -5,9 +5,11 @@ import UIKit
 struct CodeEditor: View {
     let path: String
     @Binding var text: String
+    var projectKey: String? = nil
+    var botID: String? = nil
 
     var body: some View {
-        EditorPane(path:path,text:$text).id(path)
+        EditorPane(path:path,text:$text,projectKey:projectKey,botID:botID).id(path)
     }
 }
 
@@ -15,15 +17,21 @@ struct CodeEditor: View {
 private struct EditorPane: View {
     let path: String
     @Binding var text: String
+    let projectKey: String?
+    let botID: String?
     @StateObject private var editor = EditorController()
+
+    private var resolvedLanguage: SourceSyntax.Resolved {
+        SourceSyntax.resolve(path: path, projectKey: projectKey, botID: botID)
+    }
 
     var body: some View {
         VStack(spacing:0) {
-            SourceTextView(path:path,text:$text,editor:editor)
+            SourceTextView(path:path,text:$text,resolved:resolvedLanguage,editor:editor)
             Divider()
             HStack(spacing:0) {
                 VStack(alignment:.leading,spacing:2) {
-                    Text(editor.limited ? "大文件 · 暂停高亮" : SourceSyntax(path:path).rawValue)
+                    Text(editor.limited ? "大文件 · 暂停高亮" : resolvedLanguage.displayName)
                         .foregroundStyle(muted)
                     Text(editor.location).monospacedDigit()
                         .accessibilityIdentifier("editor-location")
@@ -52,6 +60,7 @@ private struct EditorPane: View {
 private struct SourceTextView: UIViewRepresentable {
     let path: String
     @Binding var text: String
+    let resolved: SourceSyntax.Resolved
     let editor: EditorController
 
     func makeCoordinator() -> EditorController { editor }
@@ -76,13 +85,16 @@ private struct SourceTextView: UIViewRepresentable {
         view.isFindInteractionEnabled = true
         view.accessibilityLabel = "代码编辑器，" + path
         view.accessibilityIdentifier = "code-editor"
-        editor.syntax = SourceSyntax(path:path)
+        editor.syntax = resolved
         editor.view = view
         view.delegate = editor
         return view
     }
 
     func updateUIView(_ view: UITextView, context: Context) {
+        if editor.syntax != resolved {
+            editor.syntax = resolved
+        }
         editor.update(binding:$text)
     }
 
@@ -95,7 +107,7 @@ private struct SourceTextView: UIViewRepresentable {
 @MainActor
 private final class EditorController: NSObject, ObservableObject, UITextViewDelegate {
     weak var view: UITextView?
-    var syntax = SourceSyntax.plain
+    var syntax: SourceSyntax.Resolved = .builtin(.plain)
     @Published var location = "行 1 · 列 1"
     @Published var limited = false
     private var binding: Binding<String>?
@@ -195,7 +207,7 @@ private final class EditorController: NSObject, ObservableObject, UITextViewDele
             return false
         }
         guard value == "\n", range.length == 0, range.location <= view.textStorage.length else { return true }
-        let replacement = SourceCursor.newline(in:view.text as NSString,offset:range.location,syntax:syntax)
+        let replacement = SourceCursor.newline(in:view.text as NSString,offset:range.location,syntax:syntax.cursorSyntax)
         guard replacement != value else { return true }
         replacing = true
         defer { replacing = false }

@@ -1,0 +1,23 @@
+{
+  "format": "sauger.component.toolchain/v1",
+  "id": "example.ios-ipa-preset",
+  "name": "iOS 通用 IPA 打包预设",
+  "version": "1.0.0",
+  "summary": "提供标准 iOS 17+ Info.plist 与受限权限 Entitlements 模板",
+  "author": "Sauger Examples",
+  "license": "MIT",
+  "homepage": "https://github.com/zhou0722jack/sauger",
+  "min_sauger_version": "1.2.0",
+  "requires_host": ["packager"],
+  "dependencies": [],
+  "permissions": ["workspace_read", "workspace_write"],
+  "secrets": [],
+  "checksums": "checksums.sha256",
+  "toolchain": {
+    "role": "packager",
+    "target_format": "ipa",
+    "info_plist_template": "templates/Info.plist",
+    "entitlements_template": "templates/Entitlements.plist",
+    "minimum_os_version": "17.0"
+  }
+}

@@ -6,6 +6,7 @@ struct BotIdentityEditor: View {
     @ObservedObject var session: Session
     @Environment(\.dismiss) private var dismiss
     private let initial: BotIdentity
+    private let template: BotTemplates.Template?
     private let onDelete: (String) -> Void
     private let onSave: (BotIdentity) -> Void
     @State private var draft: BotIdentity
@@ -24,11 +25,13 @@ struct BotIdentityEditor: View {
     @State private var savedModels = [String]()
 
     init(bot: BotIdentity?, session: Session,
+         template: BotTemplates.Template? = nil,
          onDelete: @escaping (String) -> Void = { _ in },
          onSave: @escaping (BotIdentity) -> Void) {
         let seed = bot ?? BotIdentity(name:"")
         self.session = session
         self.initial = seed
+        self.template = template
         self.onSave = onSave
         self.onDelete = onDelete
         _draft = State(initialValue:seed)
@@ -278,6 +281,9 @@ struct BotIdentityEditor: View {
             if delete {
                 onDelete(value.id)
             } else {
+                if !editing, let template, template.isComponentTemplate {
+                    try BotTemplates.applyTemplateArtifacts(template, toBotID: value.id, botStore: store)
+                }
                 if workspaceChanged {
                     if let target = workspaceTarget {
                         try session.bindBot(value.id, to: target)

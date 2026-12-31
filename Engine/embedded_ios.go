@@ -1,10 +1,11 @@
-//go:build cgo && sauger && ios
+//go:build cgo && sauger && ios && !sauger_lite
 
 package main
 
 import "embed"
 
 const onDemand = true
+const liteEmbedded = false
 
 // Explicit allowlist. Even CI builds with every test fixture present must
 // leave the downloadable language files out of the application.

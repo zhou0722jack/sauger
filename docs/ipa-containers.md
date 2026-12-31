@@ -1,15 +1,18 @@
 # 模拟器中的 IPA 副本
 
-进入项目，打开右上角的模拟器，切到「IPA」。此页只管理你有权使用的开发包。源码交互预览仍在「应用」页。
+在当前项目的聊天菜单选择「模拟器」。右侧只显示一台设备，打开时尝试运行当前入口支持的 SwiftUI 或 UIKit 交互预览。再次从聊天菜单选择「模拟器」会打开项目操作面板。这里可以选机型和入口、切换横竖屏、缩放、停止、重跑、查看日志、打开签名设置或关闭分屏。分屏尺寸变化和旋转保留会话。
 
-- 点「从文件导入 IPA」，在系统文件选择器中选择自己的文件。也可展开「本项目构建产物」，直接点选项目根目录下 `NativeBuild-<UUID>/` 中的 IPA。两种操作都会先校验，再保存独立副本。
+- 选择「编译并原生运行」会编译、链接、打包并尝试在 LiveProcess 中运行当前项目源码。需要可用的运行环境和签名身份。
+- 「签名与导出」提供[签名预检、导出和本机安装](local-install.md)，也可独立导出未签名包。
+- 在「项目 IPA 副本」管理当前工作区的副本。通过聊天请求文件操作时，仍需用户继续操作系统面板。
+- 点「从文件导入 IPA」，在系统文件选择器中选择自己的文件。也可展开「本项目构建产物」，直接点选项目根目录下 `NativeBuild-<UUID>/` 中的 IPA。两种操作都会先校验，再保存独立副本。支持 LiveProcess 的构建会提示是否运行，也可仅保留副本。
 - 展开一条副本记录可查看来源、导入时间、标识、版本、主程序、最低系统版本、文件数量、大小、签名字段和 SHA-256。出现签名字段不代表系统信任、已验签或可以安装。
 - 「校验副本」核对导入时的 SHA-256。「重新导出 IPA」先复核同一份数据，再由你选择保存位置。导出不会重新打包或签名。删除需再次确认，只移除选中的副本。相同 Bundle ID 的多次导入相互独立。
-- 「本机能力」展示模拟器环境和启动限制。「重新检测」使用已有的环境探测。导入和导出不读取私钥，不授予 Agent 新工具、跨项目文件权限或签名权限，也不会自动启动内容。
+- 「本机能力」展示模拟器环境和启动限制。「重新检测」使用已有的环境探测。导入和导出不读取私钥，不会授予跨项目文件权限或签名权限，也不会自动启动内容。
 
 ## 接受范围和存储
 
-支持普通单卷 ZIP32 的 Store 与 Deflate。上限为压缩包 128 MiB、单项 64 MiB、解包总量 256 MiB、8192 项、32 层路径。逐项核对中央目录、本地文件头、数据范围、大小及 CRC32，在内存中检查条目，拒绝链接、特殊节点、重复和穿越路径。只接受一个顶层 `Payload/*.app`，解析其 Info.plist，核对主程序为单架构 iPhoneOS arm64 可执行 Mach-O。通用二进制、多卷、加密 ZIP 和超出限制的包无法导入。此检查不证明包的来源，也不代替开发签名验证。
+支持普通单卷 ZIP32 的 Store 与 Deflate。上限为压缩包 512 MiB、单项 256 MiB、解包总量 1 GiB、8192 项、32 层路径。逐项核对中央目录、本地文件头、数据范围、大小及 CRC32，在内存中检查条目，拒绝链接、特殊节点、重复和穿越路径。只接受一个顶层 `Payload/*.app`，解析其 Info.plist，核对主程序为 iPhoneOS arm64 可执行 Mach-O，允许含 arm64 切片的 Fat 二进制。多卷、加密 ZIP 和超出限制的包无法导入。此检查不证明包的来源，也不代替开发签名验证。
 
 原包和记录保存在 Sauger 私有的 Application Support 下，按工作区和每次导入生成的 UUID 分开。包内文件名不会成为磁盘路径。存储按工作区位置关联，移动项目后可能看不到旧位置的副本。可用时，使用同一工作区 `app_runtime` 的内存构建记录比对 SHA-256。应用重启或构建记录过期后，仍可从构建目录选择文件，此时以本次导入的摘要为基准。
 
@@ -19,7 +22,9 @@
 
 0.11.4 上述两个 Swift 文件标注 AGPL-3.0-or-later。核对主分支快照 `828af864` 时，[应用管理](https://github.com/emexlab/Nyxian/blob/828af864d553c8235ce00b79f447da2b61a918e2/Nyxian/UI/Settings/ApplicationManagement.swift)和[构建器](https://github.com/emexlab/Nyxian/blob/828af864d553c8235ce00b79f447da2b61a918e2/Nyxian/LindChain/IDEBuilder/NXBuilder.swift)均标注 [EPSL 1.2](https://github.com/emexlab/Nyxian/blob/828af864d553c8235ce00b79f447da2b61a918e2/LICENSES/EPSLv1.2.txt)，其再分发条款要求预先取得书面许可。这里仅参考用户流程，独立实现管理界面和存储，复用 Sauger 自有的 ZIP、Mach-O、构建记录与能力报告。未复制 Nyxian 管理或执行代码，未增加上游二进制依赖。
 
-Apple 的[代码签名要求](https://support.apple.com/guide/security/app-code-signing-process-sec7c917bf14/web)和[运行时安全模型](https://support.apple.com/guide/security/security-of-runtime-process-sec15bfe098e/web)分别约束可执行代码和进程权限。正常开发签名本身没有提供沙盒内安装、托管或启动独立 App 的接口。[MarketplaceKit 分发流程](https://developer.apple.com/support/alternative-app-marketplace-in-the-eu/)涉及专门授权、分发服务器和公证，也不适用于此离线场景。完整原生启动仍未实现。没有创建模拟进程、原生窗口、停止或重跑按钮，也没有把预览、导出或跳转写成成功启动。
+Apple 的[代码签名要求](https://support.apple.com/guide/security/app-code-signing-process-sec7c917bf14/web)和[运行时安全模型](https://support.apple.com/guide/security/security-of-runtime-process-sec15bfe098e/web)分别约束可执行代码和进程权限。正常开发签名本身没有提供沙盒内安装、托管或启动独立 App 的接口。[MarketplaceKit 分发流程](https://developer.apple.com/support/alternative-app-marketplace-in-the-eu/)涉及专门授权、分发服务器和公证，也不适用于此离线场景。带 LiveProcess 的构建会尝试在扩展中运行。真机宿主和扩展要满足签名、团队与能力检查。首次运行从摘要复核后的快照解包，在独立运行目录转换 Mach-O、递归重签、独立验签及执行内核库验证。系统拒绝时请检查对应步骤。仅在扩展 PID 有效、原生场景激活、进程仍在运行且前台分屏窗口可命中交互视图时，工具才会报告原生运行中。此检查不能验证每个控件的实际业务行为。
+
+iOS 的系统目录可能有不同拼写。打开项目产物时先解析工作区根目录并比较目录设备号和 inode，然后使用 openat 逐级拒绝项目中的符号链接。读取前后都核对普通文件、单链接、大小及文件身份，独占创建暂存文件，再复核 SHA-256。打开失败时仅显示来源、阶段和数字错误码。
 
 ## 本地回归
 

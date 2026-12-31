@@ -73,7 +73,7 @@ final class NativeBuildTests: XCTestCase {
         }
         #if !SAUGER_NYXIAN
         let result = try await NativeBuild.run(args,workspace:ws)
-        XCTAssertTrue(result.contains("未链接 Nyxian"))
+        XCTAssertTrue(result.contains("未链接内置原生编译器") && result.contains("-Nyxian"))
         XCTAssertTrue(result.hasPrefix("exit_code=1"))
         XCTAssertFalse(result.contains("artifact="))
         #endif

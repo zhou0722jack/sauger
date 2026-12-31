@@ -14,6 +14,17 @@ final class SaugerBrowser: ObservableObject {
 
     private let dataStore = WKWebsiteDataStore.nonPersistent()
     private var retiredTab: BrowserTab?
+    private(set) var componentProjectKey: String?
+    private(set) var componentBotID: String?
+
+    func configureComponentScope(projectKey: String?, botID: String?) {
+        componentProjectKey = projectKey
+        componentBotID = botID
+        for tab in tabs {
+            tab.componentProjectKey = projectKey
+            tab.componentBotID = botID
+        }
+    }
 
     init() {
         let placeholder = UUID()
@@ -129,10 +140,13 @@ final class SaugerBrowser: ObservableObject {
     }
 
     private func makeTab() -> BrowserTab {
-        BrowserTab(dataStore: dataStore) { [weak self] url in
+        let tab = BrowserTab(dataStore: dataStore) { [weak self] url in
             guard let self, !self.isShutDown else { return }
             self.openNewTab(url: url, select: true)
         }
+        tab.componentProjectKey = componentProjectKey
+        tab.componentBotID = componentBotID
+        return tab
     }
 }
 

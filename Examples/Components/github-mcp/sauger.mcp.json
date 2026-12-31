@@ -1,0 +1,33 @@
+{
+  "format": "sauger.component.mcp/v1",
+  "id": "example.github-mcp",
+  "name": "GitHub MCP 连接器",
+  "version": "1.0.0",
+  "summary": "通过 HTTPS Streamable MCP 访问 GitHub 仓库、Issue 与 Pull Request",
+  "author": "Sauger Examples",
+  "license": "MIT",
+  "homepage": "https://github.com/zhou0722jack/sauger",
+  "min_sauger_version": "1.2.0",
+  "requires_host": [],
+  "dependencies": [],
+  "permissions": ["network"],
+  "secrets": [
+    {
+      "key": "GITHUB_MCP_TOKEN",
+      "label": "GitHub Personal Access Token",
+      "required": true
+    }
+  ],
+  "checksums": "checksums.sha256",
+  "mcp": {
+    "alias": "github",
+    "transport": "streamable_http",
+    "endpoint": "https://api.githubcopilot.com/mcp/",
+    "allowed_hosts": ["api.githubcopilot.com"],
+    "auth": {
+      "type": "bearer",
+      "secret_key": "GITHUB_MCP_TOKEN"
+    },
+    "timeout_seconds": 30
+  }
+}

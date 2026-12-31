@@ -73,9 +73,16 @@ struct ChatHeader: View {
                         .frame(minWidth:40,minHeight:44)
                 }.accessibilityLabel("工作区，共 \(tabCount) 个标签页").accessibilityIdentifier("workspace-tray")
             }
-            Button { panel = true } label: {
+            Button { if app.workerChat != nil { app.leaveWorkerChat() } else { panel = true } } label: {
                 VStack(spacing:2) {
-                    if let bot = app.currentBot {
+                    if let worker = app.workerChat {
+                        HStack(spacing: 6) {
+                            ModelFamilyIcon(modelID: worker.model).frame(width: 16, height: 16)
+                            Text(verbatim: worker.taskName).fontWeight(.semibold)
+                        }.font(.system(size: 15)).lineLimit(1)
+                        Text(verbatim: (worker.route.project == app.activeWorkspaceScopeID ? app.activeWorkspaceTitle : worker.route.project) + " · " + (worker.writable ? "隔离副本" : "只读"))
+                            .font(.caption).foregroundStyle(muted).lineLimit(1)
+                    } else if let bot = app.currentBot {
                         HStack(spacing:6) {
                             BotAvatarView(avatar:bot.avatar,colorHex:bot.avatarColor,size:19,circular:true)
                             Text(app.isCurrentBotHomeChat() ? "主聊天" : app.currentTitle)
@@ -95,7 +102,7 @@ struct ChatHeader: View {
                             .font(.system(size:12.5)).foregroundStyle(muted).lineLimit(1)
                     }
                 }
-            }.padding(.horizontal,app.currentBot != nil ? 118 : 82).accessibilityLabel("协作与变更 · " + app.currentTitle)
+            }.padding(.horizontal,app.currentBot != nil ? 118 : 82).accessibilityLabel(app.workerChat == nil ? "协作与变更 · " + app.currentTitle : "返回来源聊天")
         }.frame(height:48).padding(.horizontal,3).buttonStyle(.plain)
         .sheet(isPresented:$panel) { Inspector().presentationDragIndicator(.visible) }
         .onChange(of:showPalette) { _,shown in
@@ -205,6 +212,45 @@ struct Chat: View {
     }
 
     var body: some View {
+        VStack(spacing:0) {
+            if let worker = app.workerChat {
+                workerConversation(worker).id(worker.route)
+            } else {
+                parentConversation
+            }
+        }
+        .onChange(of: app.workerChat?.route) { _,_ in voice.stop(); typing = false }
+    }
+
+    private func workerConversation(_ worker: ConversationSubagent) -> some View {
+        VStack(spacing: 0) {
+            HStack {
+                Button("返回来源聊天", systemImage: "chevron.left") { app.leaveWorkerChat() }
+                    .accessibilityIdentifier("worker-back")
+                Spacer()
+                Text(verbatim: worker.model).foregroundStyle(muted).lineLimit(1)
+            }.font(.caption).padding(.horizontal, 16).padding(.vertical, 8)
+            ConversationFeed()
+            HStack(alignment: .bottom, spacing: 10) {
+                TextField("随心输入", text: $app.workerDraft, axis: .vertical)
+                    .lineLimit(1...6).font(.system(size: 14.5)).focused($typing)
+                    .padding(.vertical, 7).accessibilityIdentifier("chat-input")
+                if app.sendingToWorker == worker.route {
+                    Button { app.stop() } label: { Image(systemName: "stop.circle.fill") }
+                        .accessibilityLabel("停止")
+                } else {
+                    Button { app.sendToWorker() } label: { Image(systemName: "arrow.up.circle.fill") }
+                        .disabled(app.busy || worker.isRunning || app.workerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .accessibilityLabel("发送").accessibilityIdentifier("worker-send")
+                }
+            }.font(.title).buttonStyle(.plain)
+            .padding(.leading, 14).padding(.trailing, 9).padding(.vertical, 9)
+            .overlay(RoundedRectangle(cornerRadius: 24).stroke(Color.black.opacity(0.12)))
+            .padding(.horizontal, 15).padding(.vertical, 9)
+        }
+    }
+
+    private var parentConversation: some View {
         VStack(spacing:0) {
             if let recovery = app.recovery, !app.busy {
                 VStack(alignment:.leading,spacing:6) {

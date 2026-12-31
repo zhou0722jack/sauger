@@ -33,22 +33,40 @@ struct SaugerSkillActivity {
             }
             icon = "book"
         case "read_skill":
-            let header = "Untrusted project skill · " + ProjectSkills.base + "/"
-            let line = output.prefix(160).prefix { !$0.isNewline }
+            let projectHeader = "Untrusted project skill · " + ProjectSkills.base + "/"
+            let componentHeader = "Untrusted component skill · "
+            let line = output.prefix(200).prefix { !$0.isNewline }
             var skillID: String?
-            if line.hasPrefix(header), line.hasSuffix("/SKILL.md") {
-                let parsed = String(line.dropFirst(header.count).dropLast("/SKILL.md".count))
+            var isComponent = false
+            if line.hasPrefix(projectHeader), line.hasSuffix("/SKILL.md") {
+                let parsed = String(line.dropFirst(projectHeader.count).dropLast("/SKILL.md".count))
                 if (try? ProjectSkills.Document.skill(parsed).path) != nil {
                     skillID = parsed
                 }
+            } else if line.hasPrefix(componentHeader) {
+                let remainder = String(line.dropFirst(componentHeader.count))
+                let compID = remainder.split(separator: "/").first.map(String.init) ?? remainder
+                if ComponentManifest.isValidComponentID(compID) {
+                    skillID = compID
+                    isComponent = true
+                }
             }
-            if skillID == nil, let trimmedTarget, !trimmedTarget.isEmpty,
-               (try? ProjectSkills.Document.skill(trimmedTarget).path) != nil {
-                skillID = trimmedTarget
+            if skillID == nil, let trimmedTarget, !trimmedTarget.isEmpty {
+                if (try? ProjectSkills.Document.skill(trimmedTarget).path) != nil {
+                    skillID = trimmedTarget
+                } else {
+                    let compID = trimmedTarget.split(separator: "/").first.map(String.init) ?? trimmedTarget
+                    if ComponentManifest.isValidComponentID(compID) {
+                        skillID = trimmedTarget
+                        isComponent = true
+                    }
+                }
             }
             guard let id = skillID else { return nil }
             let isSauger = id.lowercased() == "sauger"
-            if isRunning {
+            if isComponent {
+                action = isRunning ? "正在读取组件技能" : "读取组件技能"
+            } else if isRunning {
                 action = isSauger ? "正在读取 Sauger 技能" : "正在读取项目技能"
             } else {
                 action = isSauger ? "读取 Sauger 技能" : "读取项目技能"
@@ -78,6 +96,7 @@ struct SaugerSkillActivity {
         "browser_select":"选择网页选项", "browser_press":"发送网页按键",
         "browser_type":"填写网页内容", "browser_scroll":"滚动网页", "browser_back":"网页后退",
         "browser_forward":"网页前进", "browser_reload":"刷新网页",
+        "browser_component_tool":"运行浏览器扩展工具",
         "project_list":"查看项目列表", "project_search":"搜索项目", "project_show":"查看项目详情",
         "chat_list":"查看项目会话", "chat_read":"读取会话", "chat_create":"创建会话",
         "chat_start":"创建会话并执行任务", "chat_send":"向会话发送任务",

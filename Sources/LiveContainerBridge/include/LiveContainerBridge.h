@@ -34,6 +34,12 @@ int sg_guest_set_foreground(const char *session_id, int foreground);
 void sg_guest_terminate(const char *session_id);
 int sg_guest_is_running(const char *session_id);
 
+/* Stage 4: Dynamic native compiler dylib loader & invocation bridge.
+ * Returns 1 on success, 0 on failure (writing malloc-allocated UTF-8 message to *error_out). */
+int sg_dynamic_compiler_load_json(const char *dylib_paths_json, char **error_out);
+int sg_dynamic_compiler_is_loaded(void);
+char *sg_dynamic_compiler_step(const char *request_json);
+
 #ifdef __cplusplus
 }
 #endif

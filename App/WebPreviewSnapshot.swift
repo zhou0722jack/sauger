@@ -76,7 +76,12 @@ struct PreviewPage: Identifiable {
         }
         var markup = header + html
         if let module {
-            let page = try Frontend.bundle(module,files:sources,assets:files.keys.filter { sources[$0] == nil })
+            let page = try Frontend.bundle(
+                module,
+                files: sources,
+                assets: files.keys.filter { sources[$0] == nil },
+                projectKey: ComponentCore.projectKey(for: workspace)
+            )
             let bundle = "__sauger_" + id.uuidString
             markup = header + "<link rel=\"stylesheet\" href=\"./\(bundle).css\"><script defer src=\"./\(bundle).js\"></script>" + page.html
             files[bundle + ".css"] = Asset(mime:"text/css",data:Data(page.css.utf8))

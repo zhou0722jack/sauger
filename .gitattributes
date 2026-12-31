@@ -1,0 +1,8 @@
+# Component manifests hash file bytes, including line endings.
+Examples/Components/** text eol=lf
+Examples/Components/**/*.wasm binary
+
+# These scripts run directly under Unix or WSL.
+scripts/*.sh text eol=lf
+scripts/*.py text eol=lf
+xtool/prepare.sh text eol=lf

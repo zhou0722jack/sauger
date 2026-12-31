@@ -5,6 +5,8 @@ import Foundation
 enum DynamicToolsetID: String, CaseIterable, Hashable, Codable, Sendable {
     case projectChats = "project_chats"
     case browser = "browser"
+    case worktrees = "worktrees"
+    case mcp = "mcp"
     case githubCI = "github_ci"
     case botOps = "bot_ops"
     case iosBuild = "ios_build"
@@ -14,9 +16,11 @@ enum DynamicToolsetID: String, CaseIterable, Hashable, Codable, Sendable {
         switch self {
         case .projectChats: return "跨项目会话与编排指南"
         case .browser: return "内置浏览器"
+        case .worktrees: return "Git 工作树"
+        case .mcp: return "组件与 MCP 服务"
         case .githubCI: return "GitHub 与 Actions CI"
         case .botOps: return "Bot 编排与协作管理"
-        case .iosBuild: return "iOS 原生编译与签名"
+        case .iosBuild: return "iOS 内置模拟器、原生运行、编译与签名"
         case .subagents: return "自主协作子代理"
         }
     }
@@ -24,13 +28,17 @@ enum DynamicToolsetID: String, CaseIterable, Hashable, Codable, Sendable {
     var shortHint: String {
         switch self {
         case .projectChats: return "project_*/chat_*/request_show/orchestration_guide"
-        case .browser: return "10 in-app WKWebView browser_* tools"
+        case .browser: return "in-app web navigation, snapshots and enabled extensions"
+        case .worktrees: return "discover, create and manage linked worktrees"
+        case .mcp: return "discover enabled servers, schemas and resources"
         case .githubCI: return "github_* repo & actions_* CI workflow tools"
         case .botOps: return "run_*/task_*/dispatch_*/worker_*/bot_*/gate_*"
-        case .iosBuild: return "native_build & app_runtime (compile/sign/IPA/preview)"
+        case .iosBuild: return "native_build (build/sign/IPA only), \(Self.runtimeHint)"
         case .subagents: return "spawn_agent/wait_agent/send_message/worker_questions"
         }
     }
+
+    static let runtimeHint = "app_runtime (single-device simulator, panel_open, preview_run, preview_inspect, IPA requests, native run via capabilities → native_run, LiveProcess)"
 
     var toolNames: Set<String> {
         switch self {
@@ -42,7 +50,11 @@ enum DynamicToolsetID: String, CaseIterable, Hashable, Codable, Sendable {
                 "orchestration_guide"
             ]
         case .browser:
-            return BrowserCommands.names
+            return BrowserCommands.allNames
+        case .worktrees:
+            return GitWorktrees.toolNames
+        case .mcp:
+            return Set(MCPTools.definitions.compactMap { $0["name"] as? String })
         case .githubCI:
             return [
                 "github_head", "github_repo", "github_branches", "github_clone",
@@ -157,11 +169,29 @@ enum DynamicToolsets {
     /// Compact system-prompt directory for unloaded toolsets (replaces ~5 KB of upfront guidance).
     static func catalogGuidance(
         available: [DynamicToolsetID],
-        active: Set<DynamicToolsetID>
+        active: Set<DynamicToolsetID>,
+        fullSpecs: [Object]? = nil,
+        componentCore: ComponentCore = .shared,
+        projectKey: String? = nil,
+        botID: String? = nil
     ) -> String {
         let unloaded = available.filter { !active.contains($0) }
         guard !unloaded.isEmpty else { return "" }
-        let lines = unloaded.map { "- \($0.rawValue) (\($0.displayName)): \($0.shortHint)" }
+        let names = fullSpecs.map { Set($0.compactMap { $0["name"] as? String }) }
+        let lines = unloaded.map { group -> String in
+            if group == .iosBuild, let names {
+                if !names.contains(AppRuntimeTool.name) {
+                    return "- \(group.rawValue) (iOS 编译与签名): native_build (build/sign/IPA only)"
+                }
+                return "- \(group.rawValue) (\(group.displayName)): \(names.contains("native_build") ? group.shortHint : DynamicToolsetID.runtimeHint)"
+            }
+            let hint = names.map { group.toolNames.intersection($0).sorted().joined(separator: ", ") } ?? group.shortHint
+            if group == .browser, names?.contains(BrowserCommands.componentToolName) != false {
+                let count = ComponentWorkspaceBridge.browserTools(componentCore: componentCore, projectKey: projectKey, botID: botID).count
+                if count > 0 { return "- \(group.rawValue) (\(group.displayName)): \(hint) + \(count) active browser extension tool(s)" }
+            }
+            return "- \(group.rawValue) (\(group.displayName)): \(hint)"
+        }
         return """
         Deferred toolsets (call load_toolset when needed; tools unlock on the next step):
         \(lines.joined(separator: "\n"))
@@ -197,6 +227,8 @@ enum DynamicToolsets {
         switch token {
         case "project", "projects", "chats", "project_chat", "orchestration", "orchestration_guide":
             return .projectChats
+        case "worktree", "git_worktree": return .worktrees
+        case "components", "component", "mcp_tools": return .mcp
         case "web_browser", "webkit", "wkwebview":
             return .browser
         case "github", "ci", "actions", "github_actions":

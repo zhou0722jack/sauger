@@ -6,21 +6,6 @@ import UIKit
 /// clicks never destroy logs, entry selection, or an active interactive preview.
 @MainActor
 final class SplitSimulatorController: ObservableObject, Identifiable {
-    enum PanelTab: String, CaseIterable, Identifiable {
-        case app = "应用"
-        case containers = "IPA"
-        case logs = "日志"
-        case environment = "环境"
-        var id: String { rawValue }
-    }
-
-    enum ViewportPreset: String, CaseIterable, Identifiable {
-        case fit = "自适应"
-        case phone = "iPhone"
-        case pad = "iPad"
-        var id: String { rawValue }
-    }
-
     enum NativeOperation: String {
         case probe = "环境探测"
         case typecheck = "原生类型检查"
@@ -37,9 +22,37 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
     let branchTitle: String?
     let ownerBotID: String?
 
-    @Published var selectedTab: PanelTab = .app
-    @Published var viewportPreset: ViewportPreset = .fit
+    enum Detail: String, Identifiable {
+        case operations = "项目运行"
+        case library = "项目 IPA 副本"
+        case signing = "签名与导出"
+        case logs = "运行日志"
+        case environment = "环境诊断"
+        var id: String { rawValue }
+    }
+    @Published var detail: Detail?
+    @Published private(set) var exportResult: LocalRunRecord?
+    @Published private(set) var mountedSessionID: String?
+    @Published var deviceID = "iphone"
+    @Published var selectedCustomDevice: SimulatorCustomDevicePreset?
+    @Published private(set) var customDevicePresets: [SimulatorCustomDevicePreset] = []
     @Published var landscapeViewport = false
+    @Published var zoom = 100
+    var device: SimulatorDevice {
+        SimulatorDevice(pad: deviceID == "ipad", landscape: landscapeViewport, custom: selectedCustomDevice, zoom: zoom)
+    }
+    var pendingRequest: String?
+    var requestedIPA: IPAContainer?
+    var approvedCopies = [UUID: String]()
+    weak var previewView: UIView?
+    private var attachmentObserver: NSObjectProtocol?
+    private(set) var previewID: String?
+    private(set) var nativeID: String?
+    private let registry = LocalRunSessionRegistry.shared
+
+    var componentScopeProjectKey: String? {
+        workspaceMode == .project ? root.lastPathComponent : nil
+    }
     @Published private(set) var entries: [SimulatorEntry] = []
     @Published var selectedEntryID: String = ""
     @Published private(set) var scanning = false
@@ -127,8 +140,8 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         let cap = SimulatorCapabilityReport.inspect()
         self.capabilityReport = cap
         let key = self.root.path
-        let cfg = ProjectSigningStore.shared.load(projectKey: key)
         let profiles = ProvisioningProfileStore.shared.list()
+        let cfg = ProjectSigningStore.shared.resolved(projectKey: key, status: cap.signingStatus, profiles: profiles)
         let detectedBundle = (try? Workspace(self.root, mode: workspaceMode))
             .map { SigningPreflightValidator.detectProjectBundleID(workspace: $0, folder: ".") }
             ?? SigningPreflightValidator.defaultBundleID
@@ -142,19 +155,187 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
             profiles: profiles
         )
         self.activeLocalRun = LocalRunSessionRegistry.shared.latestRecord(workspaceRoot: self.root)
-        let runner = self.guestRunner
-        Task { [weak self] in
-            await runner.setEventSink { [weak self] event in
-                Task { @MainActor [weak self] in
-                    self?.handleGuestRunnerEvent(event)
-                }
-            }
+        self.customDevicePresets = ComponentWorkspaceBridge.simulatorDevicePresets(
+            projectKey: workspaceMode == .project ? self.root.lastPathComponent : nil,
+            botID: ownerBotID
+        )
+        attachmentObserver = NotificationCenter.default.addObserver(
+            forName: .guestSceneAttachment, object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated { self?.handleAttachment(note) }
         }
         scanEntries()
     }
 
+    func handleRuntime(_ command: [String: String], workspace: Workspace) async throws -> String {
+        guard !closed, workspace.mode == .project, workspaceMode == workspace.mode, workspace.root.path == canonicalRootPath,
+              try BotWorkspace.directoryFingerprint(root) == directoryFingerprint else { throw Failure("前台项目不匹配。") }
+        let action = command["action"] ?? ""
+        let runID = command["run_id"] ?? ""
+        func status() -> Object {
+            var result: Object = [
+                "action": action, "panel_open": true, "device": deviceID,
+                "orientation": landscapeViewport ? "landscape" : "portrait",
+                "zoom": zoom, "width_pt": device.width, "height_pt": device.height,
+                "entry_id": selectedEntryID, "preview_running": isPreviewRunning,
+                "guest_stage": guestStage.displayTitle, "native_automation": false,
+                "window_mounted": mountedSessionID != nil && mountedSessionID == activeGuestSession?.sessionID
+            ]
+            if let id = previewID ?? nativeID {
+                result["run_id"] = id
+                if let record = try? registry.record(runID: id, workspaceRoot: root) {
+                    result["stage"] = record.stage.rawValue
+                    result["log_bytes"] = record.logs.utf8.count
+                }
+            }
+            if let errorBanner { result["error"] = NativeRunRedactor.redact(errorBanner, workspaceRoot: root) }
+            return result
+        }
+        func present(_ sheet: Detail) throws -> String {
+            guard detail == nil else { throw Failure("已有面板，请先由用户完成或取消。") }
+            pendingRequest = action
+            detail = sheet
+            return try json(["action": action, "status": "requested", "requires_user_interaction": true, "installed": false, "launched": false] as Object)
+        }
+        switch action {
+        case "native_run":
+            let path = command["path"] ?? "."
+            _ = try workspace.url(path)
+            let result = try await runSource(path: path, stage: command["stage"] ?? "auto",
+                                             sdk: command["sdk"] == "" ? nil : command["sdk"])
+            return try json(result.toObject())
+        case "panel_open", "panel_status": break
+        case "device_list":
+            var devices: [Object] = [["id":"iphone", "width_pt":402, "height_pt":874],
+                                     ["id":"ipad", "width_pt":1194, "height_pt":834]]
+            devices += customDevicePresets.map { ["id":$0.id, "name":$0.name, "width_pt":$0.widthPt, "height_pt":$0.heightPt, "scale":$0.scale] as Object }
+            return try json(["devices": devices, "current": deviceID] as Object)
+        case "device_set":
+            let id = command["device"] ?? deviceID
+            let custom = customDevicePresets.first { $0.id == id }
+            let percent = Int(command["zoom"] ?? String(zoom)) ?? 0
+            let orientation = command["orientation"]
+            guard id == "iphone" || id == "ipad" || custom != nil, (25...100).contains(percent),
+                  orientation == nil || orientation == "portrait" || orientation == "landscape" else {
+                throw Failure("请先用 device_list 核对机型，方向为 portrait 或 landscape，缩放 25–100。")
+            }
+            if id != deviceID { landscapeViewport = id == "ipad" || custom?.isPadFamily == true }
+            deviceID = id
+            selectedCustomDevice = custom
+            zoom = percent
+            if let orientation { landscapeViewport = orientation == "landscape" }
+        case "entry_select", "preview_run", "preview_rerun":
+            guard !isBuilding else { throw Failure("请先停止当前构建。") }
+            if action == "preview_rerun", let requested = command["run_id"], requested != previewID {
+                throw Failure("预览会话不匹配。")
+            }
+            scanTask?.cancel()
+            entries = try SimulatorScanner.scan(workspace: workspace)
+            let id = command["entry_id"] ?? selectedEntry?.id
+            guard let entry = entries.first(where: { $0.id == id }), action != "entry_select" || command["entry_id"] != nil else {
+                throw Failure("未找到项目入口，请刷新 capabilities。")
+            }
+            selectEntry(entry.id)
+            if action != "entry_select" {
+                if activeGuestSession != nil { await stopNativeApp(silent: true) }
+                runPreview()
+                if !isPreviewRunning, let failed = registry.latestRecord(workspaceRoot: root) { return try json(failed.toObject()) }
+            }
+        case "ipa_list":
+            let copies = try await IPAContainerStore.shared.list(in: workspace)
+            approvedCopies = Dictionary(uniqueKeysWithValues: copies.map { ($0.id, $0.sha256) })
+            return try json(["copies": copies.map { ["ipa_id": $0.id.uuidString, "name": $0.name,
+                "bundle_id": $0.bundleID, "sha256": $0.sha256] }])
+        case "ipa_run_request":
+            guard !isBuilding, detail == nil, let id = UUID(uuidString: command["ipa_id"] ?? ""),
+                  let digest = approvedCopies[id],
+                  let item = try await IPAContainerStore.shared.list(in: workspace).first(where: { $0.id == id && $0.sha256 == digest }),
+                  !closed, LiveProcessProbe.isCompiledIn else { throw Failure("需先授权当前项目 ipa_list，并核对副本、窗口和 LiveProcess。") }
+            requestedIPA = item
+            return try present(.library)
+        case "ipa_manage", "import_request": return try present(.library)
+        case "signing_config": return try present(.signing)
+        case "save_request", "share_request", "install_request":
+            let record = try registry.record(runID: runID, workspaceRoot: root)
+            guard detail == nil, record.ok, record.stage == .completed, record.artifactPath != nil,
+                  record.mode == .signedExport || record.mode == .unsignedExport,
+                  action != "install_request" || (record.mode == .signedExport && record.signed && record.signingVerified) else {
+                throw Failure("需本项目已完成的导出记录，安装还需已签名并独立验签。")
+            }
+            exportResult = record
+            return try present(.signing)
+        default:
+            guard !runID.isEmpty, runID == previewID, isPreviewRunning, activeGuestSession == nil,
+                  let renderedSnapshot, try registry.record(runID: runID, workspaceRoot: root).ok else {
+                throw Failure("仅支持当前项目正在运行的交互预览，请提供其 run_id。LiveProcess 不支持自动注入或截屏。")
+            }
+            let model = SimulatorInspection(renderedSnapshot)
+            let target = command["target"] ?? ""
+            switch action {
+            case "preview_stop": stopPreview()
+            case "preview_inspect":
+                func clean(_ value: String) -> String { String(NativeRunRedactor.redact(value, workspaceRoot: root).prefix(512)) }
+                return try json(["run_id": runID, "model_text": model.labels.prefix(120).map(clean),
+                                 "buttons": model.buttons.mapValues(clean), "inputs": model.inputs.mapValues(clean)] as Object)
+            case "preview_tap":
+                guard model.buttons[target] != nil else { throw Failure("按钮不可用，请重新检查预览。") }
+                tapButton(actionID: target)
+            case "preview_input":
+                guard model.inputs[target] != nil, let text = command["text"], text.count <= 2048 else { throw Failure("需要可编辑的非密码字段和不超过 2048 字的输入。") }
+                setText(bindingKey: target, value: text)
+            case "preview_wait":
+                guard let expected = command["text"], !expected.isEmpty else { throw Failure("需要等待的文本。") }
+                let millis = min(5000, max(0, Int(command["timeout_ms"] ?? "") ?? 1500))
+                let deadline = ContinuousClock.now + .milliseconds(millis)
+                while let snapshot = self.renderedSnapshot, previewID == runID, !closed {
+                    if SimulatorInspection(snapshot).labels.contains(where: { $0.contains(expected) }) {
+                        return try json(["matched": true, "run_id": runID] as Object)
+                    }
+                    if ContinuousClock.now >= deadline { break }
+                    try await Task.sleep(for: .milliseconds(80))
+                }
+                throw Failure("等待超时或预览已改变。")
+            case "preview_screenshot", "preview_swipe":
+                guard detail == nil, let view = previewView, view.window?.windowScene?.activationState == .foregroundActive,
+                      !view.bounds.isEmpty else { throw Failure("预览尚未挂载到前台窗口。") }
+                view.layoutIfNeeded()
+                if action == "preview_screenshot" {
+                    guard !model.secure else { throw Failure("含密码输入的预览不允许截图。") }
+                    let format = UIGraphicsImageRendererFormat()
+                    format.scale = 2
+                    var rendered = false
+                    let png = UIGraphicsImageRenderer(bounds: view.bounds, format: format).pngData { _ in
+                        rendered = view.drawHierarchy(in: view.bounds, afterScreenUpdates: true)
+                    }
+                    guard rendered else { throw Failure("系统未完成预览截图。") }
+                    let file = "Preview-\(UUID().uuidString).png"
+                    try png.write(to: workspace.url(file), options: .withoutOverwriting)
+                    return try json(["run_id": runID, "path": file, "scope": "preview_content"])
+                }
+                func scrollView(_ view: UIView) -> UIScrollView? {
+                    guard !view.isHidden, view.alpha > 0.01 else { return nil }
+                    if let scroll = view as? UIScrollView, scroll.isScrollEnabled, scroll.contentSize.height > scroll.bounds.height { return scroll }
+                    for child in view.subviews { if let found = scrollView(child) { return found } }
+                    return nil
+                }
+                guard let scroll = scrollView(view), let direction = command["direction"], ["up","down"].contains(direction) else {
+                    throw Failure("仅支持预览内可上下滚动的视图。")
+                }
+                let maxY = scroll.contentSize.height - scroll.bounds.height + scroll.adjustedContentInset.bottom
+                let y = scroll.contentOffset.y + scroll.bounds.height * (direction == "up" ? 0.7 : -0.7)
+                let next = min(maxY, max(-scroll.adjustedContentInset.top,y))
+                guard abs(next-scroll.contentOffset.y) > 0.5 else { throw Failure("已到滚动边界。") }
+                scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x,y: next), animated: false)
+            default: throw Failure("不支持的预览操作。")
+            }
+        }
+        return try json(status())
+    }
+
     func shutdown() {
         closed = true
+        if let attachmentObserver { NotificationCenter.default.removeObserver(attachmentObserver) }
+        if let nativeID, let run = try? registry.record(runID: nativeID, workspaceRoot: root), run.launched || run.stage.isActive { _ = try? registry.stop(runID: nativeID, workspaceRoot: root) }
         scanTask?.cancel()
         scanTask = nil
         buildTask?.cancel()
@@ -178,16 +359,22 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         stopPreview(silent: true)
     }
 
+    private var refreshGeneration = 0
+
     func refreshCapabilities() {
+        refreshGeneration += 1
+        let generation = refreshGeneration
         let rootURL = root
         let mode = workspaceMode
         let folderPath = selectedEntry?.folderPath ?? "."
         let key = canonicalRootPath
+        let compProjectKey = componentScopeProjectKey
+        let compBotID = ownerBotID
         let runner = guestRunner
         Task.detached(priority: .userInitiated) {
             let report = SimulatorCapabilityReport.inspect()
             let profiles = ProvisioningProfileStore.shared.list()
-            let cfg = ProjectSigningStore.shared.load(projectKey: key)
+            let cfg = ProjectSigningStore.shared.resolved(projectKey: key, status: report.signingStatus, profiles: profiles)
             let detected = (try? Workspace(rootURL, mode: mode))
                 .map { SigningPreflightValidator.detectProjectBundleID(workspace: $0, folder: folderPath) }
                 ?? SigningPreflightValidator.defaultBundleID
@@ -196,17 +383,28 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                 config: cfg,
                 detectedBundleID: detected,
                 certificateStatus: report.signingStatus,
-                profiles: profiles
+                profiles: profiles,
+                trustCheck: SigningCertificateManager.makeDefault().signingTrustCheck(status: report.signingStatus)
             )
             let lpPreflight = await runner.preflight()
             let latest = LocalRunSessionRegistry.shared.latestRecord(workspaceRoot: rootURL)
+            let customDevices = ComponentWorkspaceBridge.simulatorDevicePresets(
+                projectKey: compProjectKey,
+                botID: compBotID
+            )
             await MainActor.run { [weak self] in
-                guard let self, !self.closed else { return }
+                guard let self, !self.closed, self.refreshGeneration == generation else { return }
                 self.capabilityReport = report
                 self.availableProfiles = profiles
                 self.signingConfig = cfg
                 self.signingPreflight = preflight
                 self.liveProcessPreflight = lpPreflight
+                self.customDevicePresets = customDevices
+                if let selected = self.selectedCustomDevice,
+                   !customDevices.contains(where: { $0.id == selected.id }) {
+                    self.selectedCustomDevice = nil
+                    self.deviceID = "iphone"
+                }
                 if let active = self.activeGuestSession,
                    !LiveProcessBridgeBackend.shared.isRunning(sessionID: active.sessionID) {
                     self.activeGuestSession = nil
@@ -233,7 +431,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
             if !guestLogs.isEmpty && !guestLogs.hasSuffix("\n") && !chunk.hasPrefix("\n") {
                 guestLogs += "\n"
             }
-            guestLogs += chunk
+            guestLogs += NativeRunRedactor.redact(chunk, workspaceRoot: root)
             if guestLogs.count > 64_000 {
                 guestLogs = String(guestLogs.suffix(48_000))
             }
@@ -241,9 +439,8 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
             activeGuestSession = session
             lastGuestSource = session.source
             guestLastExitCode = nil
-            statusBanner = "原生运行中 · \(session.appName)（PID \(session.pid) · LiveProcess）"
+            statusBanner = nil
             errorBanner = nil
-            selectedTab = .app
         case .sessionExited(let sid, let exitCode, let reason):
             if activeGuestSession?.sessionID == sid {
                 activeGuestSession = nil
@@ -283,49 +480,43 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
             return
         }
 
-        // Mutually exclusive with interactive preview.
-        stopPreview(silent: true)
-        guestLastExitCode = nil
-        guestLogs = ""
-        selectedTab = .app
-
-        let targetPath = entry.folderPath
-        let sdkArg = entry.kind == .nativeNonUI ? "none" : "iphoneos"
-        lastGuestSource = .workspaceSource(entryPath: targetPath, sdk: sdkArg)
-
-        let rootURL = root
-        let mode = workspaceMode
-        let runner = guestRunner
-        guestLaunchTask?.cancel()
-        guestLaunchTask = Task { @MainActor [weak self] in
-            defer {
-                self?.guestLaunchTask = nil
-                self?.refreshCapabilities()
-            }
-            do {
-                let workspace = try Workspace(rootURL, mode: mode)
-                let outcome = try await runner.compilePackageAndLaunch(
-                    workspace: workspace,
-                    targetPath: targetPath,
-                    sdk: sdkArg
-                )
-                guard !Task.isCancelled, let self, !self.closed else { return }
-                self.activeGuestSession = outcome.session
-                self.lastGuestSource = outcome.session.source
-                self.guestStage = .running
-                self.selectedTab = .app
-                self.statusBanner = "原生运行中 · \(outcome.session.appName)（PID \(outcome.session.pid) · LiveProcess）"
-            } catch is CancellationError {
-                guard let self, !self.closed else { return }
-                self.guestStage = .idle
-                self.statusBanner = "已取消一键编译并原生运行。"
-            } catch {
-                guard let self, !self.closed else { return }
-                self.activeGuestSession = nil
-                self.guestStage = .failed(error.localizedDescription)
-                self.errorBanner = NativeRunRedactor.redact(error.localizedDescription, workspaceRoot: rootURL)
-            }
+        detail = nil
+        guestLaunchTask = Task { [weak self] in
+            guard let self else { return }
+            do { _ = try await self.runSource(path: entry.folderPath, stage: "live_process", sdk: entry.kind == .nativeNonUI ? "none" : "iphoneos") }
+            catch { self.errorBanner = error.localizedDescription }
         }
+    }
+
+    func runSource(path: String, stage: String, sdk: String?) async throws -> LocalRunRecord {
+        guard !isBuilding, !closed, try BotWorkspace.directoryFingerprint(root) == directoryFingerprint else {
+            throw Failure("项目已变化或已有任务正在运行。")
+        }
+        if activeGuestSession != nil {
+            guestLaunchTask = nil
+            await stopNativeApp(silent: true)
+        }
+        let workspace = try Workspace(root, mode: workspaceMode)
+        stopPreview(silent: true)
+        detail = nil
+        localPipelineBusy = true
+        guestStage = .compiling
+        defer { localPipelineBusy = false; if activeGuestSession == nil && guestStage.isBusy { guestStage = .idle } }
+        let result = try await runtimeService.runLocalNativePipeline(
+            workspace: workspace, path: path, compileStage: stage, sdk: sdk,
+            onLaunchCreated: { [weak self] record in
+                guard let self, !self.closed else { return }
+                self.nativeID = record.id
+                self.activeLocalRun = record
+            }
+        )
+        guard !closed else { throw CancellationError() }
+        activeLocalRun = result
+        lastGuestSource = .workspaceSource(entryPath: path, sdk: sdk ?? "iphoneos")
+        guestLogs = result.logs
+        errorBanner = result.error
+        if result.stage == .failed { guestStage = .failed(result.error ?? "原生运行失败") }
+        return result
     }
 
     /// Entry A: Launches any imported IPA container in LiveProcess (auto-preparing if needed).
@@ -339,10 +530,22 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
             return
         }
 
+        guard (try? BotWorkspace.directoryFingerprint(root)) == directoryFingerprint else {
+            errorBanner = "项目已变化，请重新打开模拟器。"
+            return
+        }
+        if let nativeID, let run = try? registry.record(runID: nativeID, workspaceRoot: root), run.launched || run.stage.isActive { _ = try? registry.stop(runID: nativeID, workspaceRoot: root) }
+        let run = registry.create(action: "ipa_run_request", mode: .nativeRun, stage: .preparing,
+            workspaceRoot: root, projectName: root.lastPathComponent, targetPath: record.id.uuidString,
+            bundleID: record.bundleID, initialLog: "用户确认运行项目 IPA 副本")
+        nativeID = run.id
+        activeLocalRun = run
+        detail = nil
         stopPreview(silent: true)
         guestLastExitCode = nil
+        mountedSessionID = nil
+        guestStage = .preparingRuntime
         guestLogs = ""
-        selectedTab = .app
         lastGuestSource = .ipaContainer(containerID: record.id)
 
         let rootURL = root
@@ -356,13 +559,35 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
             }
             do {
                 let workspace = try Workspace(rootURL, mode: mode)
+                let registry = LocalRunSessionRegistry.shared
+                await runner.setEventSink { [weak self] event in
+                    switch event {
+                    case .logAppended(let line): registry.appendLog(runID: run.id, workspaceRoot: rootURL, text: line)
+                    case .sessionExited(_, let code, let reason):
+                        _ = registry.update(runID: run.id, workspaceRoot: rootURL) { rec in
+                            rec.stage = code == 0 ? .stopped : .failed
+                            rec.launched = false; rec.launchedNativeBinary = false; rec.sceneActivated = false
+                            rec.ok = false; rec.error = "进程退出 \(code) \(reason)"
+                        }
+                    default: break
+                    }
+                    Task { @MainActor [weak self] in
+                        guard self?.nativeID == run.id else { return }
+                        self?.handleGuestRunnerEvent(event)
+                    }
+                }
                 let outcome = try await runner.launchContainer(record, in: workspace)
+                _ = registry.update(runID: run.id, workspaceRoot: rootURL) { rec in
+                    guard rec.stage == .preparing else { return }
+                    rec.stage = .completed; rec.ok = true
+                    rec.guestPID = outcome.session.pid; rec.guestSessionID = outcome.session.sessionID
+                    rec.launched = true; rec.launchedNativeBinary = true; rec.sceneActivated = outcome.session.sceneActivated
+                }
                 guard !Task.isCancelled, let self, !self.closed else { return }
                 self.activeGuestSession = outcome.session
                 self.lastGuestSource = outcome.session.source
                 self.guestStage = .running
-                self.selectedTab = .app
-                self.statusBanner = "原生运行中 · \(outcome.session.appName)（PID \(outcome.session.pid) · LiveProcess）"
+                self.statusBanner = nil
             } catch is CancellationError {
                 guard let self, !self.closed else { return }
                 self.guestStage = .idle
@@ -372,6 +597,17 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                 self.activeGuestSession = nil
                 self.guestStage = .failed(error.localizedDescription)
                 self.errorBanner = NativeRunRedactor.redact(error.localizedDescription, workspaceRoot: rootURL)
+                _ = self.registry.update(runID: run.id, workspaceRoot: rootURL) { rec in
+                    guard rec.stage != .stopped else { return }
+                    rec.stage = .failed; rec.error = error.localizedDescription
+                }
+            }
+        }
+        registry.registerCancelHandler(runID: run.id, workspaceRoot: root) { [weak self] in
+            Task { @MainActor [weak self] in
+                guard self?.nativeID == run.id else { return }
+                self?.guestLaunchTask?.cancel()
+                await runner.stopActiveSession(quiet: true)
             }
         }
     }
@@ -410,6 +646,9 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
     func stopNativeApp(silent: Bool = false) async {
         guestLaunchTask?.cancel()
         guestLaunchTask = nil
+        if let nativeID, let run = try? registry.record(runID: nativeID, workspaceRoot: root), run.launched || run.stage.isActive { _ = try? registry.stop(runID: nativeID, workspaceRoot: root) }
+        nativeID = nil
+        if let sid = activeGuestSession?.sessionID { LiveProcessBridgeBackend.shared.terminate(sessionID: sid) }
         await guestRunner.stopActiveSession(quiet: silent)
         activeGuestSession = nil
         guestStage = .idle
@@ -426,8 +665,9 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
 
     func setGuestForeground(_ foreground: Bool) {
         guard activeGuestSession != nil else { return }
-        let runner = guestRunner
-        Task { await runner.setForeground(foreground) }
+        if let sid = activeGuestSession?.sessionID {
+            LiveProcessBridgeBackend.shared.setForeground(sessionID: sid, foreground: foreground)
+        }
     }
 
     func updateSigningConfig(_ mutate: (inout ProjectSigningConfig) -> Void) {
@@ -443,9 +683,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         }
     }
 
-    /// Runs the honest pure on-device native pipeline (local Keychain + profile preflight,
-    /// local arm64 compile/link via CoreCompiler/MDK, then explicitly halts at verified iOS
-    /// platform blockers without faking signing or native app launch).
+    /// Reports the outcome of the requested local build or runtime stage.
     func runLocalNativePipeline() {
         guard !closed, !isBuilding else { return }
         errorBanner = nil
@@ -469,7 +707,6 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         let sdkArg = entry.kind == .nativeNonUI ? "none" : "iphoneos"
         localPipelineBusy = true
         localPipelineLogs = "正在本机离线执行签名身份/描述文件预检与 arm64 原生编译（\(targetPath)）…\n"
-        selectedTab = .logs
         let rootURL = root
         let mode = workspaceMode
         let service = runtimeService
@@ -576,6 +813,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                 } else {
                     self.selectedEntryID = found.first?.id ?? ""
                 }
+                self.refreshCapabilities()
                 self.errorBanner = nil
             } catch is CancellationError {
                 return
@@ -586,9 +824,43 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         }
     }
 
+    func handleAttachment(_ event: Notification) {
+        guard !closed, let session = event.object as? GuestActiveSession,
+              event.userInfo?["root"] as? String == canonicalRootPath else { return }
+        switch event.userInfo?["state"] as? String {
+        case "attach":
+            guard activeGuestSession?.sessionID != session.sessionID, let nativeID,
+                  let run = try? registry.record(runID: nativeID, workspaceRoot: root),
+                  run.stage.isActive, (try? BotWorkspace.directoryFingerprint(root)) == directoryFingerprint else { return }
+            detail = nil
+            stopPreview(silent: true)
+            activeGuestSession = session
+            mountedSessionID = nil
+            guestStage = .activatingScene
+            statusBanner = "正在连接原生交互界面…"
+        case "mounted" where activeGuestSession?.sessionID == session.sessionID:
+            mountedSessionID = session.sessionID
+            guestStage = .running
+            statusBanner = nil
+        case "stopped", "exited":
+            guard activeGuestSession?.sessionID == session.sessionID else { return }
+            activeGuestSession = nil
+            mountedSessionID = nil
+            guestStage = .idle
+        case "failed" where activeGuestSession?.sessionID == session.sessionID:
+            activeGuestSession = nil
+            guestStage = .failed("原生窗口未就绪")
+            statusBanner = nil
+            errorBanner = "启动失败 · 原生场景未挂载到可交互窗口。"
+        default: break
+        }
+    }
+
     func selectEntry(_ id: String) {
         guard selectedEntryID != id else { return }
         selectedEntryID = id
+        exportResult = nil
+        refreshCapabilities()
         if isPreviewRunning {
             stopPreview(silent: true)
             statusBanner = "已切换入口，请点击「运行」启动交互预览。"
@@ -610,12 +882,33 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
             errorBanner = "当前工作区未发现可预览的 SwiftUI 或 UIKit 项目。你可以先创建 SwiftUI/UIKit 文件，然后点刷新扫描。"
             return
         }
+        stopPreview(silent: true)
+        let run = registry.create(action: "preview_run", mode: .interactivePreview, stage: .preparing,
+                                  workspaceRoot: root, projectName: root.lastPathComponent,
+                                  targetPath: entry.entryFile, bundleID: "", initialLog: "解析 \(entry.entryFile)")
+        defer {
+            let messages = diagnostics.map { $0.message } + consoleLogs
+            _ = registry.update(runID: run.id, workspaceRoot: root) { rec in
+                rec.ok = isPreviewRunning
+                rec.stage = isPreviewRunning ? .completed : .failed
+                rec.error = errorBanner
+                rec.logs += "\n" + messages.joined(separator: "\n")
+            }
+            if isPreviewRunning {
+                previewID = run.id
+                registry.registerCancelHandler(runID: run.id, workspaceRoot: root) { [weak self] in
+                    Task { @MainActor [weak self] in
+                        if self?.previewID == run.id { self?.stopPreview(silent: true) }
+                    }
+                }
+            }
+        }
         guard entry.supportsInteractivePreview else {
             diagnostics = [SimulatorDiagnostic(
                 severity: .warning,
                 file: (entry.entryFile as NSString).lastPathComponent,
                 line: 1,
-                message: "「\(entry.displayName)」是 \(entry.kind.displayTitle)，没有 SwiftUI / UIKit 界面入口，无法进行交互预览。请前往「环境」执行原生检查或导出未签名 IPA。"
+                message: "「\(entry.displayName)」是 \(entry.kind.displayTitle)，没有 SwiftUI / UIKit 界面入口，无法进行交互预览。可在签名与导出面板导出未签名 IPA。"
             )]
             errorBanner = "当前入口为非 UI 原生源码，无法启动界面交互预览；可使用原生检查或导出未签名 IPA。"
             isPreviewRunning = false
@@ -638,11 +931,9 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                 isPreviewRunning = false
                 renderedSnapshot = nil
                 errorBanner = "解析失败，请查看「日志」中的错误详情后修改代码重跑。"
-                selectedTab = .logs
             } else {
                 renderedSnapshot = session.snapshot
                 isPreviewRunning = true
-                selectedTab = .app
                 let warnCount = diagnostics.filter { $0.severity == .warning }.count
                 statusBanner = warnCount > 0
                     ? "\(session.frameworkTitle)已启动（含 \(warnCount) 条兼容性提示，可在日志查看）"
@@ -654,11 +945,15 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
             previewSession = nil
             errorBanner = error.localizedDescription
             appendLog("[错误] " + error.localizedDescription)
-            selectedTab = .logs
         }
     }
 
     func stopPreview(silent: Bool = false) {
+        if let previewID, (try? registry.record(runID: previewID, workspaceRoot: root))?.stage != .stopped {
+            _ = try? registry.stop(runID: previewID, workspaceRoot: root)
+        }
+        previewID = nil
+        previewView = nil
         previewSession = nil
         renderedSnapshot = nil
         isPreviewRunning = false
@@ -764,6 +1059,11 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
     }
 
     private func syncFromPreviewSession(_ session: SimulatorSession) {
+        if let previewID {
+            for line in session.consoleLogs.dropFirst(consoleLogs.count) {
+                registry.appendLog(runID: previewID, workspaceRoot: root, text: line)
+            }
+        }
         renderedSnapshot = session.snapshot
         diagnostics = session.diagnostics
         consoleLogs = session.consoleLogs
@@ -807,7 +1107,9 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
 
         activeNativeOp = op
         nativeBuildLog = "正在执行「\(op.rawValue)」(\(targetPath))…\n"
-        selectedTab = .logs
+        if op == .package || op == .packageSigned {
+            exportResult = nil
+        }
 
         let rootURL = root
         let mode = workspaceMode
@@ -849,6 +1151,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                     self.activeLocalRun = rec
                     self.nativeBuildLog = rec.logs
                     if rec.ok {
+                        self.exportResult = rec
                         if let artPath = rec.artifactPath {
                             self.lastExportedArtifact = "artifact=\(artPath)" + (rec.artifactSHA256.map { " SHA256=\($0)" } ?? "")
                         }
@@ -864,6 +1167,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                     self.activeLocalRun = rec
                     self.nativeBuildLog = rec.logs
                     if rec.ok && rec.signed && rec.signingVerified {
+                        self.exportResult = rec
                         let artPath = rec.artifactPath ?? ""
                         let cdShort = rec.cdHashSHA256.map { String($0.prefix(16)) + "…" } ?? ""
                         self.lastSignedExportSummary = "已签名且独立验签通过：\(artPath) · CDHash=\(cdShort)"
@@ -895,764 +1199,100 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
 
 struct SplitSimulatorPane: View {
     @ObservedObject var controller: SplitSimulatorController
-    let compactBackButton: Bool
-    let close: () -> Void
-
+    @EnvironmentObject private var app: Session
     @State private var showingToolchainSettings = false
-    @State private var paneWidth: CGFloat = 0
     @Environment(\.scenePhase) private var scenePhase
 
-    private var narrowHeader: Bool {
-        paneWidth > 0 && paneWidth < 340
-    }
-
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            if controller.selectedTab != .containers {
-                controlStrip
-                Divider().opacity(0.6)
-            }
-            tabPickerStrip
-            Divider().opacity(0.5)
-            bodyContent
-        }
-        .background(Color.white)
-        .background {
-            GeometryReader { proxy in
-                Color.clear.preference(key: SimulatorPaneWidthKey.self, value: proxy.size.width)
+        SimulatorDeviceView(device: controller.device, native: controller.activeGuestSession != nil) {
+            if let session = controller.activeGuestSession {
+                GuestSceneHostRepresentable(sessionID: session.sessionID, device: controller.device)
+                    .id(session.sessionID)
+                    .accessibilityIdentifier("simulator-native-guest-host")
+            } else if controller.isPreviewRunning {
+                ProjectPreviewHost(controller: controller)
             }
         }
-        .onPreferenceChange(SimulatorPaneWidthKey.self) { next in
-            if abs(paneWidth - next) > 0.5 { paneWidth = next }
-        }
-        .sheet(isPresented: $showingToolchainSettings, onDismiss: {
+        .sheet(item: $controller.detail, onDismiss: {
+            controller.pendingRequest = nil
+            controller.requestedIPA = nil
             controller.refreshCapabilities()
-        }) {
-            ToolchainView(focusSigningCertificate: true)
+        }) { detail in
+            NavigationStack {
+                Group {
+                    switch detail {
+                    case .logs: logsTab
+                    case .environment: environmentTab
+                    case .library: IPAContainerPane(controller: controller)
+                    case .signing:
+                        ScrollView {
+                            VStack(alignment: .leading) {
+                                projectAutoSigningCard
+                                IPAExportActions(controller: controller)
+                            }.padding()
+                        }
+                    case .operations: operations
+                    }
+                }
+                .navigationTitle(detail.rawValue)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar { Button("完成") { controller.detail = nil } }
+            }
+            .sheet(isPresented: $showingToolchainSettings, onDismiss: { controller.refreshCapabilities() }) {
+                ToolchainView(focusSigningCertificate: true)
+            }
         }
-        .onAppear {
-            controller.refreshCapabilities()
-        }
+        .onAppear { controller.refreshCapabilities() }
+        .onReceive(NotificationCenter.default.publisher(for: .signingMaterialsChanged)) { _ in controller.refreshCapabilities() }
         .onChange(of: scenePhase) { _, phase in
+            if phase == .active { controller.refreshCapabilities() }
             controller.setGuestForeground(phase == .active)
         }
         .accessibilityIdentifier("split-simulator-pane")
     }
 
-    private var header: some View {
-        ZStack {
-            HStack(spacing: 0) {
-                if compactBackButton {
-                    Button(action: close) {
-                        HStack(spacing: 3) {
-                            Image(systemName: "chevron.left")
-                                .font(.system(size: 14, weight: .semibold))
-                            Text("返回")
-                                .font(.system(size: 14.5, weight: .medium))
-                        }
-                        .padding(.horizontal, 8)
-                        .frame(height: 44)
-                        .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("返回聊天")
-                    .accessibilityIdentifier("simulator-back")
-                } else {
-                    Button {
-                        controller.scanEntries()
-                        controller.refreshCapabilities()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .frame(width: 36, height: 42)
-                    }
-                    .disabled(controller.scanning || controller.isBuilding)
-                    .accessibilityLabel("刷新项目入口与环境")
-                    .accessibilityIdentifier("simulator-refresh")
+    private var operations: some View {
+        Form {
+            Section("设备") {
+                Picker("机型", selection: $controller.deviceID) {
+                    Text("iPhone").tag("iphone")
+                    Text("iPad").tag("ipad")
+                    ForEach(controller.customDevicePresets) { Text($0.name).tag($0.id) }
+                }.onChange(of: controller.deviceID) { _, id in
+                    controller.selectedCustomDevice = controller.customDevicePresets.first { $0.id == id }
+                    controller.landscapeViewport = id == "ipad" || controller.selectedCustomDevice?.isPadFamily == true
                 }
-
-                Spacer()
-
-                if controller.isBuilding {
-                    Button { controller.cancelNativeOperation() } label: {
-                        Image(systemName: "stop.circle.fill")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.orange)
-                            .frame(width: 34, height: 42)
-                    }
-                    .accessibilityLabel("停止原生构建")
-                    .accessibilityIdentifier("simulator-cancel-build")
-                }
-
-                if !compactBackButton {
-                    Button(action: close) {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 15, weight: .semibold))
-                            .frame(width: 40, height: 44)
-                    }
-                    .accessibilityLabel("关闭模拟器")
-                    .accessibilityIdentifier("simulator-close")
-                } else {
-                    Button {
-                        controller.scanEntries()
-                        controller.refreshCapabilities()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .frame(width: 38, height: 44)
-                    }
-                    .disabled(controller.scanning || controller.isBuilding)
-                    .accessibilityLabel("刷新项目入口与环境")
-                    .accessibilityIdentifier("simulator-refresh")
-                }
+                Toggle("横屏", isOn: $controller.landscapeViewport)
+                Stepper("缩放 \(controller.zoom)%", value: $controller.zoom, in: 25...100, step: 5)
             }
-
-            VStack(spacing: 2) {
-                HStack(spacing: 5) {
-                    if controller.isBuilding {
-                        ProgressView().controlSize(.mini).tint(.orange)
-                    } else {
-                        Circle()
-                            .fill((controller.isNativeAppRunning || controller.isPreviewRunning) ? mint : Color(white: 0.72))
-                            .frame(width: 7.5, height: 7.5)
-                    }
-                    Text("模拟器")
-                        .fontWeight(.semibold)
-                        .lineLimit(1)
+            Section("项目") {
+                Picker("入口", selection: Binding(get: { controller.selectedEntryID }, set: controller.selectEntry)) {
+                    ForEach(controller.entries) { Text($0.displayName).tag($0.id) }
                 }
-                .font(.system(size: 14.5))
-
-                HStack(spacing: 4) {
-                    Text(compactBackButton ? "预览" : "分屏")
-                        .fontWeight(.medium)
-                        .foregroundStyle(mint)
-                    Text("·")
-                    Text(verbatim: controller.scopeTitle)
-                    if let branch = controller.branchTitle, !branch.isEmpty {
-                        Text("(\(branch))")
-                    }
+                Button("刷新入口") { controller.scanEntries() }
+                Button("运行交互预览") { controller.detail = nil; controller.runPreview() }
+                    .disabled(controller.isBuilding || controller.selectedEntry == nil)
+                Button("编译并原生运行") { controller.compileAndRunNativeApp() }.disabled(controller.isBuilding)
+                if controller.isNativeAppRunning {
+                    Button("重新运行") { controller.detail = nil; controller.rerunNativeApp() }
                 }
-                .font(.system(size: 11.5))
-                .foregroundStyle(muted)
-                .lineLimit(1)
-                .truncationMode(.middle)
-            }
-            .padding(.horizontal, compactBackButton ? 74 : 48)
-            .allowsHitTesting(false)
-        }
-        .frame(height: 48)
-        .padding(.horizontal, 4)
-        .buttonStyle(.plain)
-        .background(Color.white)
-    }
-
-    private var controlStrip: some View {
-        HStack(spacing: 6) {
-            Menu {
-                if controller.entries.isEmpty {
-                    Text("未发现 SwiftUI / UIKit 入口")
-                } else {
-                    ForEach(controller.entries) { entry in
-                        Button {
-                            controller.selectEntry(entry.id)
-                        } label: {
-                            HStack {
-                                Text(entry.displayName + " · " + entry.kind.badge)
-                                if entry.id == controller.selectedEntry?.id {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                }
-                Divider()
-                Button("重新扫描工作区", systemImage: "arrow.clockwise") {
-                    controller.scanEntries()
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "app.dashed")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(mint)
-                    Text(verbatim: controller.selectedEntry?.displayName ?? (controller.scanning ? "扫描中…" : "选择入口"))
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(Color.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(muted)
-                }
-                .padding(.horizontal, 9)
-                .frame(height: 32)
-                .background(surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("选择模拟器入口")
-            .accessibilityIdentifier("simulator-entry-picker")
-
-            Spacer(minLength: 4)
-
-            if controller.isNativeAppRunning {
-                Button {
-                    controller.rerunNativeApp()
-                } label: {
-                    Label(narrowHeader ? "" : "重跑", systemImage: "arrow.clockwise")
-                        .labelStyle(CompactOptionalLabelStyle(hideTitle: narrowHeader))
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(Color.primary)
-                        .padding(.horizontal, narrowHeader ? 9 : 10)
-                        .frame(height: 32)
-                        .background(surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("重新运行原生应用")
-                .accessibilityIdentifier("simulator-native-rerun")
-
-                Button {
-                    controller.stopNativeAppAction()
-                } label: {
-                    Label(narrowHeader ? "" : "停止", systemImage: "stop.fill")
-                        .labelStyle(CompactOptionalLabelStyle(hideTitle: narrowHeader))
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, narrowHeader ? 9 : 10)
-                        .frame(height: 32)
-                        .background(Color.red, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("停止原生应用")
-                .accessibilityIdentifier("simulator-native-stop")
-            } else if controller.isNativeLaunching {
-                Button {
-                    controller.stopNativeAppAction()
-                } label: {
-                    Label(narrowHeader ? "" : "停止", systemImage: "stop.fill")
-                        .labelStyle(CompactOptionalLabelStyle(hideTitle: narrowHeader))
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, narrowHeader ? 9 : 10)
-                        .frame(height: 32)
-                        .background(Color.orange, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("取消原生启动")
-                .accessibilityIdentifier("simulator-native-cancel")
-            } else if controller.isPreviewRunning {
-                Button {
-                    controller.rerunPreview()
-                } label: {
-                    Label(narrowHeader ? "" : "重跑", systemImage: "arrow.clockwise")
-                        .labelStyle(CompactOptionalLabelStyle(hideTitle: narrowHeader))
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(Color.primary)
-                        .padding(.horizontal, narrowHeader ? 9 : 10)
-                        .frame(height: 32)
-                        .background(surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("重新读取代码并重跑预览")
-                .accessibilityIdentifier("simulator-rerun")
-
-                Button {
+                Button("停止运行") {
                     controller.stopPreview()
-                } label: {
-                    Label(narrowHeader ? "" : "停止", systemImage: "stop.fill")
-                        .labelStyle(CompactOptionalLabelStyle(hideTitle: narrowHeader))
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, narrowHeader ? 9 : 10)
-                        .frame(height: 32)
-                        .background(Color.orange, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    controller.stopNativeAppAction()
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("停止预览")
-                .accessibilityIdentifier("simulator-stop")
-            } else {
-                #if SAUGER_LIVE_PROCESS
-                Button {
-                    controller.compileAndRunNativeApp()
-                } label: {
-                    Label(narrowHeader ? "" : "原生运行", systemImage: "play.fill")
-                        .labelStyle(CompactOptionalLabelStyle(hideTitle: narrowHeader))
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, narrowHeader ? 9 : 11)
-                        .frame(height: 32)
-                        .background(
-                            controller.selectedEntry != nil ? mint : Color(white: 0.65),
-                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .disabled(controller.scanning || controller.selectedEntry == nil || controller.isBuilding)
-                .accessibilityLabel("编译并运行原生应用")
-                .accessibilityIdentifier("simulator-native-run")
-
-                if controller.selectedEntry?.supportsInteractivePreview == true {
-                    Button {
-                        controller.runPreview()
-                    } label: {
-                        Label(narrowHeader ? "" : "预览", systemImage: "sparkles")
-                            .labelStyle(CompactOptionalLabelStyle(hideTitle: narrowHeader))
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(Color.primary)
-                            .padding(.horizontal, narrowHeader ? 8 : 9)
-                            .frame(height: 32)
-                            .background(surface, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(controller.scanning || controller.isBuilding)
-                    .accessibilityLabel("运行交互预览")
-                    .accessibilityIdentifier("simulator-run")
-                }
-                #else
-                Button {
-                    controller.runPreview()
-                } label: {
-                    Label("运行", systemImage: "play.fill")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .frame(height: 32)
-                        .background(
-                            controller.selectedEntry?.supportsInteractivePreview == true ? Color(white: 0.09) : Color(white: 0.65),
-                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        )
-                }
-                .buttonStyle(.plain)
-                .disabled(controller.scanning || controller.selectedEntry == nil)
-                .accessibilityLabel("运行交互预览")
-                .accessibilityIdentifier("simulator-run")
-                #endif
+                if let error = controller.errorBanner { Text(error).foregroundStyle(.red) }
             }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background(Color.white)
-    }
-
-    private var tabPickerStrip: some View {
-        HStack(spacing: 6) {
-            ForEach(SplitSimulatorController.PanelTab.allCases) { tab in
-                let active = controller.selectedTab == tab
-                Button {
-                    controller.selectedTab = tab
-                } label: {
-                    HStack(spacing: 4) {
-                        Text(tab.rawValue)
-                            .font(.system(size: 12.5, weight: active ? .semibold : .medium))
-                        if tab == .logs {
-                            let issueCount = controller.diagnostics.filter { $0.severity != .info }.count
-                            if issueCount > 0 {
-                                Text("\(issueCount)")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .monospacedDigit()
-                                    .foregroundStyle(.white)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 1)
-                                    .background(controller.diagnostics.contains { $0.severity == .error } ? Color.red : Color.orange, in: Capsule())
-                            }
-                        }
-                    }
-                    .foregroundStyle(active ? Color.primary : muted)
-                    .padding(.horizontal, 10)
-                    .frame(height: 28)
-                    .background(active ? Color(white: 0.91) : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("simulator-tab-" + tab.rawValue)
-            }
-            Spacer(minLength: 0)
-            if controller.selectedTab == .app && (controller.isPreviewRunning || controller.isNativeAppRunning) {
-                if controller.viewportPreset != .fit {
-                    Button {
-                        controller.landscapeViewport.toggle()
-                    } label: {
-                        Image(systemName: controller.landscapeViewport ? "rectangle.portrait.rotate" : "rectangle.landscape.rotate")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(muted)
-                            .frame(width: 26, height: 26)
-                            .background(surface, in: Circle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("切换横竖屏")
-                    .accessibilityIdentifier("simulator-rotate-viewport")
-                }
-                Menu {
-                    ForEach(SplitSimulatorController.ViewportPreset.allCases) { preset in
-                        Button {
-                            controller.viewportPreset = preset
-                        } label: {
-                            HStack {
-                                Text(preset.rawValue)
-                                if controller.viewportPreset == preset { Image(systemName: "checkmark") }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 3) {
-                        Image(systemName: controller.viewportPreset == .phone ? "iphone" : (controller.viewportPreset == .pad ? "ipad" : "rectangle.inset.filled"))
-                            .font(.system(size: 11))
-                        Text(controller.viewportPreset.rawValue)
-                            .font(.system(size: 11.5, weight: .medium))
-                    }
-                    .foregroundStyle(muted)
-                    .padding(.horizontal, 8)
-                    .frame(height: 26)
-                    .background(surface, in: Capsule())
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(Color.white)
-    }
-
-    @ViewBuilder
-    private var bodyContent: some View {
-        VStack(spacing: 0) {
-            if let error = controller.errorBanner {
-                SettingsNotice(tone: .error, text: error)
-                    .padding(.horizontal, 10)
-                    .padding(.top, 8)
-                    .accessibilityIdentifier("simulator-error-banner")
-            } else if let status = controller.statusBanner {
-                SettingsNotice(tone: .info, text: status)
-                    .padding(.horizontal, 10)
-                    .padding(.top, 8)
-                    .accessibilityIdentifier("simulator-status-banner")
-            }
-
-            switch controller.selectedTab {
-            case .app:
-                appViewportTab
-            case .containers:
-                IPAContainerPane(controller: controller).id(controller.id)
-            case .logs:
-                logsTab
-            case .environment:
-                environmentTab
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color.white)
-    }
-
-    // MARK: - Tab 1: Native Guest App / Pipeline Progress / Interactive Preview Canvas
-
-    private var appViewportTab: some View {
-        Group {
-            if controller.isNativeAppRunning, let session = controller.activeGuestSession {
-                VStack(spacing: 0) {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(mint)
-                            .frame(width: 7, height: 7)
-                        Text(verbatim: "原生运行中 · \(session.appName)（PID \(session.pid) · LiveProcess）")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundStyle(Color.primary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        Spacer(minLength: 4)
-                        Button {
-                            controller.selectedTab = .logs
-                        } label: {
-                            Label("日志", systemImage: "terminal")
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(muted)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2)
-                                .background(Color.white, in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .background(Color(white: 0.965))
-                    .overlay(alignment: .bottom) { Divider().opacity(0.6) }
-
-                    GeometryReader { geo in
-                        let targetSize = viewportSize(available: geo.size)
-                        ZStack {
-                            Color(white: 0.95)
-                            GuestSceneHostRepresentable(sessionID: session.sessionID)
-                                .id(session.sessionID)
-                                .frame(width: targetSize.width, height: targetSize.height)
-                                .background(Color.white)
-                                .clipShape(RoundedRectangle(cornerRadius: controller.viewportPreset == .fit ? 0 : 18, style: .continuous))
-                                .overlay {
-                                    if controller.viewportPreset != .fit {
-                                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                            .stroke(Color.black.opacity(0.14), lineWidth: 1)
-                                    }
-                                }
-                        }
-                        .frame(width: geo.size.width, height: geo.size.height)
-                    }
-                }
-                .accessibilityIdentifier("simulator-native-guest-host")
-            } else if controller.isNativeLaunching {
-                nativeLaunchProgressView
-            } else if controller.isPreviewRunning, let snap = controller.renderedSnapshot {
-                VStack(spacing: 0) {
-                    HStack(spacing: 6) {
-                        Image(systemName: "sparkles.rectangle.stack")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(mint)
-                        Text(verbatim: "\(controller.previewFrameworkLabel)（受支持子集 · 非原生 Mach-O 二进制执行）")
-                            .font(.system(size: 11))
-                            .foregroundStyle(muted)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.8)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 5)
-                    .background(Color(white: 0.975))
-                    .overlay(alignment: .bottom) { Divider().opacity(0.6) }
-
-                    GeometryReader { geo in
-                        let targetSize = viewportSize(available: geo.size)
-                        ZStack {
-                            Color(white: 0.965)
-                            Group {
-                                switch snap {
-                                case .swiftUI(let root, _):
-                                    SimulatorSwiftUICanvas(node: root, controller: controller)
-                                case .uikit(let scene):
-                                    SimulatorUIKitCanvas(scene: scene, controller: controller)
-                                }
-                            }
-                            .frame(width: targetSize.width, height: targetSize.height)
-                            .background(Color.white)
-                            .clipShape(RoundedRectangle(cornerRadius: controller.viewportPreset == .fit ? 0 : 18, style: .continuous))
-                            .overlay {
-                                if controller.viewportPreset != .fit {
-                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                        .stroke(Color.black.opacity(0.12), lineWidth: 1)
-                                }
-                            }
-                        }
-                        .frame(width: geo.size.width, height: geo.size.height)
-                    }
-                }
-            } else {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(spacing: 10) {
-                            Image(systemName: "apps.iphone")
-                                .font(.system(size: 24, weight: .medium))
-                                .foregroundStyle(Color(red: 0.44, green: 0.34, blue: 0.90))
-                                .frame(width: 44, height: 44)
-                                .background(Color(red: 0.44, green: 0.34, blue: 0.90).opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(LiveProcessProbe.isCompiledIn ? "本机原生运行与交互预览" : "本机应用交互预览与编译验证")
-                                    .font(.system(size: 16, weight: .semibold))
-                                Text("安全隔离 · 不会自动执行外部或未确认的文件")
-                                    .font(.caption)
-                                    .foregroundStyle(muted)
-                            }
-                        }
-
-                        if let entry = controller.selectedEntry {
-                            VStack(alignment: .leading, spacing: 8) {
-                                HStack {
-                                    Text(verbatim: entry.displayName)
-                                        .font(.subheadline.weight(.semibold))
-                                    Spacer()
-                                    SettingsBadge(text: entry.kind.badge, tone: entry.supportsInteractivePreview ? .positive : .neutral)
-                                }
-                                Text(verbatim: "入口文件：\(entry.entryFile)")
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(muted)
-                                Text(verbatim: "目录：\(entry.folderPath == "." ? "工作区根目录" : entry.folderPath) · 共 \(entry.sourceFiles.count) 个源文件")
-                                    .font(.caption)
-                                    .foregroundStyle(muted)
-
-                                // Primary Entry B button: Compile -> Package -> Dylib Patch + Keychain Resign -> LiveProcess Native Launch
-                                Button {
-                                    controller.compileAndRunNativeApp()
-                                } label: {
-                                    Label("编译并运行（原生）", systemImage: "play.circle.fill")
-                                        .font(.subheadline.weight(.semibold))
-                                        .frame(maxWidth: .infinity, minHeight: 38)
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(LiveProcessProbe.isCompiledIn ? mint : Color(white: 0.55))
-                                .foregroundStyle(.white)
-                                .disabled(!LiveProcessProbe.isCompiledIn || controller.isBuilding)
-                                .accessibilityIdentifier("simulator-compile-and-run-native")
-
-                                if !LiveProcessProbe.isCompiledIn {
-                                    Text("当前为默认构建，需使用 -LiveProcess 侧载构建以启用容器内原生运行。")
-                                        .font(.caption2)
-                                        .foregroundStyle(muted)
-                                } else if let preflight = controller.liveProcessPreflight, !preflight.allPassed {
-                                    SettingsNotice(tone: .warning, text: "前置项未就绪：\(preflight.summary)")
-                                }
-
-                                HStack(spacing: 8) {
-                                    if entry.supportsInteractivePreview {
-                                        Button {
-                                            controller.runPreview()
-                                        } label: {
-                                            Label("运行交互预览", systemImage: "play.fill")
-                                                .font(.subheadline.weight(.medium))
-                                                .frame(maxWidth: .infinity, minHeight: 34)
-                                        }
-                                        .buttonStyle(.bordered)
-                                        .tint(Color(white: 0.09))
-                                        .disabled(controller.isBuilding)
-                                    }
-                                    Button {
-                                        controller.runNativeOperation(.typecheck)
-                                    } label: {
-                                        Label("原生检查", systemImage: "checkmark.shield")
-                                            .font(.subheadline.weight(.medium))
-                                            .frame(maxWidth: .infinity, minHeight: 34)
-                                    }
-                                    .buttonStyle(.bordered)
-                                    .disabled(controller.isBuilding)
-                                }
-                            }
-                            .padding(12)
-                            .background(surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        } else {
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(controller.scanning ? "正在扫描当前工作区…" : "未发现 SwiftUI / UIKit 入口")
-                                    .font(.subheadline.weight(.semibold))
-                                Text("在当前项目或工作树中添加包含 SwiftUI App/View 或 UIKit UIViewController 的 Swift 文件后，点右上角刷新即可选择并运行。")
-                                    .font(.caption)
-                                    .foregroundStyle(muted)
-                            }
-                            .padding(12)
-                            .background(surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                        }
-
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("能力区分说明")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(muted)
-                            if LiveProcessProbe.isCompiledIn {
-                                Text("• 编译并原生运行：源码编译链接 → 未签名 IPA 打包 → 隔离 Dylib 化与本机 Keychain 递归重签 → 拉起 LiveProcess.appex 并直接在分屏渲染原生界面。")
-                            }
-                            Text("• 交互预览：使用公开 SwiftUI / UIKit 接口在 Sauger 内直接运行受支持的用户项目界面，支持修改后一键重跑。")
-                            Text("• 原生检查与导出：调用内置 CoreCompiler / MDK 与 iPhoneOS 26.5 SDK 进行真实 arm64 类型检查、链接及未签名/已签名 IPA 导出。")
-                            if !LiveProcessProbe.isCompiledIn {
-                                Text("• 平台边界：当前默认包受 iOS 代码签名与沙盒保护限制，不能在应用内直接启动任意新编译的原生 Mach-O 二进制。")
-                            }
-                        }
-                        .font(.caption)
-                        .foregroundStyle(muted)
-                        .padding(12)
-                        .background(Color(white: 0.975), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    }
-                    .padding(14)
-                }
+            Section {
+                Button("项目 IPA 副本") { controller.detail = .library }.accessibilityIdentifier("runtime-library")
+                Button("签名与导出") { controller.detail = .signing }.accessibilityIdentifier("runtime-signing")
+                Button("运行日志") { controller.detail = .logs }
+                Button("环境诊断") { controller.detail = .environment }
+                Button("关闭分屏", role: .destructive) { app.closeSplitSimulator() }
+                    .disabled(controller.isBuilding)
+                    .accessibilityIdentifier("runtime-close")
             }
         }
     }
-
-    private var nativeLaunchProgressView: some View {
-        let step = controller.nativeRunProgress
-        let steps: [(Int, String, String)] = [
-            (1, "源码编译打包", "编译链接并打包未签名 IPA"),
-            (2, "Dylib 化与本机重签", "解包到独立容器、Mach-O 补丁与 Keychain 递归验签"),
-            (3, "拉起 LiveProcess", "签发只读 Bundle / 读写 Data 沙盒令牌并启动扩展"),
-            (4, "激活原生画面", "注册 FBProcess 并挂载原生 FBScene")
-        ]
-        return ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack {
-                    ProgressView().controlSize(.regular).tint(mint)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: controller.guestStage.displayTitle)
-                            .font(.subheadline.weight(.semibold))
-                        Text("步骤 \(max(1, step)) / 4 · 可随时点击停止取消")
-                            .font(.caption)
-                            .foregroundStyle(muted)
-                    }
-                    Spacer()
-                    Button("停止", role: .destructive) {
-                        controller.stopNativeAppAction()
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    ForEach(steps, id: \.0) { idx, title, detail in
-                        let done = step > idx
-                        let current = step == idx
-                        HStack(alignment: .top, spacing: 10) {
-                            ZStack {
-                                Circle()
-                                    .fill(done ? mint : (current ? Color.orange : Color(white: 0.88)))
-                                    .frame(width: 22, height: 22)
-                                if done {
-                                    Image(systemName: "checkmark")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(.white)
-                                } else {
-                                    Text("\(idx)")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(current ? .white : muted)
-                                }
-                            }
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(title)
-                                    .font(.subheadline.weight(current ? .semibold : .medium))
-                                    .foregroundStyle(done || current ? Color.primary : muted)
-                                Text(detail)
-                                    .font(.caption2)
-                                    .foregroundStyle(muted)
-                            }
-                        }
-                    }
-                }
-                .padding(12)
-                .background(surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                if !controller.guestLogs.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("实时流水线输出")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(muted)
-                        Text(verbatim: String(controller.guestLogs.suffix(3000)))
-                            .font(.system(size: 11.5, design: .monospaced))
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(10)
-                            .background(surface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    }
-                }
-            }
-            .padding(14)
-        }
-        .accessibilityIdentifier("simulator-native-progress")
-    }
-
-    private func viewportSize(available: CGSize) -> CGSize {
-        let padW = max(120, available.width - (controller.viewportPreset == .fit ? 0 : 20))
-        let padH = max(120, available.height - (controller.viewportPreset == .fit ? 0 : 20))
-        switch controller.viewportPreset {
-        case .fit:
-            return CGSize(width: available.width, height: available.height)
-        case .phone:
-            let baseW: CGFloat = controller.landscapeViewport ? 844 : 390
-            let baseH: CGFloat = controller.landscapeViewport ? 390 : 844
-            return CGSize(width: min(padW, baseW), height: min(padH, baseH))
-        case .pad:
-            let baseW: CGFloat = controller.landscapeViewport ? 1024 : 768
-            let baseH: CGFloat = controller.landscapeViewport ? 768 : 1024
-            return CGSize(width: min(padW, baseW), height: min(padH, baseH))
-        }
-    }
-
-    // MARK: - Tab 2: Diagnostics & Runtime Logs
 
     private var logsTab: some View {
         VStack(spacing: 0) {
@@ -1838,32 +1478,10 @@ struct SplitSimulatorPane: View {
                                 .frame(maxWidth: .infinity)
                                 .disabled(controller.isBuilding || controller.selectedEntry == nil)
                         }
-                        HStack(spacing: 8) {
-                            Button("手动未签名 IPA") { controller.runNativeOperation(.package) }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
-                                .frame(maxWidth: .infinity)
-                                .disabled(controller.isBuilding || controller.selectedEntry == nil)
-                                .accessibilityIdentifier("simulator-export-unsigned-ipa")
-                            Button("本机签名导出 IPA") { controller.runNativeOperation(.packageSigned) }
-                                .buttonStyle(.borderedProminent)
-                                .tint(Color(white: 0.09))
-                                .foregroundStyle(.white)
-                                .controlSize(.small)
-                                .frame(maxWidth: .infinity)
-                                .disabled(controller.isBuilding || controller.selectedEntry == nil || !controller.signingPreflight.allRequirementsMet)
-                                .accessibilityIdentifier("simulator-export-signed-ipa")
-                        }
                     }
                 }
                 .padding(12)
                 .background(surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                // Card 3: Per-Project Auto-Signing & Provisioning Profile Preflight
-                projectAutoSigningCard
-
-                // Card 4: Pure On-Device Native Pipeline & Verified iOS Platform Blockers
-                localNativePipelineCard
 
                 // Card 5: Platform Boundary & Nyxian Comparison
                 capabilityCard(
@@ -1970,6 +1588,17 @@ struct SplitSimulatorPane: View {
             LabeledContent("本地 P12 证书", value: cap.signingStatus.badgeTitle)
                 .font(.caption)
 
+            let missingID: String? = controller.signingConfig.selectedProfileID.flatMap { id in
+                controller.availableProfiles.contains { $0.id == id } ? nil : id
+            }
+            if missingID != nil {
+                HStack {
+                    Text("原选描述文件已不存在")
+                    Button("恢复自动匹配") {
+                        controller.updateSigningConfig { $0.selectProfile(nil) }
+                    }
+                }.font(.caption)
+            }
             if controller.availableProfiles.isEmpty {
                 Text("尚未导入 .mobileprovision 描述文件，请前往「设置 → 开发工具链」导入。")
                     .font(.caption)
@@ -1978,10 +1607,11 @@ struct SplitSimulatorPane: View {
                 Picker("描述文件", selection: Binding(
                     get: { controller.signingConfig.selectedProfileID ?? "" },
                     set: { id in
-                        controller.updateSigningConfig { $0.selectedProfileID = id.isEmpty ? nil : id }
+                        controller.updateSigningConfig { $0.selectProfile(id.isEmpty ? nil : id) }
                     }
                 )) {
-                    Text("未选择").tag("")
+                    Text("自动匹配唯一有效描述文件").tag("")
+                    if let missingID { Text("原选描述文件已不存在").tag(missingID) }
                     ForEach(controller.availableProfiles) { profile in
                         Text("\(profile.name) · \(profile.primaryTeamID ?? "")").tag(profile.id)
                     }
@@ -1991,7 +1621,7 @@ struct SplitSimulatorPane: View {
 
             TextField("Bundle ID（留空使用 Info.plist：\(preflight.effectiveBundleID)）", text: Binding(
                 get: { controller.signingConfig.bundleIdentifierOverride ?? "" },
-                set: { value in controller.updateSigningConfig { $0.bundleIdentifierOverride = value } }
+                set: { value in controller.updateSigningConfig { $0.setManualBundleID(value) } }
             ))
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
@@ -2000,6 +1630,13 @@ struct SplitSimulatorPane: View {
             .frame(height: 32)
             .background(Color.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
+            HStack {
+                Text("签名使用 " + preflight.effectiveBundleID).textSelection(.enabled)
+                Spacer()
+                Button("恢复自动填写") {
+                    controller.updateSigningConfig { $0.bundleIdentifierOverride = nil; $0.useProjectBundleID = nil }
+                }
+            }.font(.caption)
             TextField("可选目标真机 UDID（校对描述文件设备列表）", text: Binding(
                 get: { controller.signingConfig.targetDeviceUDID ?? "" },
                 set: { value in controller.updateSigningConfig { $0.targetDeviceUDID = value } }
@@ -2011,7 +1648,8 @@ struct SplitSimulatorPane: View {
             .frame(height: 32)
             .background(Color.white, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
-            VStack(alignment: .leading, spacing: 4) {
+            Text(preflight.summary).font(.caption).textSelection(.enabled)
+            DisclosureGroup("核验详情") {
                 ForEach(preflight.checks) { check in
                     HStack(alignment: .top, spacing: 6) {
                         Image(systemName: check.passed ? "checkmark.circle.fill" : (check.severity == .error ? "xmark.circle.fill" : "exclamationmark.triangle.fill"))
@@ -2048,6 +1686,7 @@ struct SplitSimulatorPane: View {
         .background(surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
+    #if !SAUGER_LIVE_PROCESS
     private var localNativePipelineCard: some View {
         let active = controller.activeLocalRun
         let badgeText = active?.stage.displayTitle ?? "纯本机受平台限制"
@@ -2140,6 +1779,7 @@ struct SplitSimulatorPane: View {
         .padding(12)
         .background(surface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
+    #endif
 
     private func capabilityCard(title: String, badge: String, tone: SettingsBadgeTone, body: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -2159,21 +1799,26 @@ struct SplitSimulatorPane: View {
     }
 }
 
-private struct CompactOptionalLabelStyle: LabelStyle {
-    let hideTitle: Bool
-    func makeBody(configuration: Configuration) -> some View {
-        HStack(spacing: 4) {
-            configuration.icon
-            if !hideTitle { configuration.title }
+private struct ProjectPreviewHost: UIViewControllerRepresentable {
+    @ObservedObject var controller: SplitSimulatorController
+
+    @ViewBuilder private var project: some View {
+        switch controller.renderedSnapshot {
+        case .swiftUI(let root, _): SimulatorSwiftUICanvas(node: root, controller: controller)
+        case .uikit(let scene): SimulatorUIKitCanvas(scene: scene, controller: controller)
+        case nil: Color.clear
         }
     }
-}
 
-private struct SimulatorPaneWidthKey: PreferenceKey {
-    static var defaultValue: CGFloat = 0
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        let next = nextValue()
-        if next > 0 { value = next }
+    func makeUIViewController(context: Context) -> UIHostingController<AnyView> {
+        let vc = UIHostingController(rootView: AnyView(project))
+        vc.safeAreaRegions = []
+        controller.previewView = vc.view
+        return vc
+    }
+    func updateUIViewController(_ vc: UIHostingController<AnyView>, context: Context) {
+        controller.previewView = vc.view
+        vc.rootView = AnyView(project)
     }
 }
 
@@ -2891,6 +2536,7 @@ private struct SimulatorUIKitCanvas: UIViewControllerRepresentable {
 
 private struct GuestSceneHostRepresentable: UIViewControllerRepresentable {
     let sessionID: String
+    let device: SimulatorDevice
 
     final class ContainerViewController: UIViewController {
         private var currentSessionID: String = ""
@@ -2902,23 +2548,31 @@ private struct GuestSceneHostRepresentable: UIViewControllerRepresentable {
             view.clipsToBounds = true
         }
 
+        var insets: UIEdgeInsets = .zero
+        func detach() {
+            guard let child = hostedChild, child.parent === self else { return }
+            child.willMove(toParent: nil)
+            child.view.removeFromSuperview()
+            child.removeFromParent()
+            hostedChild = nil
+        }
+
         func attach(sessionID: String) {
-            guard currentSessionID != sessionID || hostedChild == nil else {
+            guard currentSessionID != sessionID || hostedChild?.parent !== self else {
+                hostedChild?.additionalSafeAreaInsets = insets
                 hostedChild?.view.setNeedsLayout()
                 return
             }
-            if let existing = hostedChild {
-                existing.willMove(toParent: nil)
-                existing.view.removeFromSuperview()
-                existing.removeFromParent()
-                hostedChild = nil
-            }
+            detach()
             currentSessionID = sessionID
             guard let ptr = LiveProcessBridgeBackend.copySceneViewControllerOpaque(sessionID: sessionID) else {
                 return
             }
             let child = Unmanaged<UIViewController>.fromOpaque(ptr).takeRetainedValue()
+            if let previous = child.parent as? ContainerViewController { previous.detach() }
+            guard child.parent == nil else { return }
             addChild(child)
+            child.additionalSafeAreaInsets = insets
             child.view.translatesAutoresizingMaskIntoConstraints = false
             child.view.clipsToBounds = true
             view.addSubview(child.view)
@@ -2941,11 +2595,20 @@ private struct GuestSceneHostRepresentable: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> ContainerViewController {
         let vc = ContainerViewController()
         vc.loadViewIfNeeded()
+        vc.insets = safeInsets
         vc.attach(sessionID: sessionID)
         return vc
     }
 
     func updateUIViewController(_ uiViewController: ContainerViewController, context: Context) {
+        uiViewController.insets = safeInsets
         uiViewController.attach(sessionID: sessionID)
+    }
+
+    private var safeInsets: UIEdgeInsets {
+        UIEdgeInsets(top: device.top, left: device.side, bottom: device.bottom, right: device.side)
+    }
+    static func dismantleUIViewController(_ vc: ContainerViewController, coordinator: ()) {
+        vc.detach()
     }
 }

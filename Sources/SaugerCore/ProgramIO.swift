@@ -152,7 +152,10 @@ extension ProgramRequest {
 
     func execute(io: ProgramIO?, workspace: Workspace, folder: String) async throws -> CommandOutput {
         let request = try await authorized(for:io,workspace:workspace,folder:folder)
-        let response = try await request.perform(io:io)
+        let response = try await request.perform(
+            io: io,
+            projectKey: ComponentCore.projectKey(for: workspace)
+        )
         var output = await io?.finish(response.Output) ?? response.Output
         try Task.checkCancellation()
         if response.Code == 0, let changes = response.Changes, !changes.isEmpty {

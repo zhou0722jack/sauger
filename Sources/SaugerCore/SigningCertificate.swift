@@ -524,6 +524,42 @@ enum CMSVerificationAlgorithm: String, Codable, Equatable, Sendable {
     case rsaSHA1 = "rsa_sha1"
 }
 
+/// https://www.apple.com/certificateauthority/AppleWWDRCAG3.cer
+/// Public intermediate for offline development signing. Never a trust anchor.
+enum AppleSigningIntermediates {
+    static let g3SHA256 = "dcf21878c77f4198e4b4614f03d696d89c66c66008d4244e1b99161aac91601f"
+    static let g3 = Data(base64Encoded: """
+        MIIEUTCCAzmgAwIBAgIQfK9pCiW3Of57m0R6wXjF7jANBgkqhkiG9w0BAQsFADBiMQswCQYDVQQG
+        EwJVUzETMBEGA1UEChMKQXBwbGUgSW5jLjEmMCQGA1UECxMdQXBwbGUgQ2VydGlmaWNhdGlvbiBB
+        dXRob3JpdHkxFjAUBgNVBAMTDUFwcGxlIFJvb3QgQ0EwHhcNMjAwMjE5MTgxMzQ3WhcNMzAwMjIw
+        MDAwMDAwWjB1MUQwQgYDVQQDDDtBcHBsZSBXb3JsZHdpZGUgRGV2ZWxvcGVyIFJlbGF0aW9ucyBD
+        ZXJ0aWZpY2F0aW9uIEF1dGhvcml0eTELMAkGA1UECwwCRzMxEzARBgNVBAoMCkFwcGxlIEluYy4x
+        CzAJBgNVBAYTAlVTMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA2PWJ/KhZC4fHTJEu
+        LVaQ03gdpDDppUjvC0O/LYT7JF1FG+XrWTYSXFRknmxiLbTGl8rMPPbWBpH85QKmHGq0edVny6zp
+        PwcR4YS8Rx1mjjmi6LRJ7TrS4RBgeo6TjMrA2gzAg9Dj+ZHWp4zIwXPirkbRYp2SqJBgN31ols2N
+        4Pyb+ni743uvLRfdW/6AWSN1F7gSwe0b5TTO/iK1nkmw5VW/j4SiPKi6xYaVFuQAyZ8D0MyzOhZ7
+        1gVcnetHrg21LYwOaU1A0EtMOwSejSGxrC5DVDDOwYqGlJhL32oNP/77HK6XF8J4CjDgXx9UO0m3
+        JQAaN4LSVpelUkl8YDib7wIDAQABo4HvMIHsMBIGA1UdEwEB/wQIMAYBAf8CAQAwHwYDVR0jBBgw
+        FoAUK9BpR5R2Cf70a40uQKb3R01/CF4wRAYIKwYBBQUHAQEEODA2MDQGCCsGAQUFBzABhihodHRw
+        Oi8vb2NzcC5hcHBsZS5jb20vb2NzcDAzLWFwcGxlcm9vdGNhMC4GA1UdHwQnMCUwI6AhoB+GHWh0
+        dHA6Ly9jcmwuYXBwbGUuY29tL3Jvb3QuY3JsMB0GA1UdDgQWBBQJ/sAVkPmvZAqSErkmKGMMl+yn
+        sjAOBgNVHQ8BAf8EBAMCAQYwEAYKKoZIhvdjZAYCAQQCBQAwDQYJKoZIhvcNAQELBQADggEBAK1l
+        E+j24IF3RAJHQr5fpTkg6mKp/cWQyXMT1Z6b0KoPjY3L7QHPbChAW8dVJEH4/M/BtSPp3Ozxb8qA
+        HXfCxGFJJWevD8o5Ja3T43rMMygNDi6hV0Bz+uZcrgZRKe3jhQxPYdwyFot30ETKXXIDMUacrptA
+        Gvr04NM++i+MZp+XxFRZ79JI9AeZSWBZGcfdlNHAwWx/eCHvDOs7bJmCS1JgOLU5gm3sUjFTvg+R
+        TElJdI+mUcuER04ddSduvfnSXPN/wmwLCTbiZOTCNwMUGdXqapSqqdv+9poIZ4vvK7iqF0mDr8/L
+        vOnP6pVxsLRFoszlh6oKw0E6eVzaUDSdlTs=
+        """, options: .ignoreUnknownCharacters)
+
+    static func cmsChain(leaf: Data, trustedPath: [Data]) throws -> [Data] {
+        guard trustedPath.first == leaf, trustedPath.count >= 2,
+              Set(trustedPath).count == trustedPath.count else {
+            throw Failure("SecTrust 未返回从当前签名身份到可信根的完整路径。")
+        }
+        return Array(trustedPath.dropLast())
+    }
+}
+
 /// Public, non-secret Keychain identity metadata prepared for Apple Mach-O bundle signing.
 /// Never carries raw private key material or passphrases.
 struct KeychainSigningContext: Sendable {
@@ -710,7 +746,31 @@ final class AppleSecuritySigningBackend: SigningIdentityBackend, @unchecked Send
             kSecImportExportPassphrase as String: password
         ]
         var rawItems: CFArray?
-        let status = SecPKCS12Import(data as CFData, options as CFDictionary, &rawItems)
+        var status = SecPKCS12Import(data as CFData, options as CFDictionary, &rawItems)
+        if status == errSecDecode || status == errSecInvalidData {
+            // Apple iOS SecPKCS12Import returns errSecDecode (-26275) on OpenSSL 3.x default
+            // PKCS#12 archives (PBES2 + PBKDF2-HMAC-SHA256 + AES-256-CBC + SHA-256 MAC).
+            // Transcode purely in memory to RFC 7292 legacy 3DES-CBC + SHA-1 MAC and retry.
+            var ephemeralPassBytes = PKCS12CompatTranscoder.generateEphemeralPassphraseBytes()
+            defer { PKCS12CompatTranscoder.zeroize(&ephemeralPassBytes) }
+            let ephemeralPassword = String(decoding: ephemeralPassBytes, as: UTF8.self)
+            var transcoded: Data
+            do {
+                transcoded = try PKCS12CompatTranscoder.transcodeToAppleCompatiblePKCS12(
+                    data: data,
+                    password: password,
+                    outputPassword: ephemeralPassword
+                )
+            } catch let transcodeError as PKCS12TranscodeError {
+                throw Failure(transcodeError.localizedDescription)
+            }
+            defer { PKCS12CompatTranscoder.zeroize(&transcoded) }
+            let retryOptions: [String: Any] = [
+                kSecImportExportPassphrase as String: ephemeralPassword
+            ]
+            rawItems = nil
+            status = SecPKCS12Import(transcoded as CFData, retryOptions as CFDictionary, &rawItems)
+        }
         if status == errSecAuthFailed {
             throw Failure("P12 密码错误，请核对后重试。")
         }
@@ -914,28 +974,29 @@ final class AppleSecuritySigningBackend: SigningIdentityBackend, @unchecked Send
         let leafDER = SecCertificateCopyData(cert) as Data
         let algorithm = try resolveSigningAlgorithm(for: privateKey)
 
-        // Assemble public certificate chain (leaf + imported public intermediates + SecTrust intermediates, never private keys).
-        var chain = [leafDER]
-        for extra in loadPublicChain() where extra != leafDER && !chain.contains(extra) {
-            chain.append(extra)
+        // An imported bag can include unrelated identities or a root. Include
+        // only the actual path selected by system trust in the CMS.
+        let cached = loadPublicChain()
+        var candidates = [leafDER]
+        for extra in cached + [AppleSigningIntermediates.g3].compactMap({ $0 })
+            where !candidates.contains(extra) { candidates.append(extra) }
+        let certs = candidates.compactMap { SecCertificateCreateWithData(nil, $0 as CFData) }
+        var reference: SecTrust?
+        let status = SecTrustCreateWithCertificates(certs as CFArray, SecPolicyCreateBasicX509(), &reference)
+        guard status == errSecSuccess, let trust = reference else {
+            throw Failure("签名链预检 · SecTrust 初始化失败 OSStatus=\(status)")
         }
-        var secCerts = chain.compactMap { SecCertificateCreateWithData(nil, $0 as CFData) }
-        if !secCerts.isEmpty {
-            var trustRef: SecTrust?
-            if SecTrustCreateWithCertificates(secCerts as CFArray, SecPolicyCreateBasicX509(), &trustRef) == errSecSuccess,
-               let trust = trustRef {
-                _ = SecTrustEvaluateWithError(trust, nil)
-                if let resolved = SecTrustCopyCertificateChain(trust) as? [SecCertificate] {
-                    // Include intermediates (drop leaf duplicate and self-signed root per Apple CMS convention).
-                    for (idx, item) in resolved.enumerated() where idx > 0 {
-                        let der = SecCertificateCopyData(item) as Data
-                        if idx == resolved.count - 1 && resolved.count >= 3 { continue }
-                        if !chain.contains(der) { chain.append(der) }
-                    }
-                }
-            }
+        SecTrustSetNetworkFetchAllowed(trust, true)
+        var error: CFError?
+        guard SecTrustEvaluateWithError(trust, &error),
+              let resolved = SecTrustCopyCertificateChain(trust) as? [SecCertificate] else {
+            let depth = (SecTrustCopyCertificateChain(trust) as? [SecCertificate])?.count ?? 0
+            throw Failure("签名链预检 · SecTrust=\(error.map { CFErrorGetCode($0) } ?? 0)，链长 \(depth)，已尝试导入链、WWDR G3 与系统补链。请检查证书有效期、撤销状态、设备时间及网络，或重新导入含对应 Apple 中间证书的 P12。")
         }
-        secCerts.removeAll()
+        let chain = try AppleSigningIntermediates.cmsChain(
+            leaf: leafDER, trustedPath: resolved.map { SecCertificateCopyData($0) as Data })
+        let intermediates = Array(chain.dropFirst())
+        if cached != intermediates { savePublicChain(intermediates) }
 
         return KeychainSigningContext(
             record: record,
@@ -1011,7 +1072,7 @@ final class AppleSecuritySigningBackend: SigningIdentityBackend, @unchecked Send
 
     func evaluateCertificateChainTrust(certificatesDER: [Data], now: Date) -> (evaluated: Bool, trusted: Bool, detail: String) {
         let secCerts = certificatesDER.compactMap { SecCertificateCreateWithData(nil, $0 as CFData) }
-        guard !secCerts.isEmpty else {
+        guard !secCerts.isEmpty, secCerts.count == certificatesDER.count else {
             return (true, false, "缺少可评估的 X.509 证书链。")
         }
         var trustRef: SecTrust?
@@ -1026,7 +1087,7 @@ final class AppleSecuritySigningBackend: SigningIdentityBackend, @unchecked Send
             return (true, true, "系统 SecTrust 证书链验证通过（信任锚有效）。")
         }
         let msg = (cfError as Error?)?.localizedDescription ?? "证书链未到达系统受信根证书"
-        return (true, false, "系统 SecTrust 信任评估未通过：\(msg)")
+        return (true, false, "系统 SecTrust 信任评估未通过（码 \(cfError.map { CFErrorGetCode($0) } ?? 0)，CMS 证书 \(certificatesDER.count)）：\(msg)")
     }
 
     private func copyVerifiedIdentity(
@@ -1393,6 +1454,23 @@ final class SigningCertificateManager: @unchecked Sendable {
         func evaluateCertificateChainTrust(_ certs: [Data], now: Date) -> (evaluated: Bool, trusted: Bool, detail: String) {
             trustFn(certs, now)
         }
+    }
+
+    func signingTrustCheck(status: SigningCertificateStatus, now: Date = Date()) -> SigningPreflightCheck? {
+        guard case .importedReady = status else { return nil }
+        #if canImport(Security) && (os(iOS) || os(macOS))
+        guard backend is AppleSecuritySigningBackend else { return nil }
+        do {
+            let session = try openActiveSigningSession(now: now)
+            return SigningPreflightCheck(id: "signing_trust", title: "开发者证书链", passed: true,
+                severity: .ok, detail: "SecTrust 通过，CMS 证书 \(session.context.certificateChainDER.count) 张（不含根）。")
+        } catch {
+            return SigningPreflightCheck(id: "signing_trust", title: "开发者证书链", passed: false,
+                severity: .error, detail: error.localizedDescription)
+        }
+        #else
+        return nil
+        #endif
     }
 
     func openActiveSigningSession(now: Date = Date()) throws -> ActiveSigningSession {

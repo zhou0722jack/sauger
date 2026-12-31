@@ -189,6 +189,89 @@ final class SubagentBindingAndAutoCommitTests: XCTestCase {
         return dir
     }
 
+    func testWorkerRouteAndFollowUpPreserveActualHistoryAcrossRestart() throws {
+        let dir = try makeTempDir("routing")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ProjectSubagentStore(directory: dir)
+        let endpoint = "https://relay.invalid/v1/responses"
+        let now = Date(timeIntervalSince1970: 9_000_000)
+        let longReply = String(repeating: "a", count: 4500)
+        for origin in ["first", "second"] {
+            let record = try store.begin(id: "same", originConversationID: origin, project: "wt",
+                endpoint: endpoint, taskName: "check", model: "gpt", effort: nil, writable: false,
+                message: origin, rootFingerprint: "A")
+            XCTAssertThrowsError(try record.followUp("next"))
+            let history: [Object] = [
+                ["role":"user", "content":origin],
+                ["type":"function_call", "name":"read_file", "call_id":"c1", "arguments":"{}"],
+                ["type":"function_call_output", "call_id":"c1", "output":"read \(origin)"],
+                ["type":"reasoning", "encrypted_content":"opaque"],
+                ["role":"assistant", "content":longReply]
+            ]
+            try store.finish(id: record.id, originConversationID: origin, history: history, now: now)
+        }
+        let fresh = ProjectSubagentStore(directory: dir)
+        let groups = ConversationSubagentQuery.byConversationForProject(project: "wt", projectStore: fresh)
+        let item = try XCTUnwrap(groups["first"]?.first)
+        let route = try JSONDecoder().decode(SubagentRoute.self, from: JSONEncoder().encode(item.route))
+        XCTAssertNil(route.resolve(in: groups["second"] ?? []))
+        XCTAssertEqual(route.resolve(in: ConversationSubagentQuery.flatten(groups)), item)
+        XCTAssertTrue(route.permitsSend(origin: "first", botID: nil, project: "wt", endpoint: endpoint))
+        XCTAssertFalse(route.permitsSend(origin: "first", botID: "bot", project: "wt", endpoint: endpoint))
+        XCTAssertFalse(route.permitsSend(origin: "first", botID: nil, project: "main", endpoint: endpoint))
+        XCTAssertFalse(route.permitsSend(origin: "first", botID: nil, project: "wt", endpoint: "new"))
+        XCTAssertEqual(try item.chatEntries().map(\.text), ["first", "read first", longReply])
+        guard case .project(let record) = item.source else { return XCTFail() }
+        let next = try record.followUp("next")
+        XCTAssertEqual(next.history[3]["encrypted_content"] as? String, "opaque")
+        XCTAssertFalse(next.writable)
+        XCTAssertFalse(next.inheritContext)
+        XCTAssertThrowsError(try fresh.begin(id: record.id, originConversationID: "first", project: "wt",
+            endpoint: endpoint, taskName: "check", model: "gpt", effort: nil, writable: false,
+            message: "next", rootFingerprint: "B", expected: record))
+        let running = try fresh.begin(id: record.id, originConversationID: "first", project: "wt",
+            endpoint: endpoint, taskName: "check", model: "gpt", effort: nil, writable: false,
+            message: "next", rootFingerprint: "A", expected: record)
+        XCTAssertNil(ConversationSubagent(source: .project(running)).turnEndedAt)
+        XCTAssertEqual(item.turnEndedAt, now)
+    }
+
+    func testOnlyRealTurnEndsHaveMinuteLabels() throws {
+        let now = Date()
+        XCTAssertNil(SidebarRelativeTime.sinceEnd(nil, now: now))
+        for age in [-10.0, 0, 59.99] {
+            XCTAssertNil(SidebarRelativeTime.sinceEnd(now.addingTimeInterval(-age), now: now))
+        }
+        for (age, label) in [(60.0,"1分钟"), (3599,"59分钟"), (3600,"1小时"), (86400,"1天")] {
+            XCTAssertEqual(SidebarRelativeTime.sinceEnd(now.addingTimeInterval(-age), now: now), label)
+        }
+    }
+
+    func testBotWorkerRouteAndTimestampSurviveLifecycleChanges() throws {
+        let dir = try makeTempDir("bot-route")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = BotStore(directory: dir)
+        let bot = BotIdentity(name: "A", avatar: "mascot:D1")
+        try store.upsert(bot)
+        let ledger = BotWorkers(botID: bot.id, project: "wt", endpoint: "https://relay.invalid/v1/responses", store: store)
+        let request = AgentPool.Request(id: "agent", taskName: "worker", message: "task",
+            model: "gpt", history: [], writable: false)
+        let record = try ledger.begin(request, model: "gpt", originConversationID: "home", rootFingerprint: "A")
+        try ledger.finish(record, history: makeSampleHistory(task: "task", reply: "reply"))
+        let settled = try XCTUnwrap(ledger.list().first)
+        let date = try XCTUnwrap(settled.completedAt)
+        let kept = try ledger.keepOpen(settled)
+        let item = ConversationSubagent(source: .bot(kept, botName: bot.name))
+        XCTAssertEqual(item.turnEndedAt, date)
+        XCTAssertEqual(try item.chatEntries().map(\.text), ["task","reply"])
+        let next = try kept.followUp(message: "again")
+        XCTAssertThrowsError(try ledger.begin(next, model: "gpt", originConversationID: "other", rootFingerprint: "A"))
+        XCTAssertThrowsError(try ledger.begin(next, model: "gpt", originConversationID: "home", rootFingerprint: "B"))
+        let running = try ledger.begin(next, model: "gpt", originConversationID: "home", rootFingerprint: "A")
+        XCTAssertNil(running.completedAt)
+        XCTAssertEqual(item.route.resolve(in: [.init(source: .bot(running, botName: bot.name))])?.status, .running)
+    }
+
     private func makeIsolatedGitRepo(at dir: URL) throws -> String {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let env = [

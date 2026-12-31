@@ -9,13 +9,30 @@ let muted = Color(white:0.435)
 
 @main
 struct SaugerApp: App {
-    init() { Toolchains.activate() }
+    init() {
+        Toolchains.activate()
+        Task.detached(priority: .utility) {
+            ComponentCore.shared.syncEngineAssets()
+        }
+    }
     @StateObject private var session = Session()
     @Environment(\.scenePhase) private var phase
+    private func resolveProjectSigning() {
+        guard let folder = session.folder else { return }
+        Task.detached(priority: .utility) {
+            guard let project = try? Workspace(folder) else { return }
+            _ = LocalAppRuntimeService().signingPreflight(workspace: project, folder: ".")
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
             WorkspaceLayout()
             .tint(Color(white:0.09)).preferredColorScheme(.light)
+            .onChange(of: session.folder, initial: true) { _, _ in resolveProjectSigning() }
+            .onReceive(NotificationCenter.default.publisher(for: .signingMaterialsChanged)) { _ in
+                if session.splitSimulator == nil { resolveProjectSigning() }
+            }
             .onChange(of:phase) { _, value in
                 if value == .active { session.refreshProjects() } else { session.flushDraft(); session.splitSession?.flushDraft() }
             }
@@ -264,6 +281,8 @@ struct SettingsPage: View {
     @State private var profiles = false
     @State private var usage = false
     @State private var toolchains = false
+    @State private var components = false
+    @State private var componentCounts = (active: 0, total: 0, needsAttention: 0)
     @State private var fetching = false
     @State private var lookupError = ""
     @State private var statusMessage = ""
@@ -279,6 +298,16 @@ struct SettingsPage: View {
     @State private var mcpCounts = (enabled: 0, total: 0)
 
     private var target: URL? { try? Connection.resolve(url, using: api) }
+
+    private var componentCenterValue: String {
+        if componentCounts.needsAttention > 0 {
+            return "\(componentCounts.needsAttention) 项待处理"
+        }
+        if componentCounts.total > 0 {
+            return "\(componentCounts.active)/\(componentCounts.total) 激活"
+        }
+        return "导入 ZIP"
+    }
 
     private var overview: SettingsConnectionOverview {
         SettingsPresentation.connectionOverview(
@@ -330,6 +359,7 @@ struct SettingsPage: View {
         webProvider = WebTools.Provider.selected
         let servers = (try? MCPRegistry.list()) ?? []
         mcpCounts = (servers.filter(\.enabled).count, servers.count)
+        componentCounts = ComponentCore.shared.summaryCounts()
         refreshKeyState()
     }
 
@@ -453,6 +483,9 @@ struct SettingsPage: View {
             }
             .sheet(isPresented: $usage) { UsageView(session: app) }
             .sheet(isPresented: $toolchains) { ToolchainView() }
+            .sheet(isPresented: $components, onDismiss: refreshSummaries) {
+                ComponentCenterView()
+            }
             .sheet(isPresented: $showModels) {
                 ModelList(models: models, selected: model) { selected in
                     model = selected.id
@@ -751,6 +784,18 @@ struct SettingsPage: View {
                 )
             }
             .accessibilityIdentifier("usage-stats")
+
+            Button { components = true } label: {
+                SettingsNavRowContent(
+                    icon: "puzzlepiece.extension",
+                    title: "组件中心",
+                    subtitle: "按需导入 Skill、MCP、运行时、工具链与 Bot 组件包",
+                    value: componentCenterValue,
+                    accentValue: componentCounts.active > 0 || componentCounts.needsAttention > 0,
+                    showsChevron: true
+                )
+            }
+            .accessibilityIdentifier("manage-components")
 
             Button { toolchains = true } label: {
                 SettingsNavRowContent(

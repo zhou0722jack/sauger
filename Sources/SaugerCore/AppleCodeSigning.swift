@@ -2008,6 +2008,83 @@ enum AppleCodeSignatureVerifier {
         }
     }
 
+    struct StandaloneDylibVerification: Equatable, Sendable {
+        let verified: Bool
+        let identifier: String
+        let teamID: String
+        let cdHashSHA256: String
+        let keyAlgorithm: String
+        let codePagesVerified: Int
+        let error: String?
+    }
+
+    /// Independently verifies a single signed arm64 `MH_DYLIB` / `MH_BUNDLE` binary
+    /// (page hashes, Team ID, CodeRequirements, no ad-hoc flag, no app entitlements,
+    /// RFC 5652 CMS cryptographic signature, and platform SecTrust evaluation).
+    static func verifyStandaloneDylib(
+        _ machOData: Data,
+        expectedIdentifier: String,
+        expectedTeamID: String,
+        context: VerifierContext,
+        now: Date = Date()
+    ) -> StandaloneDylibVerification {
+        do {
+            let verified = try verifyMachOBinary(
+                machOData,
+                expectedIdentifier: expectedIdentifier,
+                expectedTeamID: expectedTeamID,
+                infoPlistData: nil,
+                codeResourcesData: nil,
+                expectMainExecutable: false,
+                profile: nil,
+                context: context
+            )
+            guard verified.entitlementsXML == nil && verified.entitlementsDER == nil else {
+                return StandaloneDylibVerification(
+                    verified: false,
+                    identifier: expectedIdentifier,
+                    teamID: expectedTeamID,
+                    cdHashSHA256: "",
+                    keyAlgorithm: verified.algorithm.rawValue,
+                    codePagesVerified: verified.codePagesVerified,
+                    error: "动态库不应包含应用 Entitlements。"
+                )
+            }
+            let trust = context.evaluateTrust(verified.certificatesDER, now)
+            if trust.evaluated && !trust.trusted {
+                return StandaloneDylibVerification(
+                    verified: false,
+                    identifier: expectedIdentifier,
+                    teamID: expectedTeamID,
+                    cdHashSHA256: "",
+                    keyAlgorithm: verified.algorithm.rawValue,
+                    codePagesVerified: verified.codePagesVerified,
+                    error: trust.detail
+                )
+            }
+            let cdHex = verified.cdHashSHA256.map { String(format: "%02x", $0) }.joined()
+            return StandaloneDylibVerification(
+                verified: true,
+                identifier: expectedIdentifier,
+                teamID: expectedTeamID,
+                cdHashSHA256: cdHex,
+                keyAlgorithm: verified.algorithm.rawValue,
+                codePagesVerified: verified.codePagesVerified,
+                error: nil
+            )
+        } catch {
+            return StandaloneDylibVerification(
+                verified: false,
+                identifier: expectedIdentifier,
+                teamID: expectedTeamID,
+                cdHashSHA256: "",
+                keyAlgorithm: "",
+                codePagesVerified: 0,
+                error: error.localizedDescription
+            )
+        }
+    }
+
     private struct VerifiedMachO {
         let cdHashSHA256: Data
         let codePagesVerified: Int
@@ -2857,15 +2934,16 @@ enum AppleGuestBundleResigner {
         var skippedItems = [String]()
 
         // 1. Recursively patch & re-sign nested .framework and .dylib components inside-out.
-        let nestedSealed = try resignNestedComponents(
-            in: appBundleURL,
-            teamID: certTeamID,
-            session: session,
-            signingTime: signingTime,
-            signedList: &signedNestedNames,
-            skippedList: &skippedItems
-        )
-
+        let nestedSealed = try IPAStage.run("嵌套重签") {
+            try resignNestedComponents(
+                in: appBundleURL,
+                teamID: certTeamID,
+                session: session,
+                signingTime: signingTime,
+                signedList: &signedNestedNames,
+                skippedList: &skippedItems
+            )
+        }
         // 2. Collect all regular resource files (excluding _CodeSignature/, Info.plist, main binary, Frameworks/, PlugIns/, Watch/).
         let resources = try collectRegularResourceFiles(
             in: appBundleURL,
@@ -2886,20 +2964,24 @@ enum AppleGuestBundleResigner {
 
         // 3. Patch main executable to MH_DYLIB and re-sign via Keychain (no app entitlements).
         let rawMainData = try Data(contentsOf: mainExecURL)
-        let (patchedMainData, patchReport) = try GuestMachOPatcher.patchExecutableToDylib(
-            rawMainData,
-            installName: "@rpath/\(execName)"
-        )
-        let signedMain = try AppleMachOCodeSigner.resignMachO(
-            patchedMainData,
-            identifier: bundleID,
-            teamID: certTeamID,
-            infoPlistData: infoData,
-            codeResourcesData: codeResourcesData,
-            entitlementsDict: nil,
-            session: session,
-            signingTime: signingTime
-        )
+        let (patchedMainData, patchReport) = try IPAStage.run("转换") {
+            try GuestMachOPatcher.patchExecutableToDylib(
+                rawMainData,
+                installName: "@rpath/\(execName)"
+            )
+        }
+        let signedMain = try IPAStage.run("重签") {
+            try AppleMachOCodeSigner.resignMachO(
+                patchedMainData,
+                identifier: bundleID,
+                teamID: certTeamID,
+                infoPlistData: infoData,
+                codeResourcesData: codeResourcesData,
+                entitlementsDict: nil,
+                session: session,
+                signingTime: signingTime
+            )
+        }
         try signedMain.signedData.write(to: mainExecURL, options: .atomic)
         #if !os(Windows)
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mainExecURL.path)

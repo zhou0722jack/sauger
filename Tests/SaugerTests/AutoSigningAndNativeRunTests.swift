@@ -240,6 +240,116 @@ final class AutoSigningAndNativeRunTests: XCTestCase {
         XCTAssertTrue(store.list().isEmpty)
     }
 
+    func testSigningSuggestionsRespectOriginTeamValidityAndOptIn() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let key = try makeTempDir("signing-resolution")
+        defer { try? FileManager.default.removeItem(at: key) }
+        let store = ProjectSigningStore(directory: key)
+        let cert = TestDERBuilder.makeCertificateDER(cn: "Apple Development: Alice (TEAM123456)", ou: "TEAM123456",
+            notBefore: now.addingTimeInterval(-60), notAfter: now.addingTimeInterval(3600))
+        let backend = InMemorySigningBackend()
+        backend.certDER = cert
+        let manager = SigningCertificateManager(backend: backend)
+        _ = try manager.importPKCS12(data: Data("stub".utf8), password: "test-pass", fileName: "alice.p12", now: now)
+        let status = manager.inspect(now: now)
+        func profile(_ pattern: String, team: String = "TEAM123456", expiry: TimeInterval = 60) throws -> ProvisioningProfileMetadata {
+            let data = try TestDERBuilder.makeCMSMobileProvision(uuid: UUID().uuidString, name: "Dev",
+                teamID: team, appID: team + "." + pattern, certDERs: [cert], devices: ["AAA"],
+                creationDate: now.addingTimeInterval(-120), expirationDate: now.addingTimeInterval(expiry))
+            return try ProvisioningProfileParser.parse(data, fileName: "dev.mobileprovision", importedAt: now)
+        }
+        let app = "app.aurora7963.honey1287"
+        let fixed = try profile(app)
+        let wildcard = try profile("com.example.*")
+        let invalid = try [profile(app, expiry: -10), profile(app, team: "BADTEAM123")]
+        let legacy = "com.example.saugercounter"
+        let plist = try PropertyListSerialization.data(fromPropertyList: ["CFBundleIdentifier": legacy], format: .xml, options: 0)
+        let file = key.appendingPathComponent("Info.plist")
+        try plist.write(to: file)
+        var cfg = store.resolved(projectKey: key.path, status: status, profiles: invalid + [fixed], now: now)
+        XCTAssertEqual(cfg.selectedProfileID, fixed.id)
+        XCTAssertEqual(cfg.bundleIdentifierOverride, app)
+        XCTAssertFalse(cfg.autoSignEnabled)
+        XCTAssertEqual(try Data(contentsOf: file), plist)
+        cfg = store.load(projectKey: key.path)
+        cfg.autoSignEnabled = true
+        let report = SigningPreflightValidator.validate(projectKey: key.path, config: cfg, detectedBundleID: legacy,
+            certificateStatus: status, profiles: [fixed], now: now)
+        XCTAssertTrue(report.allRequirementsMet, report.summary)
+        cfg.reconcile(status, profiles: [fixed, wildcard], now: now)
+        XCTAssertNil(cfg.selectedProfileID)
+        XCTAssertNil(cfg.bundleIdentifierOverride)
+        cfg.reconcile(status, profiles: [wildcard], now: now)
+        XCTAssertEqual(cfg.selectedProfileID, wildcard.id)
+        XCTAssertNil(cfg.bundleIdentifierOverride)
+        cfg.selectProfile(fixed.id)
+        cfg.reconcile(status, profiles: [fixed, wildcard], now: now)
+        XCTAssertEqual(cfg.bundleIdentifierOverride, app)
+        cfg.setManualBundleID(legacy)
+        cfg.reconcile(status, profiles: [fixed], now: now)
+        XCTAssertEqual(cfg.bundleIdentifierOverride, legacy)
+        cfg.setManualBundleID("")
+        try store.save(cfg)
+        XCTAssertNil(store.resolved(projectKey: key.path, status: status, profiles: [fixed], now: now).bundleIdentifierOverride)
+        cfg.reconcile(.notConfigured, profiles: [wildcard], now: now)
+        XCTAssertEqual(cfg.selectedProfileID, fixed.id)
+        XCTAssertTrue(cfg.autoSignEnabled)
+    }
+
+    func testProfileSelectionExplainsRejectionsAmbiguityAndManualRecovery() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let cert = TestDERBuilder.makeCertificateDER(cn: "Apple Development: Alice (TEAM123456)",
+            notBefore: now.addingTimeInterval(-120), notAfter: now.addingTimeInterval(3600))
+        let other = TestDERBuilder.makeCertificateDER(cn: "Apple Development: Bob (TEAM123456)",
+            notBefore: now.addingTimeInterval(-120), notAfter: now.addingTimeInterval(3600))
+        let backend = InMemorySigningBackend()
+        backend.certDER = cert
+        let manager = SigningCertificateManager(backend: backend)
+        _ = try manager.importPKCS12(data: Data("stub".utf8), password: "test-pass", fileName: "alice.p12", now: now)
+        let status = manager.inspect(now: now)
+        func profile(team: String = "TEAM123456", expired: Bool = false, wrongCert: Bool = false) throws -> ProvisioningProfileMetadata {
+            let data = try TestDERBuilder.makeCMSMobileProvision(uuid: UUID().uuidString, name: "Dev",
+                teamID: team, appID: team + ".com.example.demo", certDERs: [wrongCert ? other : cert], devices: ["AAA"],
+                creationDate: now.addingTimeInterval(-120), expirationDate: now.addingTimeInterval(expired ? -1 : 60))
+            return try ProvisioningProfileParser.parse(data, fileName: "dev.mobileprovision", importedAt: now)
+        }
+        var config = ProjectSigningConfig(projectKey: "demo", autoSignEnabled: true)
+        func detail(_ profiles: [ProvisioningProfileMetadata]) throws -> String {
+            let report = SigningPreflightValidator.validate(projectKey: "demo", config: config,
+                detectedBundleID: "com.example.demo", certificateStatus: status, profiles: profiles, now: now)
+            XCTAssertFalse(report.allRequirementsMet)
+            XCTAssertFalse(report.profileReady)
+            return try XCTUnwrap(report.checks.first { $0.id == "profile_validity" }?.detail)
+        }
+        XCTAssertTrue(try detail([]).contains("尚未导入"))
+        let rejected = try [profile(expired: true), profile(team: "BADTEAM123"), profile(wrongCert: true)]
+        let none = try detail(rejected)
+        for reason in ["无匹配", "已过期", "团队", "证书指纹"] { XCTAssertTrue(none.contains(reason), none) }
+        let first = try profile(), second = try profile()
+        let many = try detail(rejected + [first, second])
+        XCTAssertTrue(many.contains("2 个有效描述文件"))
+        XCTAssertTrue(many.contains("选择其中一个"))
+        config.selectProfile(first.id)
+        config.reconcile(status, profiles: [second], now: now)
+        XCTAssertEqual(config.selectedProfileID, first.id)
+        XCTAssertTrue(try detail([second]).contains("恢复自动匹配"))
+        XCTAssertTrue(try detail([]).contains("已不存在"))
+        config.selectProfile(nil)
+        config.reconcile(status, profiles: rejected + [second], now: now)
+        XCTAssertEqual(config.automaticProfileID, second.id)
+        XCTAssertTrue(config.autoSignEnabled)
+    }
+
+    func testWWDRAndTrustedCMSPath() throws {
+        let g3 = try XCTUnwrap(AppleSigningIntermediates.g3)
+        XCTAssertEqual(NativeZip.digest(g3), AppleSigningIntermediates.g3SHA256)
+        let leaf = Data([1]), root = Data([2])
+        XCTAssertEqual(try AppleSigningIntermediates.cmsChain(leaf: leaf, trustedPath: [leaf, g3, root]), [leaf, g3])
+        for path in [[leaf], [g3, root], [leaf, g3, g3]] {
+            XCTAssertThrowsError(try AppleSigningIntermediates.cmsChain(leaf: leaf, trustedPath: path))
+        }
+    }
+
     func testSigningPreflightValidatorChecksOptInCertProfileTeamBundleDeviceAndEntitlements() throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
         let certDER = TestDERBuilder.makeCertificateDER(
@@ -568,15 +678,43 @@ final class AutoSigningAndNativeRunTests: XCTestCase {
             XCTFail("Expected denied approval to block native_compile")
         } catch {}
 
-        // 5. native_run executes local preflight + compile, halts honestly at blocked_by_platform with run_id
+        // Disabled LiveProcess must distinguish an explicit request from auto fallback.
+        XCTAssertEqual(nativeRunMode["live_process_enabled"] as? Bool, false)
+        do {
+            _ = try await AppRuntimeTool.run(
+                ["action": "native_run", "path": ".", "stage": "live_process"],
+                workspace: ws, shellEnabled: true, approve: { _, detail in
+                    XCTAssertTrue(detail.contains("stage=live_process"))
+                    XCTAssertTrue(detail.contains("直接报错"))
+                    XCTAssertTrue(detail.contains("不安装到桌面"))
+                }, deps: deps)
+            XCTFail("An explicit LiveProcess request must not fall back to linking")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("未启用 SAUGER_LIVE_PROCESS"))
+        }
+        XCTAssertNil(registry.latestRecord(workspaceRoot: ws.root))
+
+        // 5. native_run defaults to auto and only links when signing is disabled.
         let runJSON = try await AppRuntimeTool.run(
-            ["action": "native_run", "path": ".", "stage": "link"],
+            ["action": "native_run", "path": "."],
             workspace: ws,
             shellEnabled: true,
-            approve: { _, _ in },
+            approve: { _, detail in
+                XCTAssertTrue(detail.contains("stage=auto"))
+                XCTAssertTrue(detail.contains("当前工作区源码"))
+                XCTAssertTrue(detail.contains("仅链接"))
+                XCTAssertTrue(detail.contains("签名打包并验签"))
+            },
             deps: deps
         )
         let runObj = try object(runJSON)
+        XCTAssertTrue((runObj["logs"] as? String)?.contains("action=link") == true)
+        XCTAssertEqual(runObj["installed"] as? Bool, false)
+        XCTAssertEqual(runObj["scene_activated"] as? Bool, false)
+        XCTAssertNil(runObj["guest_pid"])
+        let alternatives = try XCTUnwrap(runObj["available_local_alternatives"] as? [String])
+        XCTAssertTrue(alternatives.contains("preview_validate"))
+        XCTAssertTrue(Set(alternatives).isSubset(of: AppRuntimeTool.readOnlyActions.union(AppRuntimeTool.mutatingActions)))
         XCTAssertEqual(runObj["ok"] as? Bool, false)
         XCTAssertEqual(runObj["stage"] as? String, "blocked_by_platform")
         XCTAssertEqual(runObj["compiled"] as? Bool, true)

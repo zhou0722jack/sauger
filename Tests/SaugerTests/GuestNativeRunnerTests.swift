@@ -328,6 +328,8 @@ private final class MockGuestLaunchBackend: GuestLaunchBackend, @unchecked Senda
     var probeReport: LiveProcessProbeReport
     var nextResult: GuestLaunchResult
     var launchShouldThrow: Error?
+    var earlyExit = false
+    var windowSequence = [GuestWindowState]()
     private(set) var launchedRequests: [GuestLaunchRequest] = []
     private(set) var terminatedSessions: [String] = []
     private(set) var foregroundEvents: [(String, Bool)] = []
@@ -370,6 +372,10 @@ private final class MockGuestLaunchBackend: GuestLaunchBackend, @unchecked Senda
             return (err, res)
         }
         if let err = outcome.0 { throw err }
+        if earlyExit {
+            try Data("bootstrap failure password=removed\n".utf8).write(to: URL(fileURLWithPath: request.logFilePath))
+            simulateExit(sessionID: outcome.1.sessionID, code: 77, reason: "fixture exit")
+        }
         return outcome.1
     }
 
@@ -394,6 +400,8 @@ private final class MockGuestLaunchBackend: GuestLaunchBackend, @unchecked Senda
         lock.unlock()
     }
 
+    var window: GuestWindowState = .interactive
+    @MainActor func windowState(sessionID: String) -> GuestWindowState { windowSequence.isEmpty ? window : windowSequence.removeFirst() }
     func isRunning(sessionID: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -569,13 +577,35 @@ final class GuestNativeRunnerTests: XCTestCase {
         mockBackend.nextResult = GuestLaunchResult(
             ok: true, sessionID: "sess-loop-2", pid: 5151, sceneActivated: true, iosBranch: "ios27_plus", error: nil
         )
+        mockBackend.windowSequence = [.detached, .inactive, .blocked, .interactive]
         let relaunch = try await runner.launchContainer(outcome.container, in: workspace, now: now)
+        for state in [GuestWindowState.detached, .inactive, .blocked, .interactive] {
+            XCTAssertTrue(events.joinedLogs.contains(state.rawValue))
+        }
         XCTAssertEqual(relaunch.session.pid, 5151)
         XCTAssertNil(relaunch.prepared.patchReport, "Expected prepared container with matching Team ID to be reused")
         await runner.stopActiveSession()
         XCTAssertTrue(mockBackend.terminatedSessions.contains("sess-loop-2"))
         let stageAfterStop = await runner.stage
         XCTAssertEqual(stageAfterStop, .idle)
+        mockBackend.window = .blocked
+        do {
+            _ = try await runner.launchContainer(outcome.container, in: workspace, now: now)
+            XCTFail("live PID and active presenter without hit testing cannot launch")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains(GuestWindowState.blocked.rawValue))
+        }
+        mockBackend.earlyExit = true
+        do {
+            _ = try await runner.launchContainer(outcome.container, in: workspace, now: now)
+            XCTFail("early exit cannot report a launch")
+        } catch {
+            XCTAssertTrue(error.localizedDescription.contains("77"))
+            XCTAssertTrue(events.joinedLogs.contains("bootstrap failure"))
+            XCTAssertFalse(events.joinedLogs.contains("password=removed"))
+        }
+        let afterEarlyExit = await runner.activeSession
+        XCTAssertNil(afterEarlyExit)
     }
 
     // MARK: 2. Prerequisite & Failure Blocking (Never Falsely Report launched_native_binary = true)
@@ -831,6 +861,8 @@ final class GuestNativeRunnerTests: XCTestCase {
         XCTAssertEqual(runObj["launched_native_binary"] as? Bool, true)
         XCTAssertEqual(runObj["scene_activated"] as? Bool, true)
         XCTAssertEqual(runObj["guest_pid"] as? Int, 6001)
+        XCTAssertEqual(runObj["installed"] as? Bool, false)
+        XCTAssertEqual(runObj["guest_session_id"] as? String, "sess-ws-only")
         let runID = try XCTUnwrap(runObj["run_id"] as? String)
 
         // Verify the picker-imported external IPA was NEVER touched or prepared by app_runtime
@@ -864,5 +896,21 @@ final class GuestNativeRunnerTests: XCTestCase {
         XCTAssertEqual(stopObj["stage"] as? String, "stopped")
         XCTAssertEqual(stopObj["launched_native_binary"] as? Bool, false)
         XCTAssertTrue(mockBackend.terminatedSessions.contains("sess-ws-only"))
+
+        // Auto must use the enabled container too, never the disabled-build link fallback.
+        let autoJSON = try await AppRuntimeTool.run(
+            ["action": "native_run", "path": ".", "stage": "auto"],
+            workspace: workspace, shellEnabled: true, approve: { _, detail in
+                XCTAssertTrue(detail.contains("LiveProcess"))
+                XCTAssertTrue(detail.contains("重签"))
+            }, deps: deps, now: now)
+        let auto = try object(autoJSON)
+        XCTAssertEqual(auto["launched_native_binary"] as? Bool, true, autoJSON)
+        XCTAssertEqual(auto["scene_activated"] as? Bool, true)
+        XCTAssertEqual(auto["installed"] as? Bool, false)
+        XCTAssertEqual(mockBackend.launchedRequests.count, 2)
+        _ = try await AppRuntimeTool.run(
+            ["action": "run_stop", "run_id": try XCTUnwrap(auto["run_id"] as? String)],
+            workspace: workspace, shellEnabled: true, approve: { _, _ in }, deps: deps, now: now)
     }
 }

@@ -78,32 +78,60 @@ struct SkillsView: View {
                         .foregroundStyle(muted)
                 }
                 ForEach(catalog.entries) { skill in
-                    Button {
-                        edit(.skill(skill.id))
-                    } label: {
+                    if skill.source == .component {
                         HStack(spacing: 10) {
                             VStack(alignment: .leading, spacing: 3) {
-                                Text(verbatim: "$" + skill.id)
-                                    .font(.body.monospaced())
-                                    .foregroundStyle(.primary)
+                                HStack(spacing: 6) {
+                                    Text(verbatim: "$" + skill.id)
+                                        .font(.body.monospaced())
+                                        .foregroundStyle(.primary)
+                                    SettingsBadge(text: "组件", tone: .positive)
+                                }
                                 if !skill.summary.isEmpty {
                                     Text(verbatim: skill.summary)
                                         .font(.caption)
                                         .foregroundStyle(muted)
                                         .lineLimit(2)
                                 }
+                                Text("来自组件中心（只读挂载，可在组件中心启停或管理）")
+                                    .font(.caption2)
+                                    .foregroundStyle(muted)
                             }
                             Spacer(minLength: 8)
-                            Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(muted.opacity(0.65))
-                                .accessibilityHidden(true)
                         }
                         .padding(.vertical, 2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .contentShape(Rectangle())
+                        .accessibilityIdentifier("skill-" + skill.id)
+                    } else {
+                        Button {
+                            edit(.skill(skill.id))
+                        } label: {
+                            HStack(spacing: 10) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    HStack(spacing: 6) {
+                                        Text(verbatim: "$" + skill.id)
+                                            .font(.body.monospaced())
+                                            .foregroundStyle(.primary)
+                                        SettingsBadge(text: "项目", tone: .neutral)
+                                    }
+                                    if !skill.summary.isEmpty {
+                                        Text(verbatim: skill.summary)
+                                            .font(.caption)
+                                            .foregroundStyle(muted)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                Spacer(minLength: 8)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(muted.opacity(0.65))
+                                    .accessibilityHidden(true)
+                            }
+                            .padding(.vertical, 2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .accessibilityIdentifier("skill-" + skill.id)
                     }
-                    .accessibilityIdentifier("skill-" + skill.id)
                 }
                 if catalog.skipped > 0 {
                     SettingsNotice(

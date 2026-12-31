@@ -25,7 +25,7 @@ struct ProjectRunner: View {
     @State private var authorize = false
     @State private var pendingTests = false
     private var javascript: Bool { ["js","cjs","mjs"].contains((selected as NSString).pathExtension.lowercased()) }
-    private var useNode: Bool { javascript && native }
+    private var useNode: Bool { javascript && native && !ComponentCore.isLiteBuild }
     private var web: Bool { ["html","htm"].contains((selected as NSString).pathExtension.lowercased()) }
 
     var body: some View {
@@ -43,7 +43,13 @@ struct ProjectRunner: View {
                     if !web {
                         if javascript {
                             Toggle("原生 Node.js 18 · 仅可信项目",isOn:$native)
-                                .accessibilityIdentifier("runner-native-node").disabled(running != nil)
+                                .accessibilityIdentifier("runner-native-node")
+                                .disabled(running != nil || ComponentCore.isLiteBuild)
+                            if ComponentCore.isLiteBuild {
+                                Text("当前轻量化构建未内置 NodeMobile 运行时；请导入 QuickJS 运行时组件运行 node / js 命令，或使用全量版 Sauger。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         if !useNode {
                             Toggle("实时读写项目文件",isOn:$direct)

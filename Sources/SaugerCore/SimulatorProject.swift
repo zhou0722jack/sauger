@@ -1,5 +1,119 @@
 import Foundation
 
+/// Custom simulator viewport device preset loaded from an active `simulator` Workspace component's `devices.json`.
+struct SimulatorCustomDevicePreset: Identifiable, Equatable, Hashable, Sendable {
+    static let validDimensionRange: ClosedRange<Double> = 240...1600
+    static let validCornerRadiusRange: ClosedRange<Double> = 0...64
+    static let validScaleRange: ClosedRange<Double> = 1...4
+    static let maxDevicesPerComponent = 64
+
+    let id: String
+    let deviceID: String
+    let componentID: String
+    let componentName: String
+    let name: String
+    let widthPt: Double
+    let heightPt: Double
+    let cornerRadiusPt: Double
+    let scale: Double
+    let family: String
+
+    var isPadFamily: Bool {
+        family == "ipad" || family == "tablet"
+    }
+
+    var systemImage: String {
+        isPadFamily ? "ipad" : "iphone"
+    }
+
+    var dimensionLabel: String {
+        "\(Int(widthPt.rounded()))×\(Int(heightPt.rounded()))"
+    }
+
+    static func parseDevicesJSON(
+        _ data: Data,
+        componentID: String,
+        componentName: String
+    ) throws -> [SimulatorCustomDevicePreset] {
+        guard data.count <= 512 * 1024 else {
+            throw Failure("devices.json 体积超过 512 KiB 上限")
+        }
+        let rawObj: Any
+        do {
+            rawObj = try JSONSerialization.jsonObject(with: data, options: [])
+        } catch {
+            throw Failure("devices.json 语法无效：\(error.localizedDescription)")
+        }
+        guard let root = rawObj as? [String: Any] else {
+            throw Failure("devices.json 顶层必须是 JSON 对象")
+        }
+        if let schema = root["schema"] as? String, !schema.isEmpty {
+            guard schema == "sauger.simulator.devices/v1" else {
+                throw Failure("不支持的 devices.json schema：\(schema)")
+            }
+        }
+        guard let list = root["devices"] as? [[String: Any]] else {
+            throw Failure("devices.json 缺少 devices 数组")
+        }
+        var presets = [SimulatorCustomDevicePreset]()
+        var seenDeviceIDs = Set<String>()
+        for item in list.prefix(maxDevicesPerComponent) {
+            guard let rawID = (item["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawID.isEmpty, rawID.count <= 64,
+                  rawID.rangeOfCharacter(from: .controlCharacters) == nil,
+                  seenDeviceIDs.insert(rawID.lowercased()).inserted else {
+                continue
+            }
+            guard let rawName = (item["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawName.isEmpty, rawName.count <= 80,
+                  rawName.rangeOfCharacter(from: .controlCharacters) == nil else {
+                continue
+            }
+            guard let width = numericValue(item["width_pt"] ?? item["width"]),
+                  let height = numericValue(item["height_pt"] ?? item["height"]),
+                  width.isFinite, height.isFinite,
+                  validDimensionRange.contains(width),
+                  validDimensionRange.contains(height) else {
+                continue
+            }
+            let family = ((item["family"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+                .flatMap { ["iphone", "ipad", "tablet", "other"].contains($0) ? $0 : nil }
+                ?? (min(width, height) >= 600 ? "ipad" : "iphone")
+            let defaultCorner: Double = (family == "ipad" || family == "tablet") ? 18 : 22
+            let cornerRadius = numericValue(item["corner_radius_pt"] ?? item["cornerRadius"]) ?? defaultCorner
+            guard cornerRadius.isFinite, validCornerRadiusRange.contains(cornerRadius) else {
+                continue
+            }
+            let scale = numericValue(item["scale"]) ?? 2.0
+            guard scale.isFinite, validScaleRange.contains(scale) else {
+                continue
+            }
+            presets.append(SimulatorCustomDevicePreset(
+                id: "\(componentID)::\(rawID)",
+                deviceID: rawID,
+                componentID: componentID,
+                componentName: componentName,
+                name: rawName,
+                widthPt: width,
+                heightPt: height,
+                cornerRadiusPt: cornerRadius,
+                scale: scale,
+                family: family
+            ))
+        }
+        return presets
+    }
+
+    private static func numericValue(_ raw: Any?) -> Double? {
+        if let d = raw as? Double { return d }
+        if let i = raw as? Int { return Double(i) }
+        if let n = raw as? NSNumber, String(cString: n.objCType) != "c" {
+            return n.doubleValue
+        }
+        return nil
+    }
+}
+
 /// High-level project target kind discovered inside the active workspace or worktree.
 enum SimulatorTargetKind: String, Equatable, Sendable {
     case swiftUIApp
@@ -343,14 +457,29 @@ struct SimulatorCapabilityReport: Equatable, Sendable {
     static func inspect(
         sdkManager: NativeSDKManager = NativeSDKManager(),
         certificateManager: SigningCertificateManager = .makeDefault(),
+        nativeDylibLoader: NativeDylibToolchainLoader = .shared,
         now: Date = Date()
     ) -> SimulatorCapabilityReport {
         #if SAUGER_NYXIAN
         let compilerLinked = true
         let compilerSummary = "已链接 CoreCompiler + MobileDevelopmentKit 0.11.4（LLVM-On-iOS Swift 6.3.3，支持 arm64 原生类型检查、链接与未签名 IPA 导出）"
         #else
-        let compilerLinked = false
-        let compilerSummary = "当前默认包未链接内置原生编译器（交互预览仍可用；需使用 -Nyxian 构建包以启用原生 Swift/Clang 编译与打包）"
+        let compilerLinked: Bool
+        let compilerSummary: String
+        switch nativeDylibLoader.inspectStatus(now: now) {
+        case .loaded(_, let name, let version, let teamID, let libCount):
+            compilerLinked = true
+            compilerSummary = "已动态加载原生编译器组件：\(name) \(version)（\(libCount) 个动态库 · Team \(teamID) 已重签验签，支持 arm64 原生编译与打包）"
+        case .readyToLoad(_, let name, let version, let teamID, let libCount):
+            compilerLinked = true
+            compilerSummary = "已安装原生编译器组件：\(name) \(version)（\(libCount) 个动态库待首次编译时自动使用 Team \(teamID) 重签并动态加载）"
+        case .installedBlocked(_, let name, let version, let reason):
+            compilerLinked = false
+            compilerSummary = "已安装原生编译器组件 \(name) \(version)，但前置条件尚未满足：\(reason)"
+        case .notInstalled:
+            compilerLinked = false
+            compilerSummary = "当前版本未内置原生编译器（交互预览仍可用）；请前往「设置 → 组件中心」导入官方原生编译器组件包（official.ios-native-compiler-0.11.4.zip），或使用 -Nyxian 全量构建包。"
+        }
         #endif
 
         #if SAUGER_LIVE_PROCESS

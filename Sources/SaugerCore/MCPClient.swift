@@ -105,8 +105,14 @@ struct MCPReply {
 struct MCPClient {
     let server: MCPServer
     private let token: String
+    private let authHeaderName: String?
     private let session: URLSession
     static let versions = ["2025-11-25","2025-06-18","2025-03-26"]
+
+    private static let reservedHeaderNames: Set<String> = [
+        "host", "content-type", "content-length", "accept",
+        "mcp-protocol-version", "mcp-session-id", "transfer-encoding", "connection"
+    ]
 
     static func makeSession(protocolClasses: [AnyClass]? = nil) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
@@ -120,14 +126,24 @@ struct MCPClient {
     }
 
     private static let shared = makeSession()
-    init(server: MCPServer, token: String, session: URLSession? = nil) throws {
+    init(server: MCPServer, token: String, authHeaderName: String? = nil, session: URLSession? = nil) throws {
         _ = try MCPServer(name:server.id,address:server.endpoint.absoluteString)
         guard server.enabled else { throw Failure("此 MCP 服务已停用") }
         guard token.utf8.count <= 4096, token.utf8.allSatisfy({ (33...126).contains($0) }) else {
             throw Failure("MCP 令牌格式无效")
         }
+        if let header = authHeaderName {
+            let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard (1...64).contains(trimmed.utf8.count),
+                  trimmed == header,
+                  trimmed.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) || (48...57).contains($0) || $0 == 45 || $0 == 95 }),
+                  !Self.reservedHeaderNames.contains(trimmed.lowercased()) else {
+                throw Failure("MCP 鉴权请求头名称无效")
+            }
+        }
         self.server = server
         self.token = token
+        self.authHeaderName = authHeaderName
         self.session = session ?? Self.shared
     }
 
@@ -159,7 +175,13 @@ struct MCPClient {
         request.httpBody = try JSONSerialization.data(withJSONObject:payload)
         request.setValue("application/json",forHTTPHeaderField:"Content-Type")
         request.setValue("application/json, text/event-stream",forHTTPHeaderField:"Accept")
-        if !token.isEmpty { request.setValue("Bearer " + token,forHTTPHeaderField:"Authorization") }
+        if !token.isEmpty {
+            if let authHeaderName {
+                request.setValue(token, forHTTPHeaderField: authHeaderName)
+            } else {
+                request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
+            }
+        }
         if let handshake {
             request.setValue(handshake.version,forHTTPHeaderField:"MCP-Protocol-Version")
             request.setValue(handshake.sessionID,forHTTPHeaderField:"MCP-Session-Id")

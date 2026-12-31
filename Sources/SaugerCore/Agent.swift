@@ -65,7 +65,14 @@ struct Agent {
     private func loop(_ prompt: String, history: [Object], tools: LocalTools, attachments: [ChatAttachment]) async throws -> [Object] {
         var input = history
         let advanced = tools.features
-        let guidance = try ProjectSkills.guidance(tools.workspace)
+        let scopedProjectKey = ComponentCore.projectKey(for: tools.workspace)
+        let scopedBotID = advanced?.botRuntime?.bot.id
+        let guidance = try ProjectSkills.guidance(
+            tools.workspace,
+            componentCore: tools.componentCore,
+            projectKey: scopedProjectKey,
+            botID: scopedBotID
+        )
         if advanced != nil, (input.first?["content"] as? String)?.hasPrefix(ContextWindow.projectPrefix) == true {
             input.removeFirst()
         }
@@ -73,8 +80,15 @@ struct Agent {
             input.insert(["role":"user","content":ContextWindow.projectPrefix + guidance],at:0)
         }
         let automatic = await tools.fullAccess()
-        let execution = automatic ? "Execute requested operations directly within available tools. The app automatically authorizes tool calls. Never ask for approval or create a decision gate for permission. Ask only for missing task information that cannot be determined from context." : nil
-        var extras = advanced.map { TurnTools.specs(autonomous:$0.pool != nil) } ?? []
+        let execution = automatic ? "Execute authorized operations within this workspace using the supplied tools. The host may require separate interactive approval. Never infer approval for another project, worker or action. Ask for missing task information when needed." : nil
+        var extras = advanced.map {
+            TurnTools.specs(
+                autonomous: $0.pool != nil,
+                componentCore: tools.componentCore,
+                projectKey: scopedProjectKey,
+                botID: scopedBotID
+            )
+        } ?? []
         if !tools.readOnly && !tools.isolated { extras += tools.projectActions?.specs ?? [] }
         let useDynamicToolsets = tools.dynamicToolLoading && !tools.readOnly && !tools.isolated
         var deferredGuidance = advanced?.deferredGuidance ?? [:]
@@ -90,7 +104,7 @@ struct Agent {
         let rounds = tools.workerContext != nil ? 16 : (tools.readOnly ? 4 : (advanced == nil ? 12 : 36))
         func fullSpecsForRound(_ round: Int) async throws -> [Object] {
             var specs = Tools.specs(customPatch:connection.customPatch,shellEnabled:tools.shell.enabled)
-            if advanced != nil || tools.readOnly || tools.isolated { specs += ProjectSkills.specs() }
+            if advanced != nil || tools.dynamicToolLoading || tools.readOnly || tools.isolated { specs += ProjectSkills.specs() }
             specs += extras
             if let runtime = advanced?.botRuntime { specs = try runtime.filter(specs) }
             if tools.isolated {
@@ -110,31 +124,43 @@ struct Agent {
         var activeToolsets: Set<DynamicToolsetID> = useDynamicToolsets
             ? DynamicToolsets.previouslyActivated(in: input).intersection(Set(initialAvailableToolsets))
             : []
-        let runtimeContext: String
-        if useDynamicToolsets {
+        // Enabled MCP components already expose their discovery/call surface on turn one.
+        if initialAvailableToolsets.contains(.mcp) { activeToolsets.insert(.mcp) }
+        deferredGuidance[.iosBuild] = AppRuntimeTool.guidance(for: initialFullSpecs)
+        func instructions(_ specs: [Object], active: Set<DynamicToolsetID>) -> String {
+            let workflows = ProjectSkills.workflows(for: specs)
+            let skills = workflows.isEmpty ? nil : "For complex tasks first read the relevant built-in workflow via read_skill(name). Available IDs: " + workflows.keys.sorted().joined(separator: ", ") + ". Guidance never grants tools or permission."
+            guard useDynamicToolsets else {
+                return [execution, skills, advanced?.instructions, advanced?.profile.guidance, tools.projectActions?.guidance, tools.workerContext?.pool.instructions, tools.workerContext == nil ? nil : WorkerChannel.guidance].compactMap { $0 }.joined(separator: "\n")
+            }
             var contextParts: [String?] = [
-                execution,
+                execution, skills,
                 advanced?.coreInstructions,
                 advanced?.profile.guidance,
                 tools.projectActions?.coreGuidance,
                 tools.workerContext?.pool.instructions,
                 tools.workerContext == nil ? nil : WorkerChannel.guidance
             ]
-            for group in DynamicToolsetID.allCases where activeToolsets.contains(group) {
+            for group in DynamicToolsetID.allCases where active.contains(group) {
                 if let guide = deferredGuidance[group], !guide.isEmpty {
                     contextParts.append(guide)
                 }
             }
-            let catalog = DynamicToolsets.catalogGuidance(available: initialAvailableToolsets, active: activeToolsets)
+            let catalog = DynamicToolsets.catalogGuidance(
+                available: DynamicToolsets.availableToolsets(in: specs),
+                active: active,
+                fullSpecs: specs,
+                componentCore: tools.componentCore,
+                projectKey: scopedProjectKey,
+                botID: scopedBotID
+            )
             if !catalog.isEmpty { contextParts.append(catalog) }
-            runtimeContext = contextParts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator:"\n")
-        } else {
-            runtimeContext = [execution,advanced?.instructions,advanced?.profile.guidance,tools.projectActions?.guidance,tools.workerContext?.pool.instructions,tools.workerContext == nil ? nil : WorkerChannel.guidance].compactMap { $0 }.joined(separator:"\n")
+            return contextParts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator:"\n")
         }
         var needsReports = false
         var requestSummary = showSummary && !tools.readOnly && !tools.isolated
         input.append(["role":"user","content":ChatAttachment.display(prompt,attachments)])
-        let attachmentCost = attachments.reduce(runtimeContext.utf8.count / 3) { $0 + $1.estimate }
+        let attachmentCost = attachments.reduce(0) { $0 + $1.estimate }
         var seen = Set(history.compactMap { $0["call_id"] as? String })
         let options = connection.options
         var lastAttempt = 0
@@ -149,7 +175,9 @@ struct Agent {
             let specs = useDynamicToolsets
                 ? DynamicToolsets.visibleSpecs(from: fullSpecs, active: activeToolsets)
                 : fullSpecs
-            var cost = ContextWindow.cost(input,tools:specs) + attachmentCost
+            let runtimeContext = instructions(fullSpecs, active: activeToolsets)
+            let extraCost = attachmentCost + runtimeContext.utf8.count / 3
+            var cost = ContextWindow.cost(input,tools:specs) + extraCost
             if !tools.readOnly && options.autoCompact && cost >= options.limit * options.threshold / 100 &&
                attempts < 3 && (lastAttempt == 0 || cost > lastAttempt + options.limit/10) &&
                ContextWindow.split(input,manual:false,limit:options.limit) != nil {
@@ -159,7 +187,7 @@ struct Agent {
                 do {
                     if let packed = try await compact(input,manual:false) {
                         input = packed.items
-                        cost = ContextWindow.cost(input,tools:specs) + attachmentCost
+                        cost = ContextWindow.cost(input,tools:specs) + extraCost
                         lastAttempt = cost
                         tools.emit(.context(packed.note,cost))
                     } else {
@@ -178,6 +206,7 @@ struct Agent {
             let summaries = showSummary && !tools.readOnly && !tools.isolated
             let trace = summaries ? ResponseSummary { tools.emit(.thinking($0)) } : nil
             trace?.preview = { tools.emit(.summaryPreview($0)) }
+            if let validateTarget = tools.validateTarget { try await validateTarget() }
             let req = try connection.request(input:items,tools:specs,context:runtimeContext,reasoningSummary:requestSummary)
             let output: [Object]
             do {
@@ -242,7 +271,7 @@ struct Agent {
                           (spec["type"] as? String == "custom") == custom else {
                         if useDynamicToolsets,
                            let deferredGroup = DynamicToolsets.toolset(forTool: name),
-                           availableToolsets.contains(deferredGroup) {
+                           !activeToolsets.contains(deferredGroup), fullSpecs.contains(where: { $0["name"] as? String == name }) {
                             throw Failure("工具 \(name) 属于尚未加载的扩展工具组 \(deferredGroup.rawValue)（\(deferredGroup.displayName)），请先调用 load_toolset(toolset: \"\(deferredGroup.rawValue)\") 再使用。")
                         }
                         throw Failure("未知工具或格式不匹配")
@@ -263,6 +292,15 @@ struct Agent {
                             guidanceByToolset: deferredGuidance,
                             active: &activeToolsets
                         )
+                    } else if name == "read_skill", let key = args["name"] as? String, key.hasPrefix("builtin:") {
+                        guard let skill = ProjectSkills.workflows(for: fullSpecs)[key] else {
+                            throw Failure("本轮未提供此内置技能，请重新查看 list_skills")
+                        }
+                        result = skill
+                    } else if name == "list_skills" {
+                        let builtins = ProjectSkills.workflows(for: fullSpecs).keys.sorted()
+                        let local = try await tools.run(name,args,callID:id)
+                        result = (builtins.isEmpty ? "" : "内置技能：" + builtins.joined(separator: ", ") + "\n") + String(describing: local)
                     } else {
                         result = try await tools.run(name,args,callID:id)
                     }

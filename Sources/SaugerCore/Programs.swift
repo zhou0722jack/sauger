@@ -133,7 +133,13 @@ struct ProgramRequest: Codable, Sendable {
 
     struct Response: Decodable { let Code: Int32; let Output: String; let Changes: [String:String]? }
 
-    func perform(io:ProgramIO?) async throws -> Response {
+    func perform(
+        io: ProgramIO?,
+        projectKey: String? = nil,
+        botID: String? = nil,
+        componentCore: ComponentCore = .shared
+    ) async throws -> Response {
+        componentCore.syncEngineAssets(projectKey: projectKey, botID: botID)
         #if SAUGER_WASI
         try Task.checkCancellation()
         #if os(iOS) && !targetEnvironment(simulator)

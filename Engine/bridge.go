@@ -10,7 +10,6 @@ import "C"
 import (
 	"context"
 	"encoding/json"
-	"io/fs"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +17,17 @@ import (
 )
 
 var installedPacks packStore
+
+//export sg_component_runtimes_sync
+func sg_component_runtimes_sync(manifestJSON *C.char) C.int {
+	if manifestJSON == nil {
+		return -1
+	}
+	if err := componentRuntimes.syncJSON(C.GoString(manifestJSON)); err != nil {
+		return -1
+	}
+	return 0
+}
 
 //export sg_toolchain_root
 func sg_toolchain_root(path *C.char) C.int {
@@ -91,22 +101,28 @@ func sg_runtime_execute(id C.ulonglong, request *C.char, seconds C.int) *C.char 
 	j, ok := jobs.Load(uint64(id))
 	if ok && seconds > 0 && seconds <= 180 && request != nil && json.Unmarshal([]byte(C.GoString(request)), &req) == nil {
 		req.console = j.(pendingJob).console
-		root, _ := fs.Sub(embedded, "assets")
-		if kind := packLanguage(req.Language); onDemand && kind != "" {
-			// Hold the read lock until every compiler and linker has closed.
-			// The project itself never gets access to the installation path.
-			installedPacks.mu.RLock()
-			defer installedPacks.mu.RUnlock()
-			var issue string
-			root, issue = installedPacks.runtimeFS(kind)
-			if issue != "" {
-				b, _ := json.Marshal(Result{Code: 125, Output: issue + "\n"})
-				return C.CString(string(b))
-			}
+		root, cleanup, issue := componentRuntimes.resolveRuntimeFS(req.Language, onDemand, liteEmbedded, embedded, &installedPacks)
+		if cleanup != nil {
+			defer cleanup()
+		}
+		if issue != "" {
+			b, _ := json.Marshal(Result{Code: 125, Output: issue + "\n"})
+			return C.CString(string(b))
 		}
 		result = evaluate(j.(pendingJob).ctx, root, req, time.Duration(seconds)*time.Second)
 	}
 	b, _ := json.Marshal(result)
+	return C.CString(string(b))
+}
+
+//export sg_mcp_wasi_call
+func sg_mcp_wasi_call(requestJSON *C.char) *C.char {
+	if requestJSON == nil {
+		b, _ := json.Marshal(MCPWASIResponse{OK: false, Error: "invalid MCP WASI request"})
+		return C.CString(string(b))
+	}
+	resp := evaluateMCPWASI(context.Background(), C.GoString(requestJSON))
+	b, _ := json.Marshal(resp)
 	return C.CString(string(b))
 }
 

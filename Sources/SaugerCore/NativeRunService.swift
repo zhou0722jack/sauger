@@ -48,7 +48,7 @@ struct NativeRunBlocker: Codable, Identifiable, Equatable, Sendable {
             id: "no_public_offline_ipa_installer",
             stage: "app_install",
             title: "iOS / iPadOS 无纯本机离线安装已签名 IPA 的公开 API",
-            detail: "即便 Sauger 已在设备本地通过系统钥匙串完成真实开发签名与独立验签，Apple 仍未向第三方应用开放纯离线本地安装 .ipa 的公开接口；系统分享面板、文件 App 或外部跳转仅传递文件，不会完成安装或启动；itms-services:// OTA 需要外部 HTTPS 清单服务与企业/Ad Hoc 配置，不属于纯本机离线运行。",
+            detail: "本机开发签名、独立验签与容器运行均不会将 App 安装到桌面。用户可在签名与导出面板签名验签后自行选择「安装到本机…」，通过本机 HTTPS 清单向系统请求安装，最终结果由系统决定。",
             verifiedAgainst: "iPhoneOS26.5.sdk public UIKit / Foundation / MobileCoreServices APIs"
         ),
         NativeRunBlocker(
@@ -68,8 +68,8 @@ struct NativeRunBlocker: Codable, Identifiable, Equatable, Sendable {
         NativeRunBlocker(
             id: "private_hooks_and_agpl_forbidden",
             stage: "runtime_injection",
-            title: "拒绝私有注入、dyld/TPRO 内存补丁与 AGPL/EPSL 受限再分发代码",
-            detail: "Nyxian 0.11.4 的本机运行路径依赖 AGPL-3.0-or-later 的 LiveContainer / LiveProcess 扩展（伪造 com.apple.ar.viewer 扩展点与私有 XPCService 键、将 MH_EXECUTE 改写为 MH_DYLIB、FoundationPrivate.h、litehook、dyld 内部配置指针覆写及 TPRO 内存补丁）；Swift Playgrounds 则依赖仅限 Apple 自身的私有权限。Sauger 拒绝绕过保护、私有注入与受限代码。",
+            title: "容器运行需单独检查 LiveProcess 能力",
+            detail: "编译和开发签名不授予原生运行权限。仅启用 LiveProcess 且通过运行环境预检后，才可尝试在内置模拟器中启动工作区源码。不得绕过系统保护。",
             verifiedAgainst: "Nyxian 0.11.4 LICENSE (AGPL-3.0-or-later), LiveProcess/Info.plist, LCBootstrap.m, LCMachOUtils.m"
         )
     ]
@@ -141,8 +141,8 @@ enum LocalRunStage: String, Codable, Equatable, Sendable {
 /// Strict honesty invariant:
 /// - `signed && signingVerified` is true ONLY when real Keychain Mach-O/CMS signing AND
 ///   independent post-sign cryptographic verification both succeeded.
-/// - `installed`, `launched`, `launchedNativeBinary` stay false on stock iOS until an
-///   official public launch path exists.
+/// - A verified container launch requires a positive guest PID and an active scene.
+///   It never sets installed.
 struct LocalRunRecord: Codable, Identifiable, Equatable, Sendable {
     let id: String
     let action: String
@@ -231,7 +231,9 @@ final class LocalRunSessionRegistry: @unchecked Sendable {
     private var order = [String]()
 
     private static func canonicalKey(_ root: URL) -> String {
-        root.standardizedFileURL.resolvingSymlinksInPath().path
+        let url = root.standardizedFileURL.resolvingSymlinksInPath()
+        let fingerprint = (try? BotWorkspace.directoryFingerprint(url)) ?? "missing"
+        return url.path + "\n" + fingerprint
     }
 
     static func validateRunID(_ runID: String) throws {
@@ -286,10 +288,8 @@ final class LocalRunSessionRegistry: @unchecked Sendable {
         entries[id] = Entry(ownerRoot: owner, record: record, cancelHandler: nil)
         order.append(id)
         while order.count > Self.maxRetainedRuns {
-            let evicted = order.removeFirst()
-            if entries[evicted]?.record.stage.isActive == false {
-                entries.removeValue(forKey: evicted)
-            }
+            guard let index = order.firstIndex(where: { entries[$0]?.record.stage.isActive == false && entries[$0]?.cancelHandler == nil }) else { break }
+            entries.removeValue(forKey: order.remove(at: index))
         }
         lock.unlock()
         return record
@@ -317,12 +317,12 @@ final class LocalRunSessionRegistry: @unchecked Sendable {
         defer { lock.unlock() }
         guard var item = entries[runID], item.ownerRoot == owner else { return nil }
         mutate(&item.record)
-        item.record.logs = String(NativeRunRedactor.redact(item.record.logs, workspaceRoot: workspaceRoot).prefix(Self.maxLogChars))
+        item.record.logs = String(NativeRunRedactor.redact(item.record.logs, workspaceRoot: workspaceRoot).suffix(Self.maxLogChars))
         if let err = item.record.error {
             item.record.error = NativeRunRedactor.redact(err, workspaceRoot: workspaceRoot)
         }
         item.record.updatedAt = now
-        if !item.record.stage.isActive {
+        if !item.record.stage.isActive && !item.record.launched && !(item.record.mode == .interactivePreview && item.record.ok && item.record.stage == .completed) {
             item.cancelHandler = nil
         }
         entries[runID] = item
@@ -379,14 +379,15 @@ final class LocalRunSessionRegistry: @unchecked Sendable {
         return nil
     }
 
-    func logs(runID: String, workspaceRoot: URL, offset: Int = 0) throws -> (slice: String, nextOffset: Int, totalLength: Int) {
+    func logs(runID: String, workspaceRoot: URL, offset: Int = 0, limit: Int = 8192) throws -> (slice: String, nextOffset: Int, totalLength: Int) {
         let rec = try record(runID: runID, workspaceRoot: workspaceRoot)
         let utf8 = Array(rec.logs.utf8)
         let total = utf8.count
-        let clamped = min(max(0, offset), total)
-        let sliceBytes = Array(utf8[clamped..<total])
-        let slice = String(decoding: sliceBytes, as: UTF8.self)
-        return (slice, total, total)
+        var start = min(max(0, offset), total)
+        while start > 0 && start < total && utf8[start] & 0xc0 == 0x80 { start -= 1 }
+        var end = min(total, start + min(16_384, max(4, limit)))
+        while end < total && utf8[end] & 0xc0 == 0x80 { end -= 1 }
+        return (String(decoding: utf8[start..<end], as: UTF8.self), end, total)
     }
 
     @discardableResult
@@ -403,6 +404,7 @@ final class LocalRunSessionRegistry: @unchecked Sendable {
         cancel = item.cancelHandler
         item.cancelHandler = nil
         item.record.stage = .stopped
+        item.record.ok = false
         item.record.launched = false
         item.record.launchedNativeBinary = false
         item.record.sceneActivated = false
@@ -469,7 +471,7 @@ struct LocalAppRuntimeService: Sendable {
         let projectKey = workspace.root.standardizedFileURL.resolvingSymlinksInPath().path
         let certStatus = certificateManager.inspect(now: now)
         let profiles = profileStore.list()
-        let config = projectSigningStore.load(projectKey: projectKey)
+        let config = projectSigningStore.resolved(projectKey: projectKey, status: certStatus, profiles: profiles, now: now)
         let detectedBundle = SigningPreflightValidator.detectProjectBundleID(workspace: workspace, folder: folder)
         return SigningPreflightValidator.validate(
             projectKey: projectKey,
@@ -477,7 +479,7 @@ struct LocalAppRuntimeService: Sendable {
             detectedBundleID: detectedBundle,
             certificateStatus: certStatus,
             profiles: profiles,
-            now: now
+            now: now, trustCheck: certificateManager.signingTrustCheck(status: certStatus, now: now)
         )
     }
 
@@ -497,6 +499,9 @@ struct LocalAppRuntimeService: Sendable {
             "action": "capabilities",
             "workspace": projectName,
             "runtime_topology": "on_device_only",
+            "foreground_panel_actions": AppRuntimeTool.panelActions.sorted(),
+            "native_automation": false,
+            "file_requests_require_user": true,
             "remote_backend_used": false,
             "uploads_source_code": false,
             "entries": entries.prefix(32).map { entry -> Object in
@@ -553,7 +558,7 @@ struct LocalAppRuntimeService: Sendable {
                             "picker_ipa_access_allowed": false,
                             "launched_native_binary": false,
                             "stage": lpCheck.allPassed ? "live_process_ready" : LocalRunStage.blockedByPlatform.rawValue,
-                            "boundary": cap.inAppNativeBinaryBoundary,
+                            "boundary": "app_runtime 仅可尝试通过 LiveProcess 运行当前工作区源码。文件导入的 IPA 由用户在独立系统面板确认运行。容器启动不会安装到桌面。",
                             "nyxian_comparison": cap.nyxianPathComparison,
                             "blockers": lpCheck.allPassed ? ([] as [Object]) : NativeRunBlocker.iosOnDeviceBlockers.map { $0.toObject() }
                         ]
@@ -564,7 +569,7 @@ struct LocalAppRuntimeService: Sendable {
                         "picker_ipa_access_allowed": false,
                         "launched_native_binary": false,
                         "stage": LocalRunStage.blockedByPlatform.rawValue,
-                        "boundary": cap.inAppNativeBinaryBoundary,
+                        "boundary": "当前未启用 LiveProcess。stage=live_process 会报错，stage=auto 仅尝试链接或按项目自动签名设置打包验签，不会启动或安装。",
                         "nyxian_comparison": cap.nyxianPathComparison,
                         "blockers": NativeRunBlocker.iosOnDeviceBlockers.map { $0.toObject() }
                     ]
@@ -650,9 +655,8 @@ struct LocalAppRuntimeService: Sendable {
         sdk: String? = nil,
         now: Date = Date()
     ) async throws -> LocalRunRecord {
-        let validStages: Set<String> = ["typecheck", "compile", "link"]
-        guard validStages.contains(stage) else {
-            throw Failure("无效的编译阶段：\(stage)。可选值：typecheck、compile、link。")
+        guard AppRuntimeTool.compileStages.contains(stage) else {
+            throw Failure("无效的编译阶段：\(stage)。可选值：\(AppRuntimeTool.compileStages.joined(separator: "、"))。")
         }
         let resolvedSDK = Self.resolveSDK(requested: sdk, workspace: workspace, path: path)
         let preflight = signingPreflight(workspace: workspace, folder: Self.folderFor(path, in: workspace), now: now)
@@ -840,16 +844,13 @@ struct LocalAppRuntimeService: Sendable {
         }
     }
 
-    /// Executes the honest pure on-device native pipeline (decoupled development signing vs native launch):
-    /// 1. Local Keychain P12 + `.mobileprovision` preflight (zero key export).
-    /// 2. Local arm64 compile/link OR (when `stage == "auto"` / `"sign_package"` and project auto-sign is ready)
-    ///    real local development-signed IPA export + independent cryptographic verification!
-    /// 3. Explicitly halts at `blocked_by_platform` for stock iOS on-device app install/launch.
+    /// Only auto and live_process can launch a container. Build-only paths never install or launch.
     func runLocalNativePipeline(
         workspace: Workspace,
         path: String,
         compileStage: String = "auto",
         sdk: String? = nil,
+        onLaunchCreated: (@MainActor @Sendable (LocalRunRecord) -> Void)? = nil,
         now: Date = Date()
     ) async throws -> LocalRunRecord {
         // Strict security boundary: app_runtime is ONLY allowed to compile & run
@@ -857,9 +858,8 @@ struct LocalAppRuntimeService: Sendable {
         if path.lowercased().hasSuffix(".ipa") {
             throw Failure("app_runtime 仅允许运行当前工作区源码自产构建，禁止触碰用户从文件选择器导入或外部来源的 IPA。")
         }
-        let allowedStages: Set<String> = ["auto", "live_process", "sign_package", "link", "typecheck", "preflight_only"]
-        guard allowedStages.contains(compileStage) else {
-            throw Failure("无效的 native_run 阶段：\(compileStage)。可选值：auto、live_process、sign_package、link、typecheck、preflight_only。")
+        guard AppRuntimeTool.runStages.contains(compileStage) else {
+            throw Failure("无效的 native_run 阶段：\(compileStage)。可选值：\(AppRuntimeTool.runStages.joined(separator: "、"))。")
         }
         let folder = Self.folderFor(path, in: workspace)
         let preflight = signingPreflight(workspace: workspace, folder: folder, now: now)
@@ -874,6 +874,7 @@ struct LocalAppRuntimeService: Sendable {
                 resolvedSDK: resolvedSDK,
                 bundleID: preflight.effectiveBundleID,
                 backend: backend,
+                onLaunchCreated: onLaunchCreated,
                 now: now
             )
         }
@@ -1022,6 +1023,7 @@ struct LocalAppRuntimeService: Sendable {
         resolvedSDK: String,
         bundleID: String,
         backend: any GuestLaunchBackend,
+        onLaunchCreated: (@MainActor @Sendable (LocalRunRecord) -> Void)?,
         now: Date
     ) async throws -> LocalRunRecord {
         let created = runRegistry.create(
@@ -1060,8 +1062,18 @@ struct LocalAppRuntimeService: Sendable {
                     default: break
                     }
                 }
-            case .sessionStarted, .sessionExited:
-                break
+            case .sessionStarted(let session):
+                _ = registry.update(runID: runID, workspaceRoot: wsRoot) { $0.guestSessionID = session.sessionID }
+            case .sessionExited(let sid, let code, let reason):
+                _ = registry.update(runID: runID, workspaceRoot: wsRoot) { rec in
+                    guard rec.stage != .stopped, rec.guestSessionID == sid else { return }
+                    rec.launched = false
+                    rec.launchedNativeBinary = false
+                    rec.sceneActivated = false
+                    rec.ok = false
+                    rec.stage = code == 0 ? .stopped : .failed
+                    rec.error = "进程退出（\(code)）\(reason)"
+                }
             }
         }
 
@@ -1078,12 +1090,18 @@ struct LocalAppRuntimeService: Sendable {
             Task { await runner.stopActiveSession(quiet: true) }
         }
 
+        await onLaunchCreated?(created)
         do {
-            let outcome = try await workerTask.value
+            let outcome = try await withTaskCancellationHandler {
+                try await workerTask.value
+            } onCancel: {
+                workerTask.cancel()
+                Task { await runner.stopActiveSession(quiet: true) }
+            }
             let session = outcome.session
             let genuinelyLaunched = session.pid > 0 && session.sceneActivated
             let updated = runRegistry.update(runID: runID, workspaceRoot: wsRoot) { rec in
-                if rec.stage == .stopped { return }
+                if rec.stage == .stopped || rec.stage == .failed { return }
                 rec.preflightPassed = true
                 rec.compiled = true
                 rec.signed = outcome.prepared.runtimeState.resignedCDHashSHA256?.count == 64
@@ -1104,11 +1122,8 @@ struct LocalAppRuntimeService: Sendable {
                     rec.error = "LiveProcess 扩展未完成原生场景激活，未标记为已启动。"
                 }
             }
-            if genuinelyLaunched {
-                runRegistry.registerCancelHandler(runID: runID, workspaceRoot: wsRoot) {
-                    backend.terminate(sessionID: session.sessionID)
-                }
-            }
+            // The original cancellation closure retains the runner (and log tailer)
+            // until stop or backend exit, even after the launch task has returned.
             return updated ?? created
         } catch is CancellationError {
             await runner.stopActiveSession(quiet: true)
@@ -1230,22 +1245,55 @@ struct LocalAppRuntimeService: Sendable {
 ///
 /// Strictly isolated by workspace, permissions, and explicit user approval; zero Mac or remote
 /// dependency; never exports private keys, never allows arbitrary data signing, never fakes launch.
+/// Only the foreground workspace can consume panel commands. No UI means no
+/// deferred command, file access, synthetic success or cross-workspace fallback.
+@MainActor enum RuntimePanel {
+    static var handler: ((Workspace, [String: String]) async throws -> String)?
+    static func perform(_ workspace: Workspace, _ command: [String: String]) async throws -> String {
+        guard workspace.mode == .project, let handler else { throw Failure("当前项目没有可用的前台模拟器宿主。") }
+        return try await handler(workspace, command)
+    }
+}
+
 enum AppRuntimeTool {
     static let name = "app_runtime"
     static let readOnlyActions: Set<String> = [
         "capabilities", "signing_check", "preview_validate", "verify_signed_ipa", "run_status", "run_logs"
     ]
-    static let mutatingActions: Set<String> = [
-        "native_compile", "export_unsigned_ipa", "export_signed_ipa", "native_run", "run_stop"
+    static let panelActions: Set<String> = [
+        "panel_open", "panel_close", "panel_status", "device_list", "device_set", "entry_select",
+        "preview_run", "preview_stop", "preview_rerun", "preview_inspect", "preview_screenshot",
+        "preview_tap", "preview_input", "preview_swipe", "preview_wait", "signing_config",
+        "ipa_list", "ipa_manage", "ipa_run_request", "import_request", "save_request", "share_request", "install_request"
     ]
+    static let mutatingActions: Set<String> = panelActions.union([
+        "native_compile", "export_unsigned_ipa", "export_signed_ipa", "native_run", "run_stop"
+    ])
+
+    static let compileStages = ["typecheck", "compile", "link"]
+    static let runStages = ["auto", "live_process", "sign_package", "link", "typecheck", "preflight_only"]
+
+    static let workflow = """
+    Use Sauger's built-in simulator. First call app_runtime(action=capabilities, path=relative project folder). Check entries and modes.native_run.live_process_enabled, live_process_preflight_passed and live_process_summary when present.
+    For current workspace source only, request action=native_run with stage=auto (default) or stage=live_process. Both attempt a LiveProcess container when enabled, subject to runtime checks. When disabled, live_process errors and auto only links or packages and verifies a signed IPA if project auto-sign is ready. Expect blocked_by_platform or failed, never a launch. Other stages only check or build.
+    Inspect stage, ok, error and blockers. Report a container launch only with launched=true, launched_native_binary=true, scene_activated=true and guest_pid > 0. installed stays false. Use run_status(run_id), run_logs(run_id, offset) and next_offset. Stop only an authorized run via run_stop(run_id).
+    For export use export_unsigned_ipa or, when explicitly requested, signing_check then export_signed_ipa. Check signed, signing_verified, artifact_path and artifact_sha256. Pass the exported artifact_path as path to verify_signed_ipa and check verified.
+    preview_validate checks compatibility only. Use panel_open, panel_status, device_list, device_set(device=iphone|ipad|custom id, orientation=portrait|landscape, zoom=25..100 percent of fit), entry_select(entry_id from capabilities), preview_run, preview_rerun, preview_stop, panel_close. The pane shows a single device. Rotation and resizing keep state. For native rerun stop the old run then repeat native_run.
+    For a running supported preview only, use its run_id with preview_inspect, preview_tap(target=action ID), preview_input(target=binding ID, text=non-secret), preview_swipe(direction=up|down), preview_wait(text=expected visible model text, timeout_ms<=5000), preview_screenshot (workspace PNG). No native touch injection, inspection or screenshot. Do not send secrets. Use run_logs with offset and limit in bytes.
+    signing_config requests project settings and local certificate setup. import_request requests the system picker. ipa_manage opens the workspace library. ipa_list requires explicit approval to list metadata. ipa_run_request(ipa_id from that list) requires user confirmation in the app. Never pass external IPA paths to native_run. save_request, share_request and install_request take a successful export run_id. Only verified signed exports can request installation. All system requests need user interaction, including local HTTPS setup. A request never proves import, launch, saving, sharing or installation.
+    """
+
+    static func guidance(for specs: [Object]) -> String {
+        let names = Set(specs.compactMap { $0["name"] as? String })
+        return [names.contains("native_build") ? NativeBuild.buildGuidance : nil,
+                names.contains(name) ? workflow : nil].compactMap { $0 }.joined(separator: "\n")
+    }
 
     static let help = """
-    Pure on-device tool for Sauger's Simulator, Keychain signing preflight, interactive preview validation, local arm64 compilation/linking, manual unsigned IPA export, Keychain-backed development signed IPA export & independent cryptographic verification, honest native-run pipeline (decoupled from development signing; reports verified iOS install/launch blockers), run status, redacted logs, and stop controls.
-    Zero Mac, zero remote server, zero source upload, zero private key export.
+    \(workflow)
     action = capabilities | signing_check | preview_validate | native_compile | export_unsigned_ipa | export_signed_ipa | verify_signed_ipa | native_run | run_status | run_logs | run_stop.
-    Optional stage: for native_compile = typecheck | compile | link (default link); for native_run = auto | sign_package | link | typecheck | preflight_only (default auto).
-    Optional sdk = iphoneos | none.
-    Strictly separates interactive_preview, native_compile, unsigned_export, signed_export, signing_preflight, and native_run.
+    Optional stage for native_compile = \(compileStages.joined(separator: " | ")) (default link), for native_run = \(runStages.joined(separator: " | ")) (default auto).
+    Optional sdk = iphoneos | none. On-device only, no source upload. Build, export, native_run and run_stop require explicit approval.
     Never accesses, exports, or returns private keys or P12 passwords, never grants arbitrary data signing, never bypasses iOS protections, and never claims an app launched unless genuinely verified.
     """
 
@@ -1259,9 +1307,11 @@ enum AppRuntimeTool {
                 "stage": "string",
                 "sdk": "string",
                 "run_id": "string",
-                "offset": "integer"
+                "offset": "integer", "limit": "integer", "device": "string", "orientation": "string",
+                "zoom": "integer", "entry_id": "string", "target": "string", "text": "string",
+                "direction": "string", "timeout_ms": "integer", "ipa_id": "string"
             ],
-            optional: ["path", "stage", "sdk", "run_id", "offset"]
+            optional: ["path", "stage", "sdk", "run_id", "offset", "limit", "device", "orientation", "zoom", "entry_id", "target", "text", "direction", "timeout_ms", "ipa_id"]
         )
     }
 
@@ -1301,10 +1351,11 @@ enum AppRuntimeTool {
         deps: Dependencies = .live(),
         now: Date = Date()
     ) async throws -> String {
+        guard workspace.mode == .project else { throw Failure("隔离工作区不可使用 app_runtime。") }
         try Tools.validate(args, against: spec)
         let action = (args["action"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         guard readOnlyActions.contains(action) || mutatingActions.contains(action) else {
-            throw Failure("不支持的 app_runtime action：\(action)。可选值：capabilities、signing_check、preview_validate、native_compile、export_unsigned_ipa、export_signed_ipa、verify_signed_ipa、native_run、run_status、run_logs、run_stop。")
+            throw Failure("不支持的 app_runtime action：\(action)。请核对当前工具的 action 列表。")
         }
         if mutatingActions.contains(action) && !shellEnabled {
             throw Failure("命令与构建执行已禁用，无法运行 \(action)。")
@@ -1315,6 +1366,16 @@ enum AppRuntimeTool {
         let service = deps.runtimeService
         let projectName = workspace.root.lastPathComponent
 
+        if panelActions.contains(action) {
+            let fingerprint = try BotWorkspace.directoryFingerprint(workspace.root)
+            let command = args.mapValues { String(describing: $0) }
+            let scope = action.hasPrefix("ipa_") ? "涉及当前项目 IPA 库。列表会将名称、标识、摘要和副本 ID 提供给模型，运行必须在设备上再次确认。" :
+                action == "preview_screenshot" ? "仅截取当前预览内容，在项目内新建 PNG，可能包含敏感界面信息。" :
+                "仅操作当前项目。预览界面和诊断结果可能返回模型，导入、分享、安装及签名设置须在设备上继续。"
+            try await approve("模拟器 · \(projectName) · \(action)", scope + "\n" + (command["target"] ?? command["ipa_id"] ?? command["run_id"] ?? ""))
+            guard try BotWorkspace.directoryFingerprint(workspace.root) == fingerprint else { throw Failure("授权后项目目录已变化。") }
+            return try await RuntimePanel.perform(workspace, command)
+        }
         switch action {
         case "capabilities":
             return try json(service.inspectCapabilities(workspace: workspace, folder: path, now: now))
@@ -1365,13 +1426,35 @@ enum AppRuntimeTool {
         case "native_run":
             let stage = (args["stage"] as? String ?? "auto").trimmingCharacters(in: .whitespacesAndNewlines)
             let sdk = (args["sdk"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let originalDirectory = try BotWorkspace.directoryFingerprint(workspace.root)
+            let operation: String
+            switch stage {
+            case "auto", "live_process":
+                let fallback = stage == "auto"
+                    ? "未启用时仅链接，或在项目自动签名已开启且预检通过时签名打包并验签，不启动。"
+                    : "未启用时直接报错。"
+                operation = "启用 LiveProcess 且通过预检时，将编译打包、使用本机钥匙串重签并尝试在容器内原生运行。" + fallback
+            case "sign_package":
+                operation = "项目自动签名已开启且预检通过时，编译打包、开发签名并独立验签，不启动。"
+            default:
+                operation = "仅预检或按指定阶段执行原生检查、链接，不签名、不启动。"
+            }
             try await approve(
-                "授权：纯本机原生编译签名流水线 · \(projectName)",
-                "在当前设备离线执行签名身份/描述文件预检与本机编译/开发签名（stage=\(stage)），并核实 iOS 本机安装/启动卡点。零 Mac / 远程依赖，不导出私钥、不绕过系统保护。"
+                "授权：内置模拟器原生运行 · \(projectName)",
+                "仅处理当前工作区源码 \(path)（stage=\(stage)）。\(operation)不访问文件导入的 IPA，不安装到桌面，不上传源码、不导出私钥、不绕过系统保护。"
             )
+            guard try BotWorkspace.directoryFingerprint(workspace.root) == originalDirectory else {
+                throw Failure("授权后项目目录已变化。")
+            }
+            #if os(iOS) && SAUGER_LIVE_PROCESS
+            if (stage == "auto" || stage == "live_process"), service.guestLaunchBackend is LiveProcessBridgeBackend {
+                guard !path.lowercased().hasSuffix(".ipa") else { throw Failure("源码运行不接受 IPA 文件。") }
+                return try await RuntimePanel.perform(workspace, ["action": "native_run", "path": path, "stage": stage, "sdk": sdk ?? ""])
+            }
+            #endif
             let rec = try await service.runLocalNativePipeline(workspace: workspace, path: path, compileStage: stage, sdk: sdk, now: now)
             var out = rec.toObject()
-            out["available_local_alternatives"] = ["interactive_preview", "native_compile", "export_unsigned_ipa", "export_signed_ipa", "verify_signed_ipa", "signing_check"]
+            out["available_local_alternatives"] = ["preview_validate", "native_compile", "export_unsigned_ipa", "export_signed_ipa", "verify_signed_ipa", "signing_check"]
             return try json(out)
 
         case "run_status":
@@ -1404,12 +1487,13 @@ enum AppRuntimeTool {
             let runID = (args["run_id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !runID.isEmpty else { throw Failure("run_logs 需要指定 run_id。") }
             let offset = args["offset"] as? Int ?? 0
-            let logSlice = try service.runRegistry.logs(runID: runID, workspaceRoot: workspace.root, offset: offset)
+            let logSlice = try service.runRegistry.logs(runID: runID, workspaceRoot: workspace.root, offset: offset, limit: args["limit"] as? Int ?? 8192)
             return try json([
                 "action": "run_logs",
                 "run_id": runID,
                 "offset": max(0, offset),
                 "next_offset": logSlice.nextOffset,
+                "has_more": logSlice.nextOffset < logSlice.totalLength,
                 "total_length": logSlice.totalLength,
                 "redacted": true,
                 "remote_backend_used": false,

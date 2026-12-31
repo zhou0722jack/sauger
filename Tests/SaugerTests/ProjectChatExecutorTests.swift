@@ -279,7 +279,18 @@ final class ProjectChatExecutorTests: XCTestCase {
         )
 
         // Blank prompt interrupts chat and preserves draft.
-        let blankChat = try journal.createDetached(scope: scope, title: "空消息", prompt: "初始")
+        // A mismatched prompt is a stale call and must not interrupt someone else's turn.
+        let stale = try journal.createDetached(scope: scope, title: "已开始", prompt: "初始")
+        do {
+            _ = try await executor.run(chatID: stale, history: [], draft: "其他草稿", prompt: "新指令",
+                                       target: targetDir, agent: agent, review: { _ in nil })
+            XCTFail("Expected a stale call to be rejected")
+        } catch {}
+        XCTAssertTrue(try journal.isPendingTurn(stale, prompt: "初始"))
+        XCTAssertEqual(try journal.inspectDetached(scope: scope, id: stale).draft, "初始")
+
+        let blankChat = try journal.createDetached(scope: scope, title: "空消息")
+        try journal.begin("   \n  ", id: blankChat)
         do {
             _ = try await executor.run(
                 chatID: blankChat,
@@ -297,7 +308,7 @@ final class ProjectChatExecutorTests: XCTestCase {
         XCTAssertEqual(blankState.draft, "保留草稿")
 
         // Unpaired history tool call interrupts chat and preserves draft.
-        let badHistoryChat = try journal.createDetached(scope: scope, title: "坏历史", prompt: "检查")
+        let badHistoryChat = try journal.createDetached(scope: scope, title: "坏历史", prompt: "继续")
         let badHistory: [Object] = [["type": "function_call", "call_id": "orphan", "name": "read_file", "arguments": "{}"]]
         do {
             _ = try await executor.run(
@@ -450,6 +461,63 @@ final class ProjectChatExecutorTests: XCTestCase {
         let state = try journal.restore(scope: scope, id: chatID)
         XCTAssertEqual(state.draft, prompt)
         XCTAssertNil(state.recovery)
+    }
+
+    @MainActor
+    func testTwoApprovedOrdinaryChatsInOneWorktreeAreIndependentAfterRestart() async throws {
+        let endpoint = "https://example.org/v1/responses"
+        let scope = ProjectChatCommands.ordinaryScope(folderID: "Repo-wt", endpoint: endpoint, globalModel: "default")
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: UUID().uuidString))
+        let home = try BotChats.open(journal, botID: "bot")
+        try journal.saveDraft("private draft", id: home.id)
+        var ids: [String] = []
+        var approvals = 0
+        for number in 1...3 {
+            let prompt = "task \(number)"
+            let command = try ProjectChatCommands.decode("chat_start", [
+                "project":"Repo-wt", "title":"Chat \(number)", "prompt":prompt, "request_id":"request-\(number)"
+            ], knownProjects: ["Repo","Repo-wt"])
+            let item = try ProjectChatCommands.review(for: command, model: "override", endpoint: endpoint)
+            do {
+                try await ProjectChatCommands.authorizeBot(item, botName: "Assistant") { review in
+                    approvals += 1
+                    XCTAssertTrue(review.needsText && review.detail.contains(prompt) && review.detail.contains("Repo-wt"))
+                    return number == 3 ? "拒绝" : ProjectChatCommands.authorizeOnce
+                }
+            } catch {
+                XCTAssertEqual(number, 3)
+                continue
+            }
+            let id = try journal.createDetached(scope: scope, title: try XCTUnwrap(command.title), prompt: prompt)
+            XCTAssertNil(try journal.list(scope: scope).first(where: { $0.id == id })?.turnEndedAt)
+            WorkspaceModelDefaults.setChatModelOverride("override", chatID: id, defaults: defaults)
+            let script = ProjectChatScript([{ input in
+                XCTAssertEqual(input.count, 1)
+                XCTAssertEqual(input.first?["content"] as? String, prompt)
+                return executorAssistant("result \(number)")
+            }])
+            let agent = Agent(connection: try Connection(endpoint, model: "override", key: "test"), relay: script)
+            _ = try await ProjectChatExecutor(journal: journal, snapshotDirectory: snapshotDir).run(
+                chatID: id, history: [], draft: "", prompt: prompt, target: targetDir,
+                agent: agent, review: { _ in nil })
+            ids.append(id)
+        }
+        XCTAssertEqual(approvals, 3)
+        XCTAssertEqual(Set(ids).count, 2)
+        let reopened = try Journal(directory: journalDir)
+        XCTAssertEqual(Set(try reopened.list(scope: scope).map(\.id)), Set(ids))
+        XCTAssertTrue(try reopened.list(scope: ProjectChatCommands.ordinaryScope(folderID: "Repo", endpoint: endpoint, globalModel: "default")).isEmpty)
+        XCTAssertEqual(try BotChats.open(reopened, botID: "bot").draft, "private draft")
+        for (index, id) in ids.enumerated() {
+            let state = try reopened.restore(scope: scope, id: id)
+            XCTAssertEqual(state.history.reply, "result \(index + 1)")
+            XCTAssertEqual(WorkspaceModelDefaults.chatModelOverride(chatID: id, defaults: defaults), "override")
+            let end = try XCTUnwrap(reopened.list(scope: scope).first(where: { $0.id == id })?.turnEndedAt)
+            try reopened.checkpoint(state.history, id: id, finished: true, draft: "draft")
+            XCTAssertEqual(try reopened.list(scope: scope).first(where: { $0.id == id })?.turnEndedAt, end)
+            try reopened.begin("continue", id: id)
+            XCTAssertNil(try reopened.list(scope: scope).first(where: { $0.id == id })?.turnEndedAt)
+        }
     }
 
     @MainActor func testBoundAnswerPreservesUTF8Boundaries() async {

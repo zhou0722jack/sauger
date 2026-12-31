@@ -3,6 +3,10 @@ import UIKit
 
 struct ConversationFeed: View {
     @EnvironmentObject private var app: Session
+    private var entries: [Entry] { app.workerChat == nil ? app.entries : app.workerEntries }
+    private var preview: Entry? { app.workerChat == nil ? app.activityPreview : nil }
+    private var live: String { app.workerChat == nil ? app.live : "" }
+    private var busy: Bool { app.workerChat?.isRunning ?? app.busy }
     @State private var blocks = [TimelineBlock]()
     @State private var pending = [PatchSummary]()
     @State private var following = true
@@ -12,21 +16,21 @@ struct ConversationFeed: View {
         ScrollViewReader { reader in
             ScrollView {
                 LazyVStack(alignment:.leading,spacing:15) {
-                    if app.legacy {
+                    if app.workerChat == nil && app.legacy {
                         Text("旧会话仅保留可见消息").font(.caption).foregroundStyle(muted)
                     }
                     ForEach(blocks) { block in
                         if block.commands {
-                            ActivityGroup(block:block,previewID:app.activityPreview?.id,
-                                          thinkingSince:app.thinkingSince,inspect:{ detail = $0 })
+                            ActivityGroup(block:block,previewID:preview?.id,
+                                          thinkingSince:app.workerChat == nil ? app.thinkingSince : nil,inspect:{ detail = $0 })
                         } else {
                             message(block)
                         }
                     }
-                    if !app.live.isEmpty {
-                        ChatMarkdownView(source:app.live)
+                    if !live.isEmpty {
+                        ChatMarkdownView(source:live)
                     }
-                    if app.busy && app.activityPreview == nil {
+                    if busy && preview == nil {
                         HStack(spacing:8) {
                             ProgressView().controlSize(.mini)
                             Text(app.compacting ? "正在压缩上下文…" : "正在处理…")
@@ -42,18 +46,18 @@ struct ConversationFeed: View {
                 .padding(.horizontal,15).padding(.top,7).padding(.bottom,1)
             }
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of:app.entries.last?.id,initial:true) { old,_ in
-                let scroll = following || old == nil || app.entries.last?.title == "你"
+            .onChange(of:entries.last?.id,initial:true) { old,_ in
+                let scroll = following || old == nil || entries.last?.title == "你"
                 refreshBlocks()
-                pending = TimelineBlock.pendingFiles(app.entries)
+                pending = TimelineBlock.pendingFiles(entries)
                 if scroll { Task { @MainActor in reader.scrollTo("bottom",anchor:.bottom) } }
             }
-            .onChange(of:app.activityPreview?.id) { _,_ in refreshBlocks() }
-            .onChange(of:app.activityPreview?.text) { _,_ in
+            .onChange(of:preview?.id) { _,_ in refreshBlocks() }
+            .onChange(of:preview?.text) { _,_ in
                 refreshBlocks()
                 if following { reader.scrollTo("bottom",anchor:.bottom) }
             }
-            .onChange(of:app.live) { _,_ in
+            .onChange(of:live) { _,_ in
                 if following { reader.scrollTo("bottom",anchor:.bottom) }
             }
             .overlay(alignment:.bottom) {
@@ -69,8 +73,8 @@ struct ConversationFeed: View {
     }
 
     private func refreshBlocks() {
-        var entries = app.entries
-        if let preview = app.activityPreview { entries.append(preview) }
+        var entries = self.entries
+        if let preview = preview { entries.append(preview) }
         blocks = TimelineBlock.group(entries)
     }
 
@@ -94,7 +98,7 @@ struct ConversationFeed: View {
         } else if entry.title == "Sauger" {
             VStack(alignment:.leading,spacing:8) {
                 ChatMarkdownView(source:entry.text)
-                if block.finalReply && !(entry.id == app.entries.last?.id && app.busy) {
+                if block.finalReply && !(entry.id == entries.last?.id && busy) {
                     MessageActions(entry:entry)
                 }
             }

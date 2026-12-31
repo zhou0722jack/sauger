@@ -1,5 +1,8 @@
 import XCTest
 import Foundation
+#if os(Windows)
+import WinSDK
+#endif
 @testable import SaugerCore
 
 final class IPAContainerTests: XCTestCase {
@@ -40,6 +43,63 @@ final class IPAContainerTests: XCTestCase {
         if secondApp { try zip.add("Payload/Other.app/Info.plist", plist) }
         _ = try zip.finish()
         return url
+    }
+
+    func testProjectAliasDigestAndReplacementGuards() async throws {
+        let fm = FileManager.default
+        let base = try tempRoot()
+        let root = base.appendingPathComponent("项目 空格")
+        let alias = base.appendingPathComponent("var")
+        let folder = "NativeBuild-\(UUID().uuidString)"
+        let output = root.appendingPathComponent(folder)
+        try fm.createDirectory(at: output, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: alias, withDestinationURL: root)
+        let project = try Workspace(alias)
+        let url = try fixture(output)
+        let path = folder + "/" + url.lastPathComponent
+        let digest = NativeZip.digest(try Data(contentsOf: url))
+        let store = IPAContainerStore(base: base.appendingPathComponent("storage"))
+        let item = try await store.importProjectArtifact(relativePath: path, expectedDigest: digest, in: project)
+        XCTAssertTrue(item.matchesBuildRecord)
+        let registry = LocalRunSessionRegistry()
+        let run = registry.create(action: "export_unsigned_ipa", mode: .unsignedExport, stage: .completed,
+            workspaceRoot: project.root, projectName: "Demo", targetPath: ".", bundleID: item.bundleID)
+        let record = try XCTUnwrap(registry.update(runID: run.id, workspaceRoot: project.root) {
+            $0.ok = true
+            $0.artifactPath = path
+            $0.artifactSHA256 = digest
+        })
+        let snapshot = try await store.snapshot(record, in: project)
+        XCTAssertEqual(NativeZip.digest(try Data(contentsOf: snapshot.url)), digest)
+        do { _ = try await LocalInstallPackage.verified(record, in: project); XCTFail("unsigned install") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("独立验签")) }
+        let hard = output.appendingPathComponent("hard.ipa")
+        #if os(Windows)
+        // Foundation's Windows linkItem creates a symbolic link, not a hard link.
+        let linked = hard.path.withCString(encodedAs: UTF16.self) { dest in
+            url.path.withCString(encodedAs: UTF16.self) { source in CreateHardLinkW(dest, source, nil) }
+        }
+        XCTAssertTrue(linked)
+        #else
+        try fm.linkItem(at: url, to: hard)
+        #endif
+        do { _ = try await store.importProjectArtifact(relativePath: path, expectedDigest: digest, in: project); XCTFail("hard link") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("导入项目原包")) }
+        try fm.removeItem(at: hard)
+        try Data(repeating: 7, count: 1024).write(to: url, options: .atomic)
+        do { _ = try await store.snapshot(record, in: project); XCTFail("replaced export") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("SHA-256")) }
+        let moved = base.appendingPathComponent("moved")
+        try fm.moveItem(at: output, to: moved)
+        try fm.createSymbolicLink(at: output, withDestinationURL: moved)
+        do { _ = try await store.importProjectArtifact(relativePath: path, expectedDigest: nil, in: project); XCTFail("symlink") }
+        catch { XCTAssertTrue(error.localizedDescription.contains("链接")) }
+        XCTAssertThrowsError(try IPAStage.run("暂存") {
+            throw NSError(domain: NSPOSIXErrorDomain, code: 13, userInfo: [NSFilePathErrorKey: "/private/secret"])
+        }) { error in
+            XCTAssertTrue(error.localizedDescription.contains("errno=13"))
+            XCTAssertFalse(error.localizedDescription.contains("secret"))
+        }
     }
 
     func testPickerProjectIsolationReexportDeletionAndTamper() async throws {

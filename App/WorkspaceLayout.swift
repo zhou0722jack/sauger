@@ -18,9 +18,7 @@ struct WorkspaceLayout: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var folded = Set<String>()
     @State private var expandedWorktrees = Set<String>()
-    @State private var expandedBotSubagents = Set<String>()
-    @State private var expandedChatSubagents = Set<String>()
-    @State private var inspectingSubagent: ConversationSubagent?
+    @State private var expandedBots = Set<String>()
     @State private var relativeClock = Date()
     @State private var sidebarSheet: SidebarSheet?
 
@@ -128,7 +126,7 @@ struct WorkspaceLayout: View {
                         .frame(minWidth:0,maxWidth:.infinity).clipped()
                 } else if !metrics.simulatorFullScreenCompact, let simulator = app.splitSimulator {
                     Divider()
-                    SplitSimulatorPane(controller:simulator,compactBackButton:false) { app.closeSplitSimulator() }
+                    SplitSimulatorPane(controller:simulator)
                         .frame(minWidth:0,maxWidth:.infinity).clipped()
                 } else if browserInline, let browser = app.browser {
                     Divider()
@@ -142,7 +140,7 @@ struct WorkspaceLayout: View {
                 }
             }
             if metrics.simulatorFullScreenCompact, let simulator = app.splitSimulator {
-                SplitSimulatorPane(controller:simulator,compactBackButton:true) { app.closeSplitSimulator() }
+                SplitSimulatorPane(controller:simulator)
                     .frame(maxWidth:.infinity,maxHeight:.infinity)
                     .background(Color.white)
                     .transition(.move(edge:.trailing))
@@ -216,7 +214,10 @@ struct WorkspaceLayout: View {
                                 }
                             }
                         },simulatorVisible:app.splitSimulator != nil,openSimulator:{
-                            if app.openSplitSimulator() {
+                            if let simulator = app.splitSimulator {
+                                simulator.detail = .operations
+                            } else if app.openSplitSimulator() {
+                                app.splitSimulator?.rerunPreview()
                                 withAnimation(.easeInOut(duration:0.18)) {
                                     tray = false
                                     tool = nil
@@ -315,15 +316,13 @@ struct WorkspaceLayout: View {
         .sheet(item:$activeGroupRoom,onDismiss:{ app.refreshBotGroups() }) { room in
             BotGroupRoomSheet(session:app,room:room)
         }
-        .sheet(item:$inspectingSubagent,onDismiss:{ app.refreshSubagentBindings() }) { item in
-            SubagentDetailSheet(item:item,session:app)
-        }
         .onChange(of:app.currentBot?.id) { previous,current in
             if current == nil {
                 botPanel = false
                 botPanelInSettings = false
                 botPanelSettingsSubpage = nil
             } else if previous != current {
+                if let current { expandedBots.insert(current) }
                 botPanelInSettings = false
                 botPanelSettingsSubpage = nil
             }
@@ -344,6 +343,7 @@ struct WorkspaceLayout: View {
             }
         }
         .onAppear {
+            if let id = app.currentBot?.id { expandedBots.insert(id) }
             relativeClock = Date()
             app.updateSidebar()
             chatStatus.prune()
@@ -495,7 +495,7 @@ struct WorkspaceLayout: View {
                         if !folded.contains("bots") || !search.isEmpty {
                             ForEach(matchedBots) { bot in
                                 sidebarBotRow(bot)
-                                sidebarBotBoundSubagents(bot)
+                                if expandedBots.contains(bot.id) { sidebarChats(bot) }
                             }
                             ForEach(matchedBotGroups) { room in
                                 sidebarBotGroupRow(room)
@@ -669,7 +669,16 @@ struct WorkspaceLayout: View {
         }()
         let noticeCount = app.botNotices[bot.id] ?? 0
         return Button {
-            openBotFromSidebar(bot)
+            withAnimation(.easeInOut(duration: 0.16)) {
+                if !expandedBots.insert(bot.id).inserted {
+                    expandedBots.remove(bot.id)
+                } else if !app.busy && !isSelected {
+                    // Keep the overlay open on compact screens so all chat rows remain tappable.
+                    let overlay = app.shelf
+                    openBotFromSidebar(bot)
+                    app.shelf = overlay
+                }
+            }
         } label: {
             HStack(spacing:11) {
                 ZStack(alignment:.bottomTrailing) {
@@ -704,15 +713,9 @@ struct WorkspaceLayout: View {
                                 .padding(.vertical,1)
                                 .background(Color.orange,in:Capsule())
                         }
-                        Image(systemName:"chevron.right")
+                        Image(systemName: expandedBots.contains(bot.id) ? "chevron.down" : "chevron.right")
                             .font(.system(size:10,weight:.semibold))
                             .foregroundStyle(muted.opacity(0.65))
-                    }
-                    if let modified = summary?.latestModified {
-                        Text(verbatim:SidebarRelativeTime.format(modified,relativeTo:relativeClock))
-                            .font(.system(size:11))
-                            .foregroundStyle(muted)
-                            .fixedSize()
                     }
                 }
             }
@@ -726,7 +729,6 @@ struct WorkspaceLayout: View {
             )
             .padding(.horizontal,6)
         }
-        .disabled(app.busy && !isSelected)
         .accessibilityIdentifier("bot-row-" + bot.id)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .contextMenu {
@@ -744,87 +746,67 @@ struct WorkspaceLayout: View {
     }
 
     @ViewBuilder
-    private func sidebarBotBoundSubagents(_ bot: BotIdentity) -> some View {
-        let grouped = app.subagents(forBotID: bot.id)
-        let totalCount = grouped.values.reduce(0) { $0 + $1.count }
-        if totalCount > 0 {
-            let isExpanded = expandedBotSubagents.contains(bot.id)
-            let runningCount = grouped.values.flatMap { $0 }.filter(\.isRunning).count
-            let homeID = app.botSummaries[bot.id]?.homeID
-            VStack(alignment: .leading, spacing: 2) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        if isExpanded { expandedBotSubagents.remove(bot.id) }
-                        else { expandedBotSubagents.insert(bot.id) }
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(muted)
-                            .frame(width: 12)
-                        Image(systemName: "person.2")
-                            .font(.system(size: 11))
-                            .foregroundStyle(runningCount > 0 ? Color.orange : muted)
-                        Text(runningCount > 0 ? "子代理 · \(runningCount) 个工作中（共 \(totalCount)）" : "子代理 · \(totalCount) 条")
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(runningCount > 0 ? Color.orange : muted)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.leading, 56)
-                    .padding(.trailing, 14)
-                    .padding(.vertical, 4)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("sidebar-bot-subagents-toggle-" + bot.id)
-
-                if isExpanded {
-                    ForEach(grouped.keys.sorted(), id: \.self) { convID in
-                        let items = grouped[convID] ?? []
-                        let label = (convID == homeID) ? "主聊天" : "任务会话 · \(convID.prefix(6))"
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(verbatim: label)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(muted)
-                                .padding(.leading, 68)
-                                .padding(.top, 2)
-                            ForEach(items) { item in
-                                sidebarSubagentItemRow(item, leadingIndent: 68)
-                            }
-                        }
-                    }
-                }
-            }
-            .padding(.bottom, 4)
+    private func sidebarChats(_ bot: BotIdentity) -> some View {
+        let chats = app.sidebarBotChats[bot.id] ?? []
+        let home = app.botSummaries[bot.id]?.homeID
+        let workers = ConversationSubagentQuery.flatten(app.subagents(forBotID: bot.id))
+        if home == nil {
+            botChatRow(bot, chat: nil, home: true)
+        }
+        ForEach(chats) { chat in
+            botChatRow(bot, chat: chat, home: chat.id == home)
+        }
+        ForEach(workers) { worker in
+            workerRow(worker, indent: 52, identifier: "sidebar-subagent-")
         }
     }
 
-    private func sidebarSubagentItemRow(_ item: ConversationSubagent, leadingIndent: CGFloat) -> some View {
-        Button {
-            inspectingSubagent = item
+    private func botChatRow(_ bot: BotIdentity, chat: Conversation?, home: Bool) -> some View {
+        let current = app.currentBot?.id == bot.id && app.currentID == chat?.id
+        let selected = current && app.workerChat == nil
+        let model = chat.flatMap { WorkspaceModelDefaults.chatModelOverride(chatID: $0.id) }
+            ?? (bot.model.isEmpty ? app.model : bot.model)
+        return Button {
+            do { try app.openBot(bot, chatID: chat?.id) }
+            catch { app.error = error.localizedDescription }
         } label: {
-            HStack(spacing: 6) {
-                ModelFamilyIcon(modelID: item.model, accented: item.isRunning)
-                    .frame(width: 13, height: 13)
-                Text(verbatim: item.taskName)
-                    .font(.system(size: 12.5, weight: item.isRunning ? .semibold : .regular))
-                    .foregroundStyle(Color.primary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Text(verbatim: item.compactStatusLabel)
-                    .font(.system(size: 11))
-                    .foregroundStyle(item.isRunning || item.isRetainedWithNotice ? Color.orange : (item.isCountdownActive ? mint : muted))
-                    .lineLimit(1)
-            }
-            .padding(.leading, leadingIndent)
-            .padding(.trailing, 14)
-            .padding(.vertical, 5)
-            .contentShape(Rectangle())
+            chatLabel(home ? "主聊天" : chat?.title ?? "", model: model, selected: selected,
+                      running: current && app.busy && app.sendingToWorker == nil, end: chat?.turnEndedAt)
         }
         .buttonStyle(.plain)
-        .accessibilityIdentifier("sidebar-subagent-" + item.rawID)
+        .padding(.leading, 52).padding(.trailing, 8)
+        .disabled(app.busy && !current)
+        .accessibilityIdentifier("sidebar-bot-chat-" + (chat?.id ?? bot.id))
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func workerRow(_ item: ConversationSubagent, indent: CGFloat, identifier: String) -> some View {
+        let selected = app.workerChat?.route == item.route
+        return Button {
+            app.openWorkerChat(item)
+        } label: {
+            chatLabel(item.taskName, model: item.model, selected: selected,
+                      running: item.isRunning, end: item.turnEndedAt)
+        }
+        .buttonStyle(.plain)
+        .padding(.leading, indent).padding(.trailing, 8)
+        .accessibilityIdentifier(identifier + item.rawID)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func chatLabel(_ title: String, model: String, selected: Bool, running: Bool, end: Date?) -> some View {
+        HStack(spacing: 7) {
+            ModelFamilyIcon(modelID: model).frame(width: 15, height: 15)
+            Text(verbatim: title).font(.system(size: 13.5, weight: selected ? .semibold : .regular)).lineLimit(1)
+            Spacer(minLength: 4)
+            if running { ProgressView().controlSize(.mini) }
+            else if let age = SidebarRelativeTime.sinceEnd(end, now: relativeClock) {
+                Text(verbatim: age).font(.caption).foregroundStyle(muted).fixedSize()
+            }
+        }
+        .padding(.horizontal, 8).frame(minHeight: 34)
+        .background(selected ? Color(white: 0.935) : .clear, in: RoundedRectangle(cornerRadius: 9))
+        .contentShape(Rectangle())
     }
 
     private func sidebarBotGroupRow(_ room: BotGroup) -> some View {
@@ -1176,22 +1158,11 @@ struct WorkspaceLayout: View {
                             modelID: effectiveModel,
                             selected: selected,
                             backgroundStatus: backgroundStatus,
-                            relativeClock: relativeClock,
-                            boundSubagents: app.subagents(forProjectConversationID: item.id),
-                            subagentsExpanded: expandedChatSubagents.contains(item.id),
-                            toggleSubagents: {
-                                withAnimation(.easeInOut(duration: 0.16)) {
-                                    if expandedChatSubagents.contains(item.id) {
-                                        expandedChatSubagents.remove(item.id)
-                                    } else {
-                                        expandedChatSubagents.insert(item.id)
-                                    }
-                                }
-                            },
-                            onInspectSubagent: { subagent in
-                                inspectingSubagent = subagent
-                            }
+                            relativeClock: relativeClock
                         )
+                        ForEach(app.subagents(forProjectConversationID: item.id)) { worker in
+                            workerRow(worker, indent: 60, identifier: "thread-subagent-")
+                        }
                     }
                 }
             }
@@ -1360,10 +1331,6 @@ private struct ConversationRow: View {
     let selected: Bool
     let backgroundStatus: ProjectChatStatus.Record?
     let relativeClock: Date
-    var boundSubagents: [ConversationSubagent] = []
-    var subagentsExpanded: Bool = false
-    var toggleSubagents: () -> Void = {}
-    var onInspectSubagent: (ConversationSubagent) -> Void = { _ in }
     @State private var title = ""
     @State private var renaming = false
     @State private var deleting = false
@@ -1371,11 +1338,11 @@ private struct ConversationRow: View {
     var body: some View {
         let isRunning = (selected && app.busy) || backgroundStatus?.isRunning == true
         let targetBusy = backgroundStatus?.isRunning == true
-        let displayDate = backgroundStatus?.updatedAt ?? item.modified
+        let highlighted = selected && app.workerChat == nil
 
         VStack(alignment: .leading, spacing: 2) {
             Button {
-                if selected { app.shelf = false; app.tab = 0 }
+                if selected { app.leaveWorkerChat(); app.shelf = false; app.tab = 0 }
                 else if !app.busy && !targetBusy { app.openThread(project:project,id:item.id) }
             } label: {
                 HStack(spacing:6) {
@@ -1390,24 +1357,23 @@ private struct ConversationRow: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                         .frame(maxWidth:.infinity,alignment:.leading)
-                    Text(verbatim: SidebarRelativeTime.format(displayDate, relativeTo: relativeClock))
-                        .font(.system(size:11.5))
-                        .foregroundStyle(muted)
-                        .fixedSize()
+                    if !isRunning, let age = SidebarRelativeTime.sinceEnd(item.turnEndedAt, now: relativeClock) {
+                        Text(verbatim: age).font(.system(size:11.5)).foregroundStyle(muted).fixedSize()
+                    }
                 }
                 .padding(.horizontal,8)
                 .padding(.vertical,6)
                 .frame(minHeight:32)
                 .contentShape(Rectangle())
                 .background(
-                    selected ? Color(white:0.935) : Color.clear,
+                    highlighted ? Color(white:0.935) : Color.clear,
                     in: RoundedRectangle(cornerRadius:9,style:.continuous)
                 )
             }
             .padding(.leading,38)
             .padding(.trailing,10)
             .accessibilityIdentifier("thread-\(item.id)")
-            .accessibilityAddTraits(selected ? .isSelected : [])
+            .accessibilityAddTraits(highlighted ? .isSelected : [])
             .accessibilityValue(backgroundStatus?.accessibilityDescription ?? "")
             .accessibilityHint(targetBusy ? "会话正在运行，完成后可打开" : (selected ? "当前会话" : "打开会话"))
             .disabled(!selected && (app.busy || targetBusy))
@@ -1420,58 +1386,6 @@ private struct ConversationRow: View {
                     .disabled(app.busy || targetBusy)
             }
 
-            if !boundSubagents.isEmpty {
-                let runningCount = boundSubagents.filter(\.isRunning).count
-                Button(action: toggleSubagents) {
-                    HStack(spacing: 5) {
-                        Image(systemName: subagentsExpanded ? "chevron.down" : "chevron.right")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(muted)
-                            .frame(width: 11)
-                        Image(systemName: "person.2")
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(runningCount > 0 ? Color.orange : muted)
-                        Text(runningCount > 0 ? "\(runningCount) 个子代理工作中" : "子代理 · \(boundSubagents.count)")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(runningCount > 0 ? Color.orange : muted)
-                        Spacer(minLength: 0)
-                    }
-                    .padding(.leading, 56)
-                    .padding(.trailing, 14)
-                    .padding(.vertical, 3)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .accessibilityIdentifier("thread-subagents-toggle-\(item.id)")
-
-                if subagentsExpanded {
-                    ForEach(boundSubagents) { subagent in
-                        Button {
-                            onInspectSubagent(subagent)
-                        } label: {
-                            HStack(spacing: 6) {
-                                ModelFamilyIcon(modelID: subagent.model, accented: subagent.isRunning)
-                                    .frame(width: 12, height: 12)
-                                Text(verbatim: subagent.taskName)
-                                    .font(.system(size: 12, weight: subagent.isRunning ? .semibold : .regular))
-                                    .foregroundStyle(Color.primary)
-                                    .lineLimit(1)
-                                Spacer(minLength: 4)
-                                Text(verbatim: subagent.compactStatusLabel)
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(subagent.isRunning ? Color.orange : muted)
-                                    .lineLimit(1)
-                            }
-                            .padding(.leading, 68)
-                            .padding(.trailing, 14)
-                            .padding(.vertical, 4)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("thread-subagent-\(subagent.rawID)")
-                    }
-                }
-            }
         }
         .alert("重命名会话",isPresented:$renaming) {
             TextField("名称",text:$title)

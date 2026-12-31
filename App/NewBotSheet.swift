@@ -295,6 +295,31 @@ struct NewBotSheet: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("new-bot-use-template")
 
+            if let appliedTemplate, appliedTemplate.isComponentTemplate {
+                let status = BotTemplates.recommendedComponentStatus(for: appliedTemplate)
+                if !status.installed.isEmpty || !status.missing.isEmpty {
+                    Divider().padding(.leading, 16).opacity(0.6)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("预设推荐组件（不自动开启写/委派或连接器）")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(muted)
+                        if !status.installed.isEmpty {
+                            Text("创建时自动启用：\(status.installed.joined(separator: "、"))")
+                                .font(.caption)
+                                .foregroundStyle(Color(red: 0.12, green: 0.50, blue: 0.32))
+                        }
+                        if !status.missing.isEmpty {
+                            Text("尚未安装（可在组件中心导入）：\(status.missing.joined(separator: "、"))")
+                                .font(.caption)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                }
+            }
+
             if appliedTemplate != nil {
                 Divider().padding(.leading, 16).opacity(0.6)
                 Button(role: .destructive) {
@@ -353,6 +378,14 @@ struct NewBotSheet: View {
                 let checked = try draft.validated(among: existing)
                 try store.upsert(checked)
                 return checked
+            }
+            if let template = appliedTemplate, template.isComponentTemplate {
+                do {
+                    try BotTemplates.applyTemplateArtifacts(template, toBotID: created.id, botStore: store)
+                } catch {
+                    try? store.deleteBot(created.id)
+                    throw error
+                }
             }
             if let target = selectedWorkspaceTarget {
                 do {
@@ -478,7 +511,7 @@ struct BotTemplatePickerSheet: View {
     private let sheetSurface = Color(red: 0.955, green: 0.955, blue: 0.965)
 
     private var filteredTemplates: [BotTemplates.Template] {
-        BotTemplates.all.filter { template in
+        BotTemplates.allTemplates().filter { template in
             (selectedCategory == nil || template.category == selectedCategory) && template.matches(query)
         }
     }
@@ -525,9 +558,14 @@ struct BotTemplatePickerSheet: View {
                                                             circular: false
                                                         )
                                                         VStack(alignment: .leading, spacing: 2) {
-                                                            Text(verbatim: template.name)
-                                                                .font(.system(size: 15, weight: .medium))
-                                                                .foregroundStyle(Color.primary)
+                                                            HStack(spacing: 6) {
+                                                                Text(verbatim: template.name)
+                                                                    .font(.system(size: 15, weight: .medium))
+                                                                    .foregroundStyle(Color.primary)
+                                                                if template.isComponentTemplate {
+                                                                    SettingsBadge(text: "组件", tone: .positive)
+                                                                }
+                                                            }
                                                             Text(verbatim: template.tagline)
                                                                 .font(.caption)
                                                                 .foregroundStyle(muted)
@@ -707,6 +745,37 @@ private struct BotTemplatePreviewPage: View {
                                 }
                                 if let schedule = template.suggestedSchedule {
                                     SettingsBadge(text: schedule, tone: .neutral)
+                                }
+                            }
+                        }
+                    }
+                    if template.isComponentTemplate {
+                        Divider().opacity(0.5)
+                        let status = BotTemplates.recommendedComponentStatus(for: template)
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("来源组件")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(muted)
+                            HStack(spacing: 6) {
+                                SettingsBadge(text: template.sourceComponentID ?? "", tone: .positive)
+                                if let ver = template.sourceComponentVersion {
+                                    SettingsBadge(text: "v\(ver)", tone: .neutral)
+                                }
+                            }
+                            if !template.recommendedComponents.isEmpty {
+                                Text("推荐组件")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(muted)
+                                    .padding(.top, 4)
+                                if !status.installed.isEmpty {
+                                    Text("已安装（创建时自动启用）：\(status.installed.joined(separator: "、"))")
+                                        .font(.caption)
+                                        .foregroundStyle(Color(red: 0.12, green: 0.50, blue: 0.32))
+                                }
+                                if !status.missing.isEmpty {
+                                    Text("未安装（仅提示，可在组件中心导入）：\(status.missing.joined(separator: "、"))")
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
                                 }
                             }
                         }

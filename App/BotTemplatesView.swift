@@ -4,11 +4,12 @@ import SwiftUI
 struct BotTemplatesView: View {
     @ObservedObject var session: Session
     let onSelect: (BotIdentity) -> Void
+    var onSelectTemplate: ((BotIdentity, BotTemplates.Template) -> Void)? = nil
     @State private var query = ""
     @State private var issue = ""
 
     private var results: [BotTemplates.Template] {
-        BotTemplates.all.filter { $0.matches(query) }
+        BotTemplates.allTemplates().filter { $0.matches(query) }
     }
 
     var body: some View {
@@ -57,12 +58,38 @@ struct BotTemplatesView: View {
                     Text("可以这样问").font(.caption).foregroundStyle(.secondary)
                     Text(template.example).font(.subheadline).textSelection(.enabled)
                 }
-                Text("创建 Bot 不会连接外部账号、授予权限或开启自动化。")
+                if template.isComponentTemplate {
+                    let status = BotTemplates.recommendedComponentStatus(for: template)
+                    VStack(alignment:.leading,spacing:4) {
+                        Text("组件来源").font(.caption).foregroundStyle(.secondary)
+                        Text(verbatim: "\(template.sourceComponentID ?? "") · v\(template.sourceComponentVersion ?? "")")
+                            .font(.caption.monospaced())
+                    }
+                    if !template.recommendedComponents.isEmpty {
+                        VStack(alignment:.leading,spacing:4) {
+                            Text("推荐组件（创建时自动为该 Bot 启用已安装项）").font(.caption).foregroundStyle(.secondary)
+                            if !status.installed.isEmpty {
+                                Text("已安装：\(status.installed.joined(separator: "、"))")
+                                    .font(.caption).foregroundStyle(.green)
+                            }
+                            if !status.missing.isEmpty {
+                                Text("未安装（仅提示，可在组件中心导入）：\(status.missing.joined(separator: "、"))")
+                                    .font(.caption).foregroundStyle(.orange)
+                            }
+                        }
+                    }
+                }
+                Text("创建 Bot 不会连接外部账号、授予写/委派权限或开启自动化。")
                     .font(.caption).foregroundStyle(.secondary)
                 Button {
                     do {
                         let bots = try BotStore.shared.bots()
-                        onSelect(try template.draft(existing:bots).validated(among:bots))
+                        let drafted = try template.draft(existing:bots).validated(among:bots)
+                        if let onSelectTemplate {
+                            onSelectTemplate(drafted, template)
+                        } else {
+                            onSelect(drafted)
+                        }
                     } catch { issue = error.localizedDescription }
                 } label: {
                     Label("使用此模板",systemImage:"plus.circle.fill")
@@ -76,7 +103,16 @@ struct BotTemplatesView: View {
             HStack(spacing:12) {
                 BotAvatarView(avatar:template.avatar,colorHex:BotAvatar.defaultColorHex,size:34,circular:false)
                 VStack(alignment:.leading,spacing:2) {
-                    Text(template.name).font(.body.weight(.medium))
+                    HStack(spacing:6) {
+                        Text(template.name).font(.body.weight(.medium))
+                        if template.isComponentTemplate {
+                            Text("组件")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal,6)
+                                .padding(.vertical,2)
+                                .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        }
+                    }
                     Text(template.tagline).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }

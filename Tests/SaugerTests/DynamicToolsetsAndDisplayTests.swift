@@ -35,12 +35,17 @@ private actor DynamicLoadingScriptRelay: Transport {
             XCTAssertFalse(names.contains("project_list"))
             XCTAssertFalse(names.contains("spawn_agent"))
             XCTAssertTrue(instructions.contains("load_toolset"))
+            XCTAssertTrue(instructions.contains("内置模拟器"))
+            XCTAssertTrue(instructions.contains("原生运行"))
+            XCTAssertTrue(instructions.contains("capabilities → native_run"))
             XCTAssertFalse(instructions.contains("In-app browser tools (browser_open"))
             return [try call(DynamicToolsets.toolName, ["toolset": "ios_build,browser"])]
         case 1:
             // Round 2: ios_build and browser are now unlocked; project_chats & subagents stay deferred!
             XCTAssertTrue(names.contains("native_build"))
             XCTAssertTrue(names.contains("app_runtime"))
+            XCTAssertTrue(instructions.contains(AppRuntimeTool.workflow))
+            XCTAssertTrue(instructions.contains(NativeBuild.buildGuidance))
             XCTAssertTrue(names.contains("browser_open"))
             XCTAssertFalse(names.contains("project_list"))
             XCTAssertFalse(names.contains("spawn_agent"))
@@ -73,12 +78,66 @@ private actor UnauthorizedLoaderRelay: Transport {
 }
 
 final class DynamicToolsetsAndDisplayTests: XCTestCase {
+    func testSimulatorWorkflowMatchesToolSchemasAndPermissionFilteredCatalog() throws {
+        let specs = ProjectSkills.specs() + [NativeBuild.spec, AppRuntimeTool.spec]
+        let guide = try XCTUnwrap(ProjectSkills.workflows(for: specs)["builtin:ios-runtime"])
+        let help = try XCTUnwrap(AppRuntimeTool.spec["description"] as? String)
+        XCTAssertTrue(guide.contains(AppRuntimeTool.workflow))
+        XCTAssertTrue(guide.contains(NativeBuild.buildGuidance))
+        XCTAssertTrue(help.contains(AppRuntimeTool.workflow))
+        XCTAssertTrue(help.contains("native_run = auto | live_process | sign_package | link | typecheck | preflight_only"))
+        XCTAssertTrue(help.contains("native_compile = typecheck | compile | link"))
+        for term in ["action=capabilities", "action=native_run", "stage=auto", "stage=live_process",
+                     "live_process_enabled", "live_process_preflight_passed", "blocked_by_platform",
+                     "launched_native_binary=true", "scene_activated=true", "guest_pid > 0", "run_status",
+                     "run_logs", "run_stop", "preview_validate checks compatibility only",
+                     "panel_open", "device_set", "preview_run", "ipa_run_request", "install_request"] {
+            XCTAssertTrue(guide.contains(term), term)
+        }
+        XCTAssertFalse(NativeBuild.help.contains("Native tools never launch"))
+        XCTAssertTrue(NativeBuild.help.contains("app_runtime"))
+        let params = try XCTUnwrap(AppRuntimeTool.spec["parameters"] as? Object)
+        let fields = try XCTUnwrap(params["properties"] as? [String: Object])
+        XCTAssertEqual(Set(fields.keys), ["action", "path", "stage", "sdk", "run_id", "offset", "limit", "device", "orientation", "zoom", "entry_id", "target", "text", "direction", "timeout_ms", "ipa_id"])
+        XCTAssertEqual(params["required"] as? [String], ["action"])
+        let actions = AppRuntimeTool.readOnlyActions.union(AppRuntimeTool.mutatingActions)
+        XCTAssertTrue(actions.isDisjoint(with: ["install", "import_ipa", "interactive_preview", "live_process"]))
+        for action in actions { XCTAssertTrue(help.contains(action), action) }
+        for (only, hidden) in [(AppRuntimeTool.spec, "native_build"), (NativeBuild.spec, "app_runtime")] {
+            let filtered = ProjectSkills.specs() + [only]
+            let catalog = DynamicToolsets.catalogGuidance(available: [.iosBuild], active: [], fullSpecs: filtered)
+            XCTAssertFalse(catalog.contains(hidden))
+            let skill = try XCTUnwrap(ProjectSkills.workflows(for: filtered)["builtin:ios-runtime"])
+            XCTAssertFalse(skill.contains(hidden))
+        }
+    }
+
     private func makeTempDir(_ label: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("sauger-dyn-\(label)-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: dir) }
         return dir
+    }
+
+    func testWorkflowCatalogRespectsFilteredToolsAndRestoredGroups() throws {
+        let specs = ProjectSkills.specs() + GitWorktrees.specs() + MCPTools.definitions + [AppRuntimeTool.spec]
+        let groups = DynamicToolsets.availableToolsets(in: specs)
+        XCTAssertEqual(Set(groups), [.worktrees, .mcp, .iosBuild])
+        let workflows = ProjectSkills.workflows(for: specs)
+        XCTAssertEqual(Set(workflows.keys), ["builtin:worktrees", "builtin:mcp", "builtin:ios-runtime"])
+        XCTAssertTrue(workflows["builtin:ios-runtime"]?.contains("run_logs") == true)
+        let catalog = DynamicToolsets.catalogGuidance(available: groups, active: [.mcp], fullSpecs: specs)
+        XCTAssertTrue(catalog.contains("worktree_create"))
+        XCTAssertFalse(catalog.contains("mcp_call_tool"))
+        XCTAssertFalse(catalog.contains("native_build"))
+        let restored = DynamicToolsets.previouslyActivated(in: [
+            ["type":"function_call", "name":"mcp_list_tools"], ["type":"function_call", "name":"worktree_list"]
+        ])
+        XCTAssertEqual(restored, [.worktrees, .mcp])
+        let visible = DynamicToolsets.visibleSpecs(from: specs, active: restored)
+        XCTAssertTrue(visible.contains { $0["name"] as? String == "mcp_call_tool" })
+        XCTAssertFalse(visible.contains { $0["name"] as? String == "app_runtime" })
     }
 
     func testDynamicLoadingDefersHeavyToolsetsUnlocksOnDemandRestoresFromHistoryAndAllProtocols() async throws {
@@ -141,12 +200,12 @@ final class DynamicToolsetsAndDisplayTests: XCTestCase {
         let loadRunning = try XCTUnwrap(emittedRunning.first { $0.0 == DynamicToolsets.toolName })
         let runningSkill = try XCTUnwrap(SaugerSkillActivity(tool: loadRunning.0, output: "处理中…", target: loadRunning.1))
         XCTAssertEqual(runningSkill.action, "正在加载技能")
-        XCTAssertEqual(runningSkill.detail, "iOS 原生编译与签名、内置浏览器")
+        XCTAssertEqual(runningSkill.detail, "iOS 内置模拟器、原生运行、编译与签名、内置浏览器")
 
         let loadDone = try XCTUnwrap(emittedDone.first { $0.0 == DynamicToolsets.toolName })
         let doneSkill = try XCTUnwrap(SaugerSkillActivity(tool: loadDone.0, output: loadDone.1, target: loadRunning.1))
         XCTAssertEqual(doneSkill.action, "已加载技能")
-        XCTAssertEqual(doneSkill.detail, "iOS 原生编译与签名、内置浏览器")
+        XCTAssertEqual(doneSkill.detail, "iOS 内置模拟器、原生运行、编译与签名、内置浏览器")
         XCTAssertTrue(loadDone.1.contains("In-app browser tools"))
 
         // Follow-up turn automatically restores activated toolsets from history

@@ -1,0 +1,133 @@
+import XCTest
+
+final class SimulatorImportTests: XCTestCase {
+    /// Run on iPad in landscape, with Files available and either Chinese or
+    /// English localization. No sample is selected and no signing is requested.
+    @MainActor
+    func testSingleDeviceCounterStateRotationAndPickerCancelRetry() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        let device = XCUIDevice.shared
+        device.orientation = .landscapeLeft
+        defer { device.orientation = .portrait }
+        app.launch()
+
+        func item(_ id: String) -> XCUIElement {
+            let element = app.descendants(matching: .any)[id].firstMatch
+            XCTAssertTrue(element.waitForExistence(timeout: 15), id)
+            return element
+        }
+        func sidebar(_ index: Int) {
+            let tab = app.descendants(matching: .any)["sidebar-\(index)"].firstMatch
+            if !tab.isHittable { item("workspace-menu").tap() }
+            item("sidebar-\(index)").tap()
+        }
+        sidebar(1)
+        item("new-project").tap()
+        let field = item("new-project-name")
+        field.tap()
+        field.typeText("Picker" + String(UUID().uuidString.prefix(8)))
+        item("new-project-submit").tap()
+        XCTAssertTrue(item("project-editor").wait(for: \.isEnabled, toEqual: true, timeout: 15))
+        item("project-editor").tap()
+        item("tree-add").tap()
+        app.buttons["新建文件"].tap()
+        item("tree-new-name").typeText("CounterApp.swift")
+        app.alerts.buttons["创建"].tap()
+        let editor = item("code-editor")
+        editor.tap()
+        editor.typeText("""
+        import SwiftUI
+        @main struct CounterApp: App {
+        var body: some Scene { WindowGroup { CounterView() } }
+        }
+        struct CounterView: View {
+        @State var count = 0
+        var body: some View {
+        VStack {
+        Text("Value: \\(count)")
+        Button("Increment") { count += 1 }
+        Button("Decrement") { count -= 1 }
+        Button("Reset") { count = 0 }
+        }
+        }
+        }
+        """)
+        item("editor-save").tap()
+        XCTAssertTrue(app.staticTexts["已保存"].waitForExistence(timeout: 10))
+        item("editor-done").tap()
+        sidebar(0)
+        func simulator() {
+            item("chat-actions").tap()
+            item("palette-simulator").tap()
+        }
+        func assertValue(_ value: Int) {
+            XCTAssertTrue(app.staticTexts["Value: \(value)"].waitForExistence(timeout: 10))
+        }
+        func tap(_ title: String) {
+            let button = app.buttons[title].firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 10))
+            XCTAssertTrue(button.isHittable)
+            button.tap()
+        }
+        func capture(_ name: String) {
+            let shot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            shot.name = name
+            shot.lifetime = .keepAlways
+            add(shot)
+        }
+        simulator()
+        assertValue(0)
+        XCTAssertFalse(app.buttons["simulator-ipa-import"].exists)
+        XCTAssertFalse(app.buttons["simulator-logs-clear"].exists)
+        XCTAssertFalse(app.buttons["simulator-close"].exists)
+        capture("Counter-iPhone")
+        tap("Increment")
+        assertValue(1)
+        tap("Decrement")
+        assertValue(0)
+        tap("Increment")
+        tap("Reset")
+        assertValue(0)
+        tap("Increment")
+        simulator()
+        let choice = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "机型")).firstMatch
+        XCTAssertTrue(choice.waitForExistence(timeout: 10))
+        choice.tap()
+        tap("iPad")
+        tap("完成")
+        assertValue(1)
+        device.orientation = .portrait
+        assertValue(1)
+        device.orientation = .landscapeLeft
+        assertValue(1)
+        capture("Counter-iPad")
+        tap("Increment")
+        assertValue(2)
+        tap("Decrement")
+        assertValue(1)
+        tap("Reset")
+        assertValue(0)
+        simulator()
+        item("runtime-library").tap()
+
+        let picker = item("simulator-ipa-import")
+        let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["取消", "Cancel"])).firstMatch
+        for attempt in 1...2 {
+            XCTAssertTrue(picker.wait(for: \.isEnabled, toEqual: true, timeout: 10))
+            picker.tap()
+            XCTAssertTrue(cancel.waitForExistence(timeout: 12), "Picker attempt \(attempt)")
+            cancel.tap()
+            XCTAssertTrue(cancel.waitForNonExistence(timeout: 12))
+            XCTAssertTrue(picker.wait(for: \.isEnabled, toEqual: true, timeout: 10))
+            if attempt == 1 { app.buttons["刷新列表"].firstMatch.tap() }
+        }
+        XCTAssertTrue(picker.isHittable)
+        tap("完成")
+        simulator()
+        item("runtime-signing").tap()
+        _ = item("simulator-project-autosign-toggle")
+        _ = item("simulator-export-unsigned-ipa")
+        _ = item("simulator-export-signed-ipa")
+    }
+}

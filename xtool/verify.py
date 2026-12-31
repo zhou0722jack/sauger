@@ -29,16 +29,20 @@ def check(ok, what):
         raise ValueError(f"Failed verification: {what}")
 
 
-def asset_probes(folder):
+def asset_probes_from_bytes(assets):
     probes = {}
     for name in EMBEDDED + DEFERRED:
-        data = (folder / name).read_bytes()
+        data = assets[name]
         offset = min(len(data) - 512, 32768)
         marker = data[offset:offset + 512]
         check(len(marker) == 512, name)
         probes[name] = dict(marker=base64.b64encode(marker).decode(), offset=offset,
                             size=len(data), sha256=hashlib.sha256(data).hexdigest())
     return probes
+
+
+def asset_probes(folder):
+    return asset_probes_from_bytes({name: (folder / name).read_bytes() for name in EMBEDDED + DEFERRED})
 
 
 def commands(data):
@@ -57,7 +61,7 @@ def string_arg(command):
     return command[offset:].split(b"\0", 1)[0].decode()
 
 
-def check_macho(data, main, native=False, library=None):
+def check_macho(data, main, native=False, library=None, lite=False):
     magic, arch, _, kind = struct.unpack_from("<4I", data)
     check((magic, arch, kind) == (0xfeedfacf, 0x100000c, 2 if main else 6), "arm64 Mach-O type")
     versions, deps, paths = [], [], []
@@ -74,8 +78,10 @@ def check_macho(data, main, native=False, library=None):
     check(len(versions) == 1 and versions[0][0] == 2, "iPhoneOS platform")
     check(versions[0][1] == 17 << 16 if main else versions[0][1] <= 17 << 16, "minimum iOS")
     check(not any("PrivateFrameworks" in dep for dep in deps), f"unexpected PrivateFrameworks link: {deps}")
+    if lite:
+        check(not any("NodeMobile" in dep for dep in deps), f"unexpected NodeMobile link in lite build: {deps}")
     extra = [dep for dep in deps if not dep.startswith(("/System/Library/", "/usr/lib/"))]
-    expected = {"@rpath/" + NODE[11:]} if main else set()
+    expected = set() if (not main or lite) else {"@rpath/" + NODE[11:]}
     if main and native:
         expected |= {f"@rpath/{f}.framework/{f}" for f in nyxian.FRAMEWORKS}
     if library == "CoreCompiler.framework/CoreCompiler":
@@ -86,12 +92,23 @@ def check_macho(data, main, native=False, library=None):
         check(set(extra) <= {"@rpath/" + f for f in nyxian.LIBS if f.endswith(".dylib")}, library)
         expected = set(extra)
     check(set(extra) == expected, f"dependencies {extra}")
-    if not library:
+    if not library and not lite:
         check("@executable_path/Frameworks" in paths, "framework search path")
     check(all(p.startswith(("@executable_path/", "@loader_path", "/usr/lib/")) for p in paths), paths)
     if main:
-        for symbol in (b"_sg_runtime_execute", b"_sg_git_action", b"_git_repository_open", b"_sg_node_host"):
+        required_symbols = [
+            b"_sg_runtime_execute",
+            b"_sg_git_action",
+            b"_git_repository_open",
+            b"_sg_mcp_wasi_call",
+            b"_sg_component_runtimes_sync",
+        ]
+        if not lite:
+            required_symbols.append(b"_sg_node_host")
+        for symbol in required_symbols:
             check(symbol in data, symbol)
+        if lite:
+            check(b"_sg_node_host" not in data, b"unexpected _sg_node_host in lite build")
 
 
 def symbol_names(data, imported):
@@ -304,8 +321,13 @@ def verify(ipa, report):
         check(len(names) == len(set(names)), "duplicate paths")
         check(all(n.startswith(ROOT) and ".." not in n.split("/") and "\\" not in n for n in names), "Payload")
         items = {n[len(ROOT):] for n in names}
+        lite = bool(report.get("lite"))
         native = "nyxian" in report
         live_process = "liveProcess" in report
+        check(not (lite and native), "lite and nyxian are mutually exclusive")
+        if lite:
+            check(not any("NodeMobile" in n for n in names), "unexpected NodeMobile in lite IPA")
+            check(ROOT + "Notices/languages/node-mobile.txt" not in names, "unexpected node-mobile notice in lite IPA")
         libs, extra = check_nyxian(z, report["nyxian"]) if native else (set(), set())
         lp_bins, lp_extra = check_liveprocess(
             z, report["liveProcess"], report["bundle"], selected_sdk=report.get("selectedSDK")
@@ -320,15 +342,24 @@ def verify(ipa, report):
                 check(hashlib.sha256(raw).hexdigest() == report["botMascots"][rel], rel + " digest")
             check(z.getinfo(ROOT + "Notices/orca/LICENSE.txt").file_size > 0, "orca license notice")
             mascots = expected_mascots
+        base_items = {"Sauger", "Info.plist", "AppIcon.png"}
+        if not lite:
+            base_items |= {NODE, "Frameworks/NodeMobile.framework/Info.plist"}
         check({n for n in items if not n.startswith("Notices/")} ==
-              {"Sauger", "Info.plist", "AppIcon.png", NODE, "Frameworks/NodeMobile.framework/Info.plist"}
+              base_items
               | {n for n in extra if not n.startswith("Notices/")}
               | {n for n in lp_extra if not n.startswith("Notices/")}
               | mascots,
               "app contents, signatures, frameworks")
-        for name in ("libgit2/libgit2-COPYING.txt", "languages/node-mobile.txt", "languages/go.txt",
-                     "languages/yaegi.txt", "languages/esbuild.txt", "languages/wazero.txt",
-                     "languages/xsys.txt", "languages/runno.txt", "languages/compiler-sfc.txt"):
+        required_notices = (
+            ("libgit2/libgit2-COPYING.txt", "languages/go.txt", "languages/esbuild.txt",
+             "languages/wazero.txt", "languages/xsys.txt")
+            if lite else
+            ("libgit2/libgit2-COPYING.txt", "languages/node-mobile.txt", "languages/go.txt",
+             "languages/yaegi.txt", "languages/esbuild.txt", "languages/wazero.txt",
+             "languages/xsys.txt", "languages/runno.txt", "languages/compiler-sfc.txt")
+        )
+        for name in required_notices:
             check(z.getinfo(ROOT + "Notices/" + name).file_size > 0, name)
         binaries = set()
         for item in z.infolist():
@@ -338,7 +369,10 @@ def verify(ipa, report):
                 if f.read(4) in (bytes.fromhex("cffaedfe"), bytes.fromhex("cafebabe")):
                     binaries.add(item.filename[len(ROOT):])
                     check(mode & 0o111 == 0o111, item.filename + " executable")
-        check(binaries == {"Sauger", NODE} | libs | lp_bins, "arm64 binaries")
+        expected_bins = {"Sauger"} | libs | lp_bins
+        if not lite:
+            expected_bins.add(NODE)
+        check(binaries == expected_bins, "arm64 binaries")
         info = plistlib.loads(z.read(ROOT + "Info.plist"))
         check(not re.search(r"\$[(\{]", str(info)), "unexpanded plist variables")
         expected = dict(CFBundleIdentifier=report["bundle"], CFBundleVersion=report["build"],
@@ -356,11 +390,12 @@ def verify(ipa, report):
         check("UILaunchScreen" in info and "UISceneConfigurations" in info["UIApplicationSceneManifest"], "scene")
         for key in ("NSMicrophoneUsageDescription", "NSSpeechRecognitionUsageDescription"):
             check(re.search("[\u4e00-\u9fff]", info[key]), key)
-        node = z.read(ROOT + NODE)
-        check_macho(node, False)
-        check(hashlib.sha256(node).hexdigest() == NODE_SHA256, "NodeMobile Xcode Release digest")
+        if not lite:
+            node = z.read(ROOT + NODE)
+            check_macho(node, False)
+            check(hashlib.sha256(node).hexdigest() == NODE_SHA256, "NodeMobile Xcode Release digest")
         data = z.read(ROOT + "Sauger")
-        check_macho(data, True, native)
+        check_macho(data, True, native, lite=lite)
         check(b"sauger-local-xtool/release-" not in data, "local build paths")
         check(b"https://nyxian.app/bootstrap/iPhoneOS26.5.sdk.zip" in data, "manual SDK preset")
         check(b"357fa38f5985f838998e9897b48b14c4adcd0e40241e12b5ef41b50bf75e5bbb" in data, "SDK archive pin")
@@ -381,6 +416,9 @@ def verify(ipa, report):
                 b"_sg_guest_set_foreground",
                 b"_sg_guest_terminate",
                 b"_sg_guest_is_running",
+                b"_sg_dynamic_compiler_load_json",
+                b"_sg_dynamic_compiler_is_loaded",
+                b"_sg_dynamic_compiler_step",
             ):
                 check(marker in data, "missing LiveProcess bridge symbol " + marker.decode())
         if "selectedSDK" in report:
@@ -401,7 +439,7 @@ def verify(ipa, report):
         for name in EMBEDDED + DEFERRED:
             probe = report["assets"][name]
             index = data.find(base64.b64decode(probe["marker"]))
-            if name in DEFERRED:
+            if lite or name in DEFERRED:
                 check(index == -1, "unexpected " + name)
             else:
                 start = index - probe["offset"]
@@ -409,20 +447,32 @@ def verify(ipa, report):
                 check(start >= 0 and hashlib.sha256(block).hexdigest() == probe["sha256"], "embedded " + name)
     digest = hashlib.sha256(ipa.read_bytes()).hexdigest()
     check(report["size"] == ipa.stat().st_size and report["sha256"] == digest, "IPA digest")
-    print(f"Verified unsigned iOS 17 arm64, NodeMobile, native Git and WASI. {report['size']} bytes  SHA256 {digest}")
+    if lite:
+        check(report["size"] < 25_000_000, f"lite IPA exceeds 25 MB budget: {report['size']} bytes")
+        print(f"Verified unsigned Lite iOS 17 arm64 (no NodeMobile, no embedded WASI/frontend), native Git and WASI shell. {report['size']} bytes  SHA256 {digest}")
+    else:
+        print(f"Verified unsigned iOS 17 arm64, NodeMobile, native Git and WASI. {report['size']} bytes  SHA256 {digest}")
 
 
 if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
+    parser.add_argument("--lite", action="store_true")
     parser.add_argument("--nyxian", action="store_true")
     parser.add_argument("--live-process", action="store_true")
     parser.add_argument("--sdk-version", type=local_sdk.version_arg)
     args = parser.parse_args()
+    if args.lite and args.nyxian:
+        parser.error("--lite cannot be combined with --nyxian")
+    lite = args.lite
     native = args.nyxian
     live_process = args.live_process
     dist = Path(__file__).resolve().parent / "dist"
-    if native and live_process:
+    if lite and live_process:
+        dist /= "lite-liveprocess"
+    elif lite:
+        dist /= "lite"
+    elif native and live_process:
         dist /= "mdk-liveprocess"
     elif native:
         dist /= "mdk"
@@ -432,6 +482,7 @@ if __name__ == "__main__":
         dist /= "iphoneos-" + args.sdk_version
     archive = dist / "Sauger-unsigned.ipa"
     metadata = json.loads((dist / "build.json").read_text())
+    check(lite == bool(metadata.get("lite")), "lite build variant")
     check(native == ("nyxian" in metadata), "nyxian build variant")
     check(live_process == ("liveProcess" in metadata), "live-process build variant")
     if args.sdk_version:

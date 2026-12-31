@@ -1109,6 +1109,11 @@ enum ModelIconFamily: Equatable, Sendable {
 }
 
 enum SidebarRelativeTime {
+    static func sinceEnd(_ end: Date?, now: Date = Date()) -> String? {
+        guard let end, now.timeIntervalSince(end) >= 60 else { return nil }
+        return format(end, relativeTo: now)
+    }
+
     static func format(_ date: Date, relativeTo now: Date = Date()) -> String {
         let seconds = max(0, now.timeIntervalSince(date))
         if seconds < 60 { return "刚刚" }

@@ -33,6 +33,12 @@ enum BotTemplates {
         let suggestedConnectors: [String]
         let suggestedSchedule: String?
         let needsSetup: String?
+        let soulContent: String?
+        let recommendedComponents: [String]
+        let sourceComponentID: String?
+        let sourceComponentVersion: String?
+
+        var isComponentTemplate: Bool { sourceComponentID != nil }
 
         init(
             _ id: String,
@@ -49,7 +55,11 @@ enum BotTemplates {
             exampleLines: [String] = [],
             connectors: [String] = [],
             schedule: String? = nil,
-            needsSetup: String? = nil
+            needsSetup: String? = nil,
+            soulContent: String? = nil,
+            recommendedComponents: [String] = [],
+            sourceComponentID: String? = nil,
+            sourceComponentVersion: String? = nil
         ) {
             self.id = id
             self.category = category
@@ -67,6 +77,10 @@ enum BotTemplates {
             self.suggestedConnectors = connectors
             self.suggestedSchedule = schedule
             self.needsSetup = needsSetup
+            self.soulContent = soulContent
+            self.recommendedComponents = recommendedComponents
+            self.sourceComponentID = sourceComponentID
+            self.sourceComponentVersion = sourceComponentVersion
         }
 
         /// Produces a fresh editable draft without authorizing connectors,
@@ -108,7 +122,9 @@ enum BotTemplates {
                 reports,
                 needs,
                 example,
-                suggestedConnectors.joined(separator: " ")
+                suggestedConnectors.joined(separator: " "),
+                sourceComponentID ?? "",
+                recommendedComponents.joined(separator: " ")
             ]
             let text = fields.joined(separator: " ")
             return query.split(whereSeparator: \.isWhitespace).allSatisfy {
@@ -473,4 +489,178 @@ enum BotTemplates {
             ]
         )
     ]
+
+    // MARK: - ComponentCore Agent Presets Integration
+
+    struct ComponentSetupOutcome: Equatable, Sendable {
+        let wroteSoul: Bool
+        let enabledRecommendedComponents: [String]
+        let missingRecommendedComponents: [String]
+    }
+
+    static func normalizedCategory(_ raw: String?) -> Category {
+        guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !key.isEmpty else {
+            return .coding
+        }
+        switch key {
+        case "coding", "code", "dev", "development", "programming", "编程开发":
+            return .coding
+        case "planning", "plan", "pm", "项目规划":
+            return .planning
+        case "release", "deploy", "ci", "发布管理":
+            return .release
+        case "support", "help", "triage", "用户支持":
+            return .support
+        case "operations", "ops", "sre", "运维":
+            return .operations
+        case "personal", "assistant", "个人助手":
+            return .personal
+        default:
+            return .coding
+        }
+    }
+
+    static func normalizedMascot(_ raw: String?) -> String {
+        if let candidate = raw?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+           BotAvatar.isValidMascotID(candidate) {
+            return candidate
+        }
+        return "B1"
+    }
+
+    /// Resolves all active `.trusted` Agent preset components from `ComponentCore` into safe
+    /// read-only `Template` entries (never granting write access, delegation, connectors, or schedules).
+    static func componentTemplates(
+        componentCore: ComponentCore = .shared,
+        projectKey: String? = nil,
+        botID: String? = nil
+    ) -> [Template] {
+        let active = componentCore.activeAgentPresets(projectKey: projectKey, botID: botID)
+        var result = [Template]()
+        for component in active {
+            guard component.isActive,
+                  component.trustState == .trusted,
+                  let payload = component.manifest.agent else {
+                continue
+            }
+            // Enforce strict security boundary: never load any preset attempting privilege escalation.
+            if let policy = payload.defaultPolicy {
+                guard !policy.canWrite && !policy.canDelegate && policy.connectors.isEmpty else {
+                    continue
+                }
+            }
+            guard let (soulText, _) = try? ComponentCore.readTrustedTextFile(
+                in: component,
+                relativePath: payload.soul,
+                maxBytes: BotDocuments.maxBytes
+            ) else {
+                continue
+            }
+            let trimmedSoul = soulText.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedSoul.isEmpty else { continue }
+
+            let mascot = normalizedMascot(payload.mascot)
+            let category = normalizedCategory(payload.category)
+            let summary = component.manifest.summary
+            let setupHint: String? = payload.recommendedComponents.isEmpty
+                ? nil
+                : "推荐组件：\(payload.recommendedComponents.joined(separator: "、"))（创建时仅自动启用本机已安装且已信任的组件）。"
+
+            result.append(Template(
+                "component:\(component.id)",
+                category,
+                mascot: mascot,
+                emoji: "🧩",
+                component.manifest.name,
+                tagline: summary,
+                summary,
+                watches: "你指定的工作区代码与文档资料",
+                reports: "发起对话或提交待分析内容时",
+                "工作区相关源码或文档（默认只读，不会自动开启写权限、委派、联网连接器或定时任务）",
+                "按照「\(component.manifest.name)」的规则检查当前代码并列出改进建议。",
+                exampleLines: [
+                    "来源组件：\(component.id) v\(component.manifest.version)",
+                    "创建后将自动写入专属 SOUL.md，并保持默认只读安全策略。"
+                ],
+                connectors: [],
+                schedule: nil,
+                needsSetup: setupHint,
+                soulContent: soulText,
+                recommendedComponents: payload.recommendedComponents,
+                sourceComponentID: component.id,
+                sourceComponentVersion: component.manifest.version
+            ))
+        }
+        return result
+    }
+
+    /// Returns merged catalog of active imported Agent component presets plus the 24 built-in templates.
+    static func allTemplates(
+        componentCore: ComponentCore = .shared,
+        projectKey: String? = nil,
+        botID: String? = nil
+    ) -> [Template] {
+        componentTemplates(componentCore: componentCore, projectKey: projectKey, botID: botID) + all
+    }
+
+    /// Splits a template's `recommendedComponents` into currently installed trusted IDs vs missing IDs.
+    static func recommendedComponentStatus(
+        for template: Template,
+        componentCore: ComponentCore = .shared
+    ) -> (installed: [String], missing: [String]) {
+        guard !template.recommendedComponents.isEmpty else { return ([], []) }
+        let trustedIDs = Set(
+            componentCore.allComponents()
+                .filter { $0.trustState == .trusted }
+                .map(\.id)
+        )
+        var installed = [String]()
+        var missing = [String]()
+        for compID in template.recommendedComponents {
+            if trustedIDs.contains(compID) {
+                installed.append(compID)
+            } else {
+                missing.append(compID)
+            }
+        }
+        return (installed, missing)
+    }
+
+    /// Applies component preset artifacts when creating a new Bot:
+    /// 1. Explicitly persists a safe read-only policy (`canWrite = false`, `canDelegate = false`),
+    ///    never enabling connectors or schedules.
+    /// 2. Writes `SOUL.md` into the Bot's private `BotDocuments`.
+    /// 3. Enables ONLY currently installed & `.trusted` `recommended_components` for this Bot.
+    @discardableResult
+    static func applyTemplateArtifacts(
+        _ template: Template,
+        toBotID botID: String,
+        componentCore: ComponentCore = .shared,
+        botStore: BotStore = .shared,
+        documentsDirectory: URL? = nil
+    ) throws -> ComponentSetupOutcome {
+        // Strict security invariant: never auto-grant write, delegate, connectors, or schedules.
+        try BotGates.save(BotPolicy(mode: .readOnly, canDelegate: false), botID: botID, store: botStore)
+
+        var wroteSoul = false
+        if let soul = template.soulContent, !soul.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let docs = try BotDocuments(botID: botID, directory: documentsDirectory)
+            let initial = try docs.read()
+            _ = try docs.save(soul: soul, memory: initial.memory, replacing: initial)
+            wroteSoul = true
+        }
+
+        let status = recommendedComponentStatus(for: template, componentCore: componentCore)
+        var enabled = [String]()
+        for compID in status.installed {
+            try componentCore.setBotEnabled(true, botID: botID, componentID: compID)
+            enabled.append(compID)
+        }
+        return ComponentSetupOutcome(
+            wroteSoul: wroteSoul,
+            enabledRecommendedComponents: enabled,
+            missingRecommendedComponents: status.missing
+        )
+    }
 }

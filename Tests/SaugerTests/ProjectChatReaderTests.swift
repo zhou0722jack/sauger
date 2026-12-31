@@ -122,9 +122,9 @@ final class ProjectChatReaderTests: XCTestCase {
 
         let target = try journal.createDetached(scope: alphaScope, title: "历史排查")
         try journal.rename(target, title: "历史排查\n伪造标题行")
-        try journal.saveDraft("保密草稿内容", id: target)
         let longText = String(repeating: "汉", count: 2_000)
         try journal.begin("问题1", id: target)
+        try journal.saveDraft("保密草稿内容", id: target)
         try journal.write(Entry("exec_command", "secret tool output", kind: .tool), id: target)
         try journal.write(Entry("思考摘要", "internal reasoning", kind: .thinking), id: target)
         try journal.write(Entry("计划", "internal plan", kind: .activity), id: target)

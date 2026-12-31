@@ -16,6 +16,86 @@ final class SimulatorRuntimeTests: XCTestCase {
         try Data(content.utf8).write(to: file)
     }
 
+    func testCounterRotatesAndSwitchesModelsWithoutLosingState() throws {
+        let ws = try makeWorkspace()
+        try write(ws, "CounterApp.swift", """
+        import SwiftUI
+        @main struct CounterApp: App {
+            var body: some Scene { WindowGroup { CounterView() } }
+        }
+        struct CounterView: View {
+            @State private var count = 0
+            var body: some View {
+                VStack {
+                    Text("计数：\\(count)")
+                    Button("加一") { count += 1 }
+                    Button("减一") { count -= 1 }
+                    Button("重置") { count = 0 }
+                    SecureField("密码", text: .constant(""))
+                }
+            }
+        }
+        """)
+        let entry = try XCTUnwrap(try SimulatorScanner.scan(workspace: ws).first)
+        let session = try SimulatorSession(workspace: ws, entry: entry)
+        var value = 0
+        for pad in [false, true] {
+            for landscape in [false, true] {
+                let device = SimulatorDevice(pad: pad, landscape: landscape)
+                let size = CGSize(width: 340, height: 478)
+                let scale = device.scale(in: size)
+                XCTAssertLessThanOrEqual(device.canvasWidth * scale, size.width + 0.001)
+                XCTAssertLessThanOrEqual(device.canvasHeight * scale, size.height + 0.001)
+                XCTAssertEqual(device.width > device.height, landscape)
+                XCTAssertFalse(device.housing.marks.isEmpty)
+                XCTAssertEqual(device.status.marks.contains {
+                    if case .box(_, _, let w, let h, _) = $0.outline { return (w == 126 && h == 37) || (h == 126 && w == 37) }
+                    return false
+                }, !pad)
+                for (action, expected) in [("加一",value+1), ("减一",value), ("重置",0), ("加一",1)] {
+                    let before = SimulatorInspection(try XCTUnwrap(session.snapshot))
+                    XCTAssertTrue(before.labels.contains("计数：\(value)"))
+                    let button = try XCTUnwrap(before.buttons.first { $0.value == action })
+                    session.tapButton(actionID: button.key)
+                    value = expected
+                    let after = SimulatorInspection(try XCTUnwrap(session.snapshot))
+                    XCTAssertTrue(after.labels.contains("计数：\(expected)"))
+                    XCTAssertTrue(after.inputs.isEmpty)
+                }
+            }
+        }
+    }
+
+    func testRuntimeApprovalIsolationAndRedactedUTF8Pages() async throws {
+        let ws = try makeWorkspace()
+        let isolated = try makeWorkspace(mode: .botIsolated)
+        for action in AppRuntimeTool.panelActions {
+            do {
+                _ = try await AppRuntimeTool.run(["action":action], workspace: ws, shellEnabled: true,
+                    approve: { _,_ in throw Failure("denied") })
+                XCTFail("approval ignored")
+            } catch { XCTAssertEqual(error.localizedDescription, "denied") }
+            do {
+                _ = try await AppRuntimeTool.run(["action":action], workspace: isolated, shellEnabled: true,
+                    approve: { _,_ in XCTFail("isolated command reached approval") })
+                XCTFail("isolation ignored")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("隔离")) }
+        }
+        let registry = LocalRunSessionRegistry()
+        let run = registry.create(action: "preview_run", mode: .interactivePreview, stage: .preparing,
+            workspaceRoot: ws.root, projectName: "demo", targetPath: ".", bundleID: "", initialLog: "开始🚀 password=hidden 结束")
+        var offset = 0, result = ""
+        while offset < run.logs.utf8.count {
+            let page = try registry.logs(runID: run.id, workspaceRoot: ws.root, offset: offset, limit: 5)
+            XCTAssertGreaterThan(page.nextOffset, offset)
+            result += page.slice
+            offset = page.nextOffset
+        }
+        XCTAssertEqual(result, run.logs)
+        XCTAssertFalse(result.contains("hidden"))
+        XCTAssertThrowsError(try registry.logs(runID: run.id, workspaceRoot: isolated.root))
+    }
+
     private func collectTexts(in node: SimViewNode) -> [String] {
         var result = [String]()
         switch node.kind {

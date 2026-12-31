@@ -1,0 +1,28 @@
+{
+  "format": "sauger.component.bundle/v1",
+  "id": "example.starter-bundle",
+  "name": "Sauger 起步示例套装",
+  "version": "1.0.0",
+  "summary": "一键导入 Swift 编码规范 Skill 与代码安全审查员 Bot 预设",
+  "author": "Sauger Examples",
+  "license": "MIT",
+  "homepage": "https://github.com/zhou0722jack/sauger",
+  "min_sauger_version": "1.2.0",
+  "requires_host": [],
+  "dependencies": [],
+  "permissions": [],
+  "secrets": [],
+  "checksums": "checksums.sha256",
+  "bundle": {
+    "components": [
+      {
+        "path": "packages/swift-conventions",
+        "optional": false
+      },
+      {
+        "path": "packages/code-auditor-bot",
+        "optional": true
+      }
+    ]
+  }
+}

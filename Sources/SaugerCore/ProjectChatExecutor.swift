@@ -95,6 +95,7 @@ final class ProjectChatExecutor {
                 features: nil
             )
             tools.dynamicToolLoading = true
+            tools.validateTarget = validateTarget
 
             toolsStarted = true
             let turnTask = Task {
@@ -135,6 +136,7 @@ final class ProjectChatExecutor {
             activeShell = nil
 
             try Task.checkCancellation()
+            try validateTarget()
             if let journalError = eventRecorder.journalError {
                 throw journalError
             }

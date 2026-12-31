@@ -123,6 +123,131 @@ enum SourceSyntax: String, Sendable {
         }
         return spans
     }
+
+    enum Resolved: Equatable, Sendable {
+        case builtin(SourceSyntax)
+        case custom(CustomSyntaxGrammar)
+
+        var displayName: String {
+            switch self {
+            case .builtin(let syntax): return syntax.rawValue
+            case .custom(let grammar): return grammar.language
+            }
+        }
+
+        var cursorSyntax: SourceSyntax {
+            switch self {
+            case .builtin(let syntax): return syntax
+            case .custom: return .swift
+            }
+        }
+
+        func highlights(_ source: String) -> [Span]? {
+            switch self {
+            case .builtin(let syntax):
+                return syntax.highlights(source)
+            case .custom(let grammar):
+                return SourceSyntax.customHighlights(source, grammar: grammar)
+            }
+        }
+    }
+
+    /// Resolves built-in languages first (preserving 100% of built-in behavior),
+    /// then falls back to active `editor` component grammars by file extension.
+    static func resolve(
+        path: String,
+        componentCore: ComponentCore = .shared,
+        projectKey: String? = nil,
+        botID: String? = nil
+    ) -> Resolved {
+        let builtin = SourceSyntax(path: path)
+        if builtin != .plain {
+            return .builtin(builtin)
+        }
+        if let custom = ComponentWorkspaceBridge.editorGrammar(
+            forPath: path,
+            componentCore: componentCore,
+            projectKey: projectKey,
+            botID: botID
+        ) {
+            return .custom(custom)
+        }
+        return .builtin(.plain)
+    }
+
+    static func customHighlights(_ source: String, grammar: CustomSyntaxGrammar) -> [Span]? {
+        guard source.utf8.count <= 256 * 1024 else { return nil }
+        let units = Array(source.utf16)
+        let lineMarker = grammar.lineComment.map { Array($0.utf16) }
+        let blockStart = grammar.blockCommentStart.map { Array($0.utf16) }
+        let blockEnd = grammar.blockCommentEnd.map { Array($0.utf16) }
+        var spans: [Span] = []
+        var i = 0
+
+        func at(_ n: Int) -> UInt16 { n < units.count ? units[n] : 0 }
+        func newline(_ u: UInt16) -> Bool { u == 10 || u == 13 }
+        func letter(_ u: UInt16) -> Bool { (65...90).contains(u) || (97...122).contains(u) || u == 95 || u > 127 }
+        func digit(_ u: UInt16) -> Bool { (48...57).contains(u) }
+        func matches(_ marker: [UInt16], at index: Int) -> Bool {
+            guard !marker.isEmpty, index + marker.count <= units.count else { return false }
+            for k in 0..<marker.count where units[index + k] != marker[k] { return false }
+            return true
+        }
+
+        while i < units.count {
+            if spans.count > 12_000 || Task.isCancelled { return nil }
+            let start = i
+            let u = units[i]
+            let kind: Kind
+
+            if let lineMarker, matches(lineMarker, at: i) {
+                kind = .comment
+                i += lineMarker.count
+                while i < units.count && !newline(units[i]) { i += 1 }
+            } else if let blockStart, let blockEnd, matches(blockStart, at: i) {
+                kind = .comment
+                i += blockStart.count
+                while i < units.count {
+                    if matches(blockEnd, at: i) {
+                        i += blockEnd.count
+                        break
+                    }
+                    i += 1
+                }
+            } else if u == 34 || u == 39 || (grammar.supportsBacktickStrings && u == 96) {
+                i += 1
+                while i < units.count {
+                    if units[i] == u {
+                        i += 1
+                        break
+                    }
+                    if u != 96 && newline(units[i]) { break }
+                    i += units[i] == 92 && i + 1 < units.count ? 2 : 1
+                }
+                kind = .string
+            } else if digit(u) {
+                i += 1
+                while digit(at(i)) || letter(at(i)) || (at(i) == 46 && digit(at(i + 1))) { i += 1 }
+                kind = .number
+            } else if letter(u) {
+                i += 1
+                while letter(at(i)) || digit(at(i)) { i += 1 }
+                let word = String(decoding: units[start..<i], as: UTF16.self)
+                if grammar.keywords.contains(word) {
+                    kind = .keyword
+                } else if grammar.types.contains(word) || at(i) == 40 {
+                    kind = .symbol
+                } else {
+                    continue
+                }
+            } else {
+                i += 1
+                continue
+            }
+            spans.append(Span(kind: kind, range: NSRange(location: start, length: i - start)))
+        }
+        return spans
+    }
 }
 
 enum SourceCursor {

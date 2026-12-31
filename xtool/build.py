@@ -20,7 +20,7 @@ import nyxian
 import liveprocess
 import local_sdk
 
-from verify import verify, asset_probes, commands, string_arg
+from verify import verify, asset_probes, asset_probes_from_bytes, commands, string_arg, EMBEDDED, DEFERRED
 from node_mobile import strip_debug
 
 HERE = Path(__file__).resolve().parent
@@ -119,7 +119,7 @@ def snapshot(stage, head_only, native=False, live_process=False):
     if live_process:
         pattern += (r"|LICENSE|Notices/LiveContainer/.+\.txt"
                     r"|LiveProcess/(?:Info\.plist|LiveProcess\.entitlements|main\.m|Bootstrap/.+\.(?:h|c|m))"
-                    r"|Sources/LiveContainerBridge/(?:include/LiveContainerBridge\.h|GuestProcessHost\.m|GuestSceneHostViewController\.[hm])")
+                    r"|Sources/LiveContainerBridge/(?:include/LiveContainerBridge\.h|GuestProcessHost\.m|GuestSceneHostViewController\.[hm]|DynamicCompilerBridge\.m)")
     pattern += ")"
     allowed = re.compile(pattern)
     head_entries = [p for p in read("ls-tree", "-z", "--name-only", commit, "--", *paths).decode().split("\0") if p]
@@ -158,38 +158,130 @@ def snapshot(stage, head_only, native=False, live_process=False):
                 files=hashes, snapshot=fingerprint, utc=datetime.now(timezone.utc).isoformat())
 
 
-def prepare(stage, sdk):
+def prepare(stage, sdk, lite=False):
     vendor = stage / ".vendor"
     vendor.mkdir()
-    for name in ("libgit2.zip", "node-ios.zip"):
+    archives = ("libgit2.zip",) if lite else ("libgit2.zip", "node-ios.zip")
+    for name in archives:
         entries = ["NodeMobile.xcframework/*"] if name == "node-ios.zip" else []
         subprocess.run(["unzip", "-oq", fetch(name), *entries, "-d", vendor], check=True)
-    shutil.copy(fetch("node-mobile-license.txt"), vendor)
-    # CI Python scripts validate these archives before use, including cached ones.
-    for name in ("runno-0.10.3.tgz", "wasm-rustc-0.1.0.tgz", "swift-wasm-0.1.0.tgz",
-                 "clang-wasm-0.3.0.tgz", "frontend/vue-3.5.13.tgz", "frontend/compiler-sfc-3.5.13.tgz",
-                 "frontend/react-18.3.1.tgz", "frontend/react-dom-18.3.1.tgz"):
-        for cache in (DOWNLOADS, ROOT / ".vendor"):
-            if (cache / name).is_file():
-                (vendor / name).parent.mkdir(exist_ok=True)
-                shutil.copyfile(cache / name, vendor / name)
-                break
+    if not lite:
+        shutil.copy(fetch("node-mobile-license.txt"), vendor)
+        # CI Python scripts validate these archives before use, including cached ones.
+        for name in ("runno-0.10.3.tgz", "wasm-rustc-0.1.0.tgz", "swift-wasm-0.1.0.tgz",
+                     "clang-wasm-0.3.0.tgz", "frontend/vue-3.5.13.tgz", "frontend/compiler-sfc-3.5.13.tgz",
+                     "frontend/react-18.3.1.tgz", "frontend/react-dom-18.3.1.tgz"):
+            for cache in (DOWNLOADS, ROOT / ".vendor"):
+                if (cache / name).is_file():
+                    (vendor / name).parent.mkdir(exist_ok=True)
+                    shutil.copyfile(cache / name, vendor / name)
+                    break
     script = (HERE / "prepare.sh").read_text()
-    subprocess.run(["bash", "-c", script], cwd=stage, env=dict(os.environ, SDKROOT=str(sdk)), check=True)
-    for pattern in ("*.tgz", "frontend/*.tgz"):
-        for src in vendor.glob(pattern):
-            target = DOWNLOADS / src.relative_to(vendor)
-            target.parent.mkdir(exist_ok=True)
-            if not target.exists():
-                shutil.copyfile(src, target)
+    prep_env = dict(os.environ, SDKROOT=str(sdk))
+    if lite:
+        prep_env["SAUGER_LITE"] = "1"
+    subprocess.run(["bash", "-c", script], cwd=stage, env=prep_env, check=True)
+    if not lite:
+        for pattern in ("*.tgz", "frontend/*.tgz"):
+            for src in vendor.glob(pattern):
+                target = DOWNLOADS / src.relative_to(vendor)
+                target.parent.mkdir(exist_ok=True)
+                if not target.exists():
+                    shutil.copyfile(src, target)
 
 
-def generate(stage, native=False, live_process=False, selected_sdk=None):
+def lite_asset_probes(stage):
+    """Build 512-byte probes for every excluded WASI / frontend asset so verify()
+    can cryptographically prove none of them are embedded in the Lite binary."""
+    assets = {}
+    local_assets = ROOT / "Engine/assets"
+    for name in EMBEDDED + DEFERRED:
+        candidate = local_assets / name
+        if candidate.is_file():
+            assets[name] = candidate.read_bytes()
+
+    def find_cached(rel):
+        for cache in (DOWNLOADS, ROOT / ".vendor"):
+            path = cache / rel
+            if path.is_file():
+                return path
+        return None
+
+    runno_needed = [n for n in ("python-3.11.3.wasm", "python-3.11.3.tar.gz", "wasmedge_quickjs.wasm",
+                                "clang.wasm", "wasm-ld.wasm", "clang-fs.tar.gz") if n not in assets]
+    if runno_needed:
+        runno = find_cached("runno-0.10.3.tgz")
+        if runno:
+            with tarfile.open(runno) as pkg:
+                for n in runno_needed:
+                    assets[n] = pkg.extractfile("package/dist/langs/" + n).read()
+
+    frontend_specs = [
+        ("frontend/vue-3.5.13.tgz", {"dist/vue.runtime.esm-browser.prod.js": "frontend/vue.js"}),
+        ("frontend/compiler-sfc-3.5.13.tgz", {"dist/compiler-sfc.esm-browser.js": "frontend/compiler.js"}),
+        ("frontend/react-18.3.1.tgz", {"umd/react.production.min.js": "frontend/react.js",
+                                       "cjs/react-jsx-runtime.production.min.js": "frontend/jsx.js"}),
+        ("frontend/react-dom-18.3.1.tgz", {"umd/react-dom.production.min.js": "frontend/dom.js"}),
+    ]
+    for archive_rel, mapping in frontend_specs:
+        missing = {src: dst for src, dst in mapping.items() if dst not in assets}
+        if not missing:
+            continue
+        tgz = find_cached(archive_rel)
+        if tgz:
+            with tarfile.open(tgz) as pkg:
+                for src, dst in missing.items():
+                    raw = pkg.extractfile("package/" + src).read()
+                    if dst == "frontend/compiler.js":
+                        body, marker, _ = raw.rpartition(b"\nexport { ")
+                        if marker:
+                            raw = b"(function(){\n" + body + b"\n" + (stage / "ci/frontend-sfc.js").read_bytes() + b"\n})()"
+                    assets[dst] = raw
+
+    deferred_specs = [
+        ("swift-wasm-0.1.0.tgz", "package/toolchain/swift-frontend.wasm.gz", "swift-frontend.wasm.gz"),
+        ("clang-wasm-0.3.0.tgz", "package/assets/bin/clang.wasm.gz", "objc-clang.gz"),
+        ("wasm-rustc-0.1.0.tgz", "package/bin/miri.opt.1718474653.wasm", "miri.wasm"),
+    ]
+    for archive_rel, member, dst in deferred_specs:
+        if dst not in assets:
+            tgz = find_cached(archive_rel)
+            if tgz:
+                with tarfile.open(tgz) as pkg:
+                    assets[dst] = pkg.extractfile(member).read()
+
+    if "go.wasm" not in assets:
+        probe_go = stage / ".vendor/probe-go.wasm"
+        subprocess.run(
+            ["go", "build", "-trimpath", "-ldflags=-s -w", "-o", str(probe_go), "."],
+            cwd=stage / "Engine/gorunner",
+            env=dict(os.environ, GOOS="wasip1", GOARCH="wasm", CGO_ENABLED="0"),
+            check=True,
+        )
+        assets["go.wasm"] = probe_go.read_bytes()
+
+    return asset_probes_from_bytes(assets)
+
+
+def generate(stage, native=False, live_process=False, selected_sdk=None, lite=False):
     cfg = dict(re.findall(r"^(\w+)\s*=\s*(\S+)", (stage / "Sauger.xcconfig").read_text(), re.M))
     yml = re.sub(r"^bundleID: .+$", "bundleID: " + cfg["PRODUCT_BUNDLE_IDENTIFIER"],
                  (HERE / "xtool.yml").read_text(), flags=re.M)
     (stage / "xtool.yml").write_text(yml)
     manifest = (HERE / "Package.swift.in").read_text().replace("@STAGE@", str(stage))
+    node_target = "" if lite else (
+        '.binaryTarget(\n'
+        '            name: "NodeMobile",\n'
+        '            path: ".vendor/NodeMobile.xcframework"\n'
+        '        ),'
+    )
+    manifest = manifest.replace("@NODEMOBILE_TARGET@", node_target)
+    manifest = manifest.replace("@NODEMOBILE_DEP@", "" if lite else ', "NodeMobile"')
+    manifest = manifest.replace("@LITE_C@", '.define("SAUGER_LITE", to: "1"),' if lite else "")
+    manifest = manifest.replace(
+        "@LITE_SWIFT@",
+        '.define("SAUGER_LITE"),\n                .unsafeFlags(["-Xcc", "-DSAUGER_LITE=1"]),' if lite else "",
+    )
     manifest = manifest.replace("@NYXIAN_SWIFT@", '.define("SAUGER_NYXIAN"),' if native else "")
     manifest = manifest.replace("@LIVEPROCESS_C@", '.define("SAUGER_LIVE_PROCESS", to: "1"),' if live_process else "")
     manifest = manifest.replace("@LIVEPROCESS_SWIFT@", '.define("SAUGER_LIVE_PROCESS"),' if live_process else "")
@@ -205,6 +297,13 @@ def generate(stage, native=False, live_process=False, selected_sdk=None):
     (stage / "Package.swift").write_text(manifest.replace("@ENGINE@", str(stage / ".vendor/engine-iphoneos.a")))
     dest = stage / "XtoolSources"
     shutil.copytree(stage / "Sources/DeviceShell", dest / "DeviceShell")
+    if lite:
+        header_path = dest / "DeviceShell/include/DeviceShell.h"
+        header_text = header_path.read_text()
+        header_path.write_text(
+            "#pragma once\n#ifndef SAUGER_LITE\n#define SAUGER_LITE 1\n#endif\n"
+            + header_text.replace("#pragma once\n", "", 1)
+        )
     if native:
         with (dest / "DeviceShell/include/DeviceShell.h").open("a") as header:
             header.write("\nchar *sg_nyxian_step(const char *json);\n")
@@ -226,9 +325,13 @@ def generate(stage, native=False, live_process=False, selected_sdk=None):
                 "int sg_guest_set_foreground(const char *session_id, int foreground);\n"
                 "void sg_guest_terminate(const char *session_id);\n"
                 "int sg_guest_is_running(const char *session_id);\n"
+                "int sg_dynamic_compiler_load_json(const char *dylib_paths_json, char **error_out);\n"
+                "int sg_dynamic_compiler_is_loaded(void);\n"
+                "char *sg_dynamic_compiler_step(const char *request_json);\n"
                 "#endif\n"
             )
-    shutil.copyfile(stage / "App/NativeNode.c", dest / "DeviceShell/NativeNode.c")
+    if not lite:
+        shutil.copyfile(stage / "App/NativeNode.c", dest / "DeviceShell/NativeNode.c")
     for folder in ("App", "Sources/SaugerCore"):
         for src in (stage / folder).rglob("*.swift"):
             code = src.read_text()
@@ -280,13 +383,17 @@ def package(stage, cfg, report):
                 UILaunchScreen={}, UIDeviceFamily=[1, 2],
                 UISupportedInterfaceOrientations=["UIInterfaceOrientationPortrait"])
     (app / "Info.plist").write_bytes(plistlib.dumps(info))
-    node = Path("Frameworks/NodeMobile.framework")
-    (app / node).mkdir(parents=True)
-    shutil.copyfile(built / node / "Info.plist", app / node / "Info.plist")
-    binary = (built / node / "NodeMobile").read_bytes()
-    (app / node / "NodeMobile").write_bytes(strip_debug(binary))
-    for exe in (app / "Sauger", app / node / "NodeMobile"):
-        exe.chmod(0o755)
+    lite = bool(report.get("lite"))
+    if lite:
+        (app / "Sauger").chmod(0o755)
+    else:
+        node = Path("Frameworks/NodeMobile.framework")
+        (app / node).mkdir(parents=True)
+        shutil.copyfile(built / node / "Info.plist", app / node / "Info.plist")
+        binary = (built / node / "NodeMobile").read_bytes()
+        (app / node / "NodeMobile").write_bytes(strip_debug(binary))
+        for exe in (app / "Sauger", app / node / "NodeMobile"):
+            exe.chmod(0o755)
     shutil.copytree(stage / ".vendor/libgit2.xcframework/Licenses", app / "Notices/libgit2")
     shutil.copytree(stage / ".vendor/engine-licenses", app / "Notices/languages")
     mascots_src = stage / "App/BotMascots"
@@ -313,16 +420,21 @@ def package(stage, cfg, report):
         for path in sorted(app.rglob("*")):
             if path.is_file():
                 z.write(path, path.relative_to(stage))
+    probes = lite_asset_probes(stage) if lite else asset_probes(stage / "Engine/assets")
     report.update(version=info["CFBundleShortVersionString"], build=info["CFBundleVersion"],
                   bundle=info["CFBundleIdentifier"], client=info["SaugerGitHubClientID"],
-                  assets=asset_probes(stage / "Engine/assets"), size=ipa.stat().st_size,
+                  assets=probes, size=ipa.stat().st_size,
                   sha256=sha(ipa.read_bytes()))
     verify(ipa, report)
     (stage / "build.json").write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
     (stage / (IPA + ".sha256")).write_text(report["sha256"] + "  " + IPA + "\n")
     has_nyxian = "nyxian" in report
     has_live = "liveProcess" in report
-    if has_nyxian and has_live:
+    if lite and has_live:
+        output = DIST / "lite-liveprocess"
+    elif lite:
+        output = DIST / "lite"
+    elif has_nyxian and has_live:
         output = DIST / "mdk-liveprocess"
     elif has_nyxian:
         output = DIST / "mdk"
@@ -343,10 +455,13 @@ def package(stage, cfg, report):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--head", action="store_true", help="Use committed source instead of workspace")
+    parser.add_argument("--lite", action="store_true", help="Build lightweight core app without embedded WASI/frontend/NodeMobile")
     parser.add_argument("--nyxian", action="store_true", help="Include the optional MDK compiler bundle")
     parser.add_argument("--live-process", action="store_true", help="Include the optional AGPL-3.0 LiveProcess.appex shell")
     local_sdk.add_options(parser)
     args = parser.parse_args()
+    if args.lite and args.nyxian:
+        parser.error("--lite cannot be combined with --nyxian (use -Nyxian -LiveProcess for full compiler build, or Stage 4 native_dylib components)")
     try:
         selected = local_sdk.select(args, release=True)
     except (OSError, ValueError) as error:
@@ -365,7 +480,9 @@ def main():
             env = local_sdk.isolated_env(stage, selected[1], sdk) if selected else None
             report = snapshot(stage, args.head, args.nyxian, args.live_process)
             report.update(sdk=sdk.name, tools=versions, target="arm64-apple-ios17.0", configuration="Release")
-            cfg = generate(stage, args.nyxian, args.live_process, sdk if selected else None)
+            if args.lite:
+                report["lite"] = True
+            cfg = generate(stage, args.nyxian, args.live_process, sdk if selected else None, lite=args.lite)
             if args.nyxian:
                 report["nyxian"] = nyxian.prepare(stage, sdk, fetch)
             if args.live_process:
@@ -374,7 +491,7 @@ def main():
                     bundle=selected[1] if selected else None,
                     remove_host_rpath=remove_host_rpath,
                 )
-            prepare(stage, sdk)
+            prepare(stage, sdk, lite=args.lite)
             subprocess.run(["xtool", "dev", "build", "-c", "release", "--triple", report["target"]],
                            cwd=stage, env=env, check=True)
             if selected:

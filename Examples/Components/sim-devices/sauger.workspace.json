@@ -1,0 +1,20 @@
+{
+  "format": "sauger.component.workspace/v1",
+  "id": "example.sim-devices",
+  "name": "常用测试机型预设",
+  "version": "1.0.0",
+  "summary": "为分屏模拟器提供 iPhone SE、iPhone 16 Pro 与 iPad mini 视口规格预设",
+  "author": "Sauger Examples",
+  "license": "MIT",
+  "homepage": "https://github.com/zhou0722jack/sauger",
+  "min_sauger_version": "1.2.0",
+  "requires_host": ["live_process"],
+  "dependencies": [],
+  "permissions": ["simulator_host"],
+  "secrets": [],
+  "checksums": "checksums.sha256",
+  "workspace": {
+    "surface": "simulator",
+    "devices_file": "devices.json"
+  }
+}

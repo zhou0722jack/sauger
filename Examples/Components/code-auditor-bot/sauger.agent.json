@@ -1,0 +1,27 @@
+{
+  "format": "sauger.component.agent/v1",
+  "id": "example.code-auditor-bot",
+  "name": "代码安全审查员",
+  "version": "1.0.0",
+  "summary": "只读审查并发竞态、路径穿越风险与接口契约一致性的 Bot 角色预设",
+  "author": "Sauger Examples",
+  "license": "MIT",
+  "homepage": "https://github.com/zhou0722jack/sauger",
+  "min_sauger_version": "1.2.0",
+  "requires_host": [],
+  "dependencies": ["example.swift-conventions"],
+  "permissions": ["workspace_read"],
+  "secrets": [],
+  "checksums": "checksums.sha256",
+  "agent": {
+    "soul": "SOUL.md",
+    "mascot": "B1",
+    "category": "coding",
+    "default_policy": {
+      "can_write": false,
+      "can_delegate": false,
+      "connectors": []
+    },
+    "recommended_components": ["example.swift-conventions"]
+  }
+}

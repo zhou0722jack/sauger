@@ -20,6 +20,10 @@ struct ProjectSigningConfig: Codable, Equatable, Sendable {
     var autoSignEnabled: Bool
     var selectedProfileID: String?
     var bundleIdentifierOverride: String?
+    // Missing provenance means a legacy choice is manual. Manual blank opts out of autofill.
+    var automaticProfileID: String?
+    var automaticBundleID: String?
+    var useProjectBundleID: Bool?
     var targetDeviceUDID: String?
     var requestedEntitlements: [String]
     var updatedAt: Date
@@ -40,6 +44,65 @@ struct ProjectSigningConfig: Codable, Equatable, Sendable {
         self.targetDeviceUDID = targetDeviceUDID
         self.requestedEntitlements = requestedEntitlements
         self.updatedAt = updatedAt
+    }
+
+    mutating func selectProfile(_ id: String?) {
+        selectedProfileID = id
+        automaticProfileID = nil
+    }
+
+    mutating func setManualBundleID(_ value: String) {
+        bundleIdentifierOverride = value
+        automaticBundleID = nil
+        useProjectBundleID = value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    // Keep the selection criteria and preflight explanations in one place.
+    static func profileCandidates(_ status: SigningCertificateStatus, profiles: [ProvisioningProfileMetadata],
+                                  now: Date) -> (matches: [ProvisioningProfileMetadata], reasons: [String]) {
+        guard case .importedReady(let cert) = status else {
+            return ([], ["签名证书未就绪，请检查本机钥匙串签名身份"])
+        }
+        if let issue = cert.validityIssue(at: now) { return ([], [issue]) }
+        guard let team = cert.organizationalUnit, !team.isEmpty else { return ([], ["证书缺少团队标识"]) }
+        func rejection(_ profile: ProvisioningProfileMetadata) -> String? {
+            if let issue = profile.validityIssue(at: now) { return issue }
+            guard profile.cmsVerifiedStructure else { return "描述文件 CMS 结构无效" }
+            guard profile.matchesCertificate(cert) else { return "描述文件未授权当前证书指纹" }
+            guard profile.matchesTeam(cert),
+                  profile.teamIdentifiers.isEmpty || profile.teamIdentifiers.contains(team),
+                  profile.entitlementsTeamID == nil || profile.entitlementsTeamID == team
+            else { return "描述文件与证书团队不匹配" }
+            guard let pattern = profile.bundleIDPattern, !pattern.isEmpty,
+                  let appID = profile.applicationIdentifier,
+                  (profile.applicationIdentifierPrefix.isEmpty ? [team] : profile.applicationIdentifierPrefix)
+                    .contains(where: { appID == $0 + "." + pattern }),
+                  pattern == "*" || SigningPreflightValidator.validateBundleIDFormat(
+                    pattern.hasSuffix("*") ? String(pattern.dropLast()) + "app" : pattern
+                  )
+            else { return "描述文件的 App ID 或前缀无效" }
+            return nil
+        }
+        var reasons = Set<String>()
+        let matches = profiles.filter { profile in
+            guard let reason = rejection(profile) else { return true }
+            reasons.insert(reason)
+            return false
+        }
+        return (matches, reasons.sorted())
+    }
+
+    mutating func reconcile(_ status: SigningCertificateStatus, profiles: [ProvisioningProfileMetadata], now: Date) {
+        let candidates = Self.profileCandidates(status, profiles: profiles, now: now).matches
+        if selectedProfileID == nil || selectedProfileID == automaticProfileID {
+            selectedProfileID = candidates.count == 1 ? candidates[0].id : nil
+            automaticProfileID = selectedProfileID
+        }
+        guard useProjectBundleID != true,
+              bundleIdentifierOverride == nil || bundleIdentifierOverride == automaticBundleID else { return }
+        let pattern = candidates.first { $0.id == selectedProfileID }?.bundleIDPattern
+        automaticBundleID = pattern.flatMap { SigningPreflightValidator.validateBundleIDFormat($0) ? $0 : nil }
+        bundleIdentifierOverride = automaticBundleID
     }
 
     var exportMode: ExportMode {
@@ -82,6 +145,18 @@ final class ProjectSigningStore: @unchecked Sendable {
         defer { Self.lock.unlock() }
         let all = loadAllLocked()
         return all[projectKey] ?? ProjectSigningConfig(projectKey: projectKey)
+    }
+
+    // Read, reconcile and persist under one lock so a background refresh cannot undo editing.
+    func resolved(projectKey: String, status: SigningCertificateStatus,
+                  profiles: [ProvisioningProfileMetadata], now: Date = Date()) -> ProjectSigningConfig {
+        Self.lock.lock()
+        defer { Self.lock.unlock() }
+        let previous = load(projectKey: projectKey)
+        var next = previous
+        next.reconcile(status, profiles: profiles, now: now)
+        if next != previous { try? save(next) }
+        return next
     }
 
     func save(_ config: ProjectSigningConfig) throws {
@@ -158,7 +233,7 @@ struct SigningPreflightReport: Codable, Equatable, Sendable {
     /// Honest platform reporting: decoupled from native app launch!
     /// On iOS & macOS, Sauger signs its own built Mach-O / `.app` / `.ipa` bundles on-device
     /// using Keychain `SecIdentity` / `SecKeyCreateSignature` (without exporting private keys)
-    /// and verifies them independently. Native app launch remains blocked by iOS platform rules.
+    /// and verifies them independently. Container launch has a separate runtime preflight.
     let onDeviceMachOSigningSupported: Bool
     let summary: String
     let checkedAt: Date
@@ -235,7 +310,8 @@ enum SigningPreflightValidator {
         detectedBundleID: String,
         certificateStatus: SigningCertificateStatus,
         profiles: [ProvisioningProfileMetadata],
-        now: Date = Date()
+        now: Date = Date(),
+        trustCheck: SigningPreflightCheck? = nil
     ) -> SigningPreflightReport {
         var checks = [SigningPreflightCheck]()
         let effectiveBundleID = (config.bundleIdentifierOverride?.isEmpty == false)
@@ -275,7 +351,7 @@ enum SigningPreflightValidator {
 
         // 3. Keychain SecIdentity check
         var certRecord: SigningCertificateRecord?
-        let certReady: Bool
+        var certReady: Bool
         switch certificateStatus {
         case .importedReady(let record):
             certRecord = record
@@ -327,6 +403,11 @@ enum SigningPreflightValidator {
                 severity: .error,
                 detail: reason
             ))
+        }
+
+        if let trustCheck {
+            checks.append(trustCheck)
+            certReady = certReady && trustCheck.passed
         }
 
         // 4. Provisioning profile selection & expiry
@@ -422,14 +503,24 @@ enum SigningPreflightValidator {
                 ))
             }
         } else {
+            let selection = ProjectSigningConfig.profileCandidates(certificateStatus, profiles: profiles, now: now)
+            let missing = config.selectedProfileID == nil ? "" : "原选描述文件已不存在，可点击「恢复自动匹配」。"
+            let guidance: String
+            if profiles.isEmpty {
+                guidance = "尚未导入描述文件。请在「设置 → 开发工具链 → 签名证书」导入匹配的 .mobileprovision。"
+            } else if selection.matches.isEmpty {
+                guidance = "已导入 \(profiles.count) 个描述文件，无匹配项（\(selection.reasons.joined(separator: "、"))）。请检查签名身份或导入匹配的描述文件。"
+            } else if selection.matches.count > 1 {
+                guidance = "有 \(selection.matches.count) 个有效描述文件匹配当前签名身份，请在项目签名设置中选择其中一个。"
+            } else {
+                guidance = "有 1 个有效描述文件匹配当前签名身份，请在项目签名设置中选择或恢复自动匹配。"
+            }
             checks.append(SigningPreflightCheck(
                 id: "profile_validity",
                 title: "描述文件 (.mobileprovision)",
                 passed: false,
                 severity: .error,
-                detail: profiles.isEmpty
-                    ? "尚未导入描述文件。请在「设置 → 开发工具链 → 签名证书」导入匹配的 .mobileprovision。"
-                    : "已导入 \(profiles.count) 个描述文件，请在当前项目签名设置中显式选择匹配项。"
+                detail: missing + guidance
             ))
         }
 

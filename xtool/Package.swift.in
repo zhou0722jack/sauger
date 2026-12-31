@@ -12,15 +12,13 @@ let package = Package(
             name: "libgit2",
             path: ".vendor/libgit2.xcframework"
         ),
-        .binaryTarget(
-            name: "NodeMobile",
-            path: ".vendor/NodeMobile.xcframework"
-        ),
+        @NODEMOBILE_TARGET@
         .target(
             name: "DeviceShell",
-            dependencies: ["libgit2", "NodeMobile"],
+            dependencies: ["libgit2"@NODEMOBILE_DEP@],
             path: "XtoolSources/DeviceShell",
             cSettings: [
+                @LITE_C@
                 @LIVEPROCESS_C@
                 .define("SAUGER_NATIVE_GIT", to: "1"),
                 .headerSearchPath("../../.vendor/libgit2.xcframework/ios-arm64_arm64e/libgit2.framework/Headers")
@@ -28,10 +26,11 @@ let package = Package(
         ),
         .target(
             name: "Sauger",
-            dependencies: ["DeviceShell", "libgit2", "NodeMobile"],
+            dependencies: ["DeviceShell", "libgit2"@NODEMOBILE_DEP@],
             path: "XtoolSources/Sauger",
             swiftSettings: [
                 .unsafeFlags(["-file-prefix-map", "@STAGE@=/Sauger"]),
+                @LITE_SWIFT@
                 @NYXIAN_SWIFT@
                 @LIVEPROCESS_SWIFT@
                 .define("SAUGER_NATIVE_GIT"),

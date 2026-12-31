@@ -20,6 +20,44 @@ enum Frontend {
         let inline: [String:String]
     }
 
+    static let liteMissingFrontendMessage = ComponentCore.liteMissingFrontendMessage
+
+    /// Queries an active `web_preview` component for a verified directory containing
+    /// `compiler.js`, `vue.js`, `react.js`, `jsx.js`, and `dom.js` (Stage 3 externalization hook).
+    static func resolveFrontendAssetsDirectory(
+        componentCore: ComponentCore = .shared,
+        projectKey: String? = nil,
+        botID: String? = nil
+    ) -> URL? {
+        ComponentWorkspaceBridge.resolveFrontendAssetsDirectory(
+            componentCore: componentCore,
+            projectKey: projectKey,
+            botID: botID
+        )
+    }
+
+    static func validateLiteFrontendAvailability(
+        files: [String: String],
+        componentCore: ComponentCore = .shared,
+        projectKey: String? = nil,
+        botID: String? = nil,
+        isLiteBuild: Bool = ComponentCore.isLiteBuild
+    ) throws {
+        guard isLiteBuild else { return }
+        if resolveFrontendAssetsDirectory(componentCore: componentCore, projectKey: projectKey, botID: botID) != nil {
+            return
+        }
+        let needsFramework = files.keys.contains { $0.hasSuffix(".vue") || $0.hasSuffix(".jsx") || $0.hasSuffix(".tsx") }
+            || files.values.contains { body in
+                body.contains("'vue'") || body.contains("\"vue\"")
+                    || body.contains("'react'") || body.contains("\"react\"")
+                    || body.contains("'react-dom") || body.contains("\"react-dom")
+            }
+        if needsFramework {
+            throw Failure(Self.liteMissingFrontendMessage)
+        }
+    }
+
     private static func attribute(_ key: String, in attributes: String) throws -> String? {
         let expression = try NSRegularExpression(pattern:#"(?i)(?:^|\s)"# + key + #"\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
         let text = attributes as NSString
@@ -57,7 +95,15 @@ enum Frontend {
         return Entry(html:markup,names:names,inline:inline)
     }
 
-    static func bundle(_ input: Entry, files: [String:String], assets: [String]) throws -> Page {
+    static func bundle(
+        _ input: Entry,
+        files: [String:String],
+        assets: [String],
+        componentCore: ComponentCore = .shared,
+        projectKey: String? = nil,
+        botID: String? = nil
+    ) throws -> Page {
+        componentCore.syncEngineAssets(projectKey: projectKey, botID: botID)
         #if SAUGER_WASI && canImport(JavaScriptCore)
         var sources = files, styles = [String:String]()
         for (key,value) in input.inline {
@@ -69,9 +115,13 @@ enum Frontend {
         if !vue.isEmpty {
             guard let ptr = sg_frontend_compiler(), let js = JSContext() else { throw Failure("Vue 编译器初始化失败") }
             defer { sg_runtime_free(ptr) }
+            let compilerSource = String(cString: ptr)
+            if compilerSource.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                throw Failure(ComponentCore.isLiteBuild ? Self.liteMissingFrontendMessage : "Vue 编译器载入失败")
+            }
             // This trusted function accepts source as data, produces code, and
             // never evaluates project expressions or exposes any native API.
-            let compiler = js.evaluateScript(String(cString:ptr))
+            let compiler = js.evaluateScript(compilerSource)
             guard js.exception == nil, let compiler, !compiler.isUndefined else { throw Failure("Vue 编译器载入失败") }
             for (i,path) in vue.enumerated() {
                 try Task.checkCancellation()

@@ -44,7 +44,8 @@ enum ProjectChatTakeover {
         let forbiddenControls = CharacterSet.controlCharacters.subtracting(allowedControls)
         guard !scope.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
               scope.rangeOfCharacter(from:forbiddenControls) == nil,
-              !scope.lowercased().hasPrefix(botScopePrefix) else {
+              !scope.lowercased().hasPrefix(botScopePrefix),
+              !scope.lowercased().hasPrefix("sauger.bot.v2/") else {
             throw Failure("仅支持接管当前项目的普通会话，不能接管 Bot 会话或无效作用域")
         }
         return scope
@@ -64,7 +65,7 @@ enum ProjectChatTakeover {
               trimmed == title,
               title.count <= maxTitleLength,
               title.utf8.count <= maxTitleBytes,
-              title.rangeOfCharacter(from:CharacterSet.controlCharacters.union(.newlines)) == nil else {
+              title.rangeOfCharacter(from:ProjectChatCommands.forbiddenTitle) == nil else {
             throw Failure("会话标题无效，请先将标题修改为 1 至 80 个字符的单行名称")
         }
         return title

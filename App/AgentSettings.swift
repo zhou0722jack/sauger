@@ -20,6 +20,7 @@ struct AgentSettings: View {
     @State private var mcpCounts = (enabled: 0, total: 0)
     @State private var skillCount: Int?
     @State private var hasMemory = false
+    @State private var projectComponentCounts = (active: 0, total: 0)
 
     private var canConfigureMemory: Bool {
         session.folder != nil && !session.endpoint.isEmpty
@@ -39,6 +40,13 @@ struct AgentSettings: View {
 
     private var mcpValue: String {
         mcpCounts.total == 0 ? "未添加" : "\(mcpCounts.enabled)/\(mcpCounts.total) 启用"
+    }
+
+    private var projectComponentsValue: String {
+        guard session.folder != nil else { return "未选项目" }
+        return projectComponentCounts.total == 0
+            ? "组件中心"
+            : "\(projectComponentCounts.active)/\(projectComponentCounts.total) 激活"
     }
 
     var body: some View {
@@ -76,6 +84,26 @@ struct AgentSettings: View {
                     }
                     .disabled(session.folder == nil)
                     .accessibilityIdentifier("open-skills")
+
+                    NavigationLink {
+                        if let folder = session.folder {
+                            ComponentCenterView(
+                                scope: .project(key: folder.lastPathComponent, title: folder.lastPathComponent),
+                                embedded: true
+                            )
+                        }
+                    } label: {
+                        SettingsNavRowContent(
+                            icon: "puzzlepiece.extension",
+                            title: "项目组件装配",
+                            subtitle: "为当前项目单独启停已导入的 Skill、MCP 与扩展组件",
+                            value: projectComponentsValue,
+                            accentValue: projectComponentCounts.active > 0,
+                            showsChevron: false
+                        )
+                    }
+                    .disabled(session.folder == nil)
+                    .accessibilityIdentifier("open-project-components")
                 } header: {
                     Text(session.folder.map { "当前项目 · \($0.lastPathComponent)" } ?? "项目配置")
                 } footer: {
@@ -146,8 +174,11 @@ struct AgentSettings: View {
 
         guard let folder else {
             skillCount = nil
+            projectComponentCounts = (0, 0)
             return
         }
+        let compSummary = ComponentCore.shared.summaryCounts(projectKey: folder.lastPathComponent)
+        projectComponentCounts = (compSummary.active, compSummary.total)
         Task {
             let count = await Task.detached(priority: .utility) {
                 guard let ws = try? Workspace(folder),

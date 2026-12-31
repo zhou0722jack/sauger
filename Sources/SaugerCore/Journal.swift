@@ -34,6 +34,7 @@ struct Conversation: Identifiable, Equatable, Sendable {
     let modified: Date
     let pinned: Bool
     let count: Int
+    var turnEndedAt: Date? = nil
 }
 
 struct ConversationState {
@@ -83,6 +84,9 @@ final class Journal {
                 history TEXT NOT NULL DEFAULT '[]', pending INTEGER NOT NULL DEFAULT 0,
                 legacy INTEGER NOT NULL DEFAULT 0)
             """,[])
+        var hasTurnEnd = false
+        try run("PRAGMA table_info(conversations)",[]) { if self.text($0,1) == "turn_end" { hasTurnEnd = true } }
+        if !hasTurnEnd { try run("ALTER TABLE conversations ADD COLUMN turn_end REAL",[]) }
         try run("CREATE INDEX IF NOT EXISTS conversation_scope ON conversations(scope)",[])
         // Store the request separately from the editable composer. Neither
         // attachments nor tool parameters are copied into this table.
@@ -155,7 +159,7 @@ final class Journal {
     private static func validateTitle(_ title: String) throws -> String {
         let value = title.trimmingCharacters(in:.whitespacesAndNewlines)
         guard !value.isEmpty, value.count <= 80, value.utf8.count <= 512,
-              value.rangeOfCharacter(from:CharacterSet.controlCharacters.union(.newlines)) == nil,
+              value.rangeOfCharacter(from:ProjectChatCommands.forbiddenTitle) == nil,
               value != "新会话"
         else { throw Failure("请为会话起一个 1 至 80 个字符的单行名称，且不要使用“新会话”。") }
         return value
@@ -219,12 +223,13 @@ final class Journal {
     func list(scope: String) throws -> [Conversation] {
         var rows = [Conversation]()
         try run("""
-            SELECT id,title,modified,pinned,(SELECT COUNT(*) FROM entries WHERE scope=c.id)
+            SELECT id,title,modified,pinned,(SELECT COUNT(*) FROM entries WHERE scope=c.id),turn_end
             FROM conversations c WHERE scope=? ORDER BY pinned DESC,modified DESC,rowid DESC
             """,[scope]) { row in
             rows.append(Conversation(id:self.text(row,0),title:self.text(row,1),
                          modified:Date(timeIntervalSince1970:sqlite3_column_double(row,2)),
-                         pinned:sqlite3_column_int(row,3) != 0,count:Int(sqlite3_column_int(row,4))))
+                         pinned:sqlite3_column_int(row,3) != 0,count:Int(sqlite3_column_int(row,4)),
+                         turnEndedAt: sqlite3_column_type(row,5) == SQLITE_NULL ? nil : Date(timeIntervalSince1970:sqlite3_column_double(row,5))))
         }
         return rows
     }
@@ -289,10 +294,10 @@ final class Journal {
             let title = String(prompt.split(whereSeparator:\.isWhitespace).joined(separator:" ").prefix(40))
             try run("""
                 UPDATE conversations SET title=CASE WHEN title='新会话' AND history='[]' THEN ? ELSE title END,
-                modified=?,pending=1,draft=? WHERE id=? AND pending=0
+                modified=?,turn_end=NULL,pending=1,draft=? WHERE id=? AND pending=0
                 """,[title,modified,prompt,id])
         } else {
-            try run("UPDATE conversations SET modified=?,pending=1,draft=? WHERE id=? AND pending=0",
+            try run("UPDATE conversations SET modified=?,turn_end=NULL,pending=1,draft=? WHERE id=? AND pending=0",
                     [modified,prompt,id])
         }
         guard sqlite3_changes(db) == 1 else { throw Failure("会话不存在或已有任务正在运行") }
@@ -319,8 +324,9 @@ final class Journal {
 
     func interrupt(id: String, draft: String, reason: TaskRecovery.Reason) throws -> TaskRecovery? {
         try transaction {
-            try run("UPDATE conversations SET modified=?,draft=?,pending=0 WHERE id=? AND pending=1",
-                    [String(Date().timeIntervalSince1970),draft,id])
+            let end = String(Date().timeIntervalSince1970)
+            try run("UPDATE conversations SET modified=?,turn_end=?,draft=?,pending=0 WHERE id=? AND pending=1",
+                    [end,end,draft,id])
             if sqlite3_changes(db) == 1 {
                 try run("UPDATE task_recovery SET reason=? WHERE conversation=?",[reason.rawValue,id])
             }
@@ -356,8 +362,9 @@ final class Journal {
                     DELETE FROM task_recovery WHERE conversation=?
                     AND EXISTS(SELECT 1 FROM conversations WHERE id=? AND pending=1)
                     """,[id,id])
-                try run("UPDATE conversations SET history=?,modified=?,draft=?,pending=0 WHERE id=?",
-                        [payload,String(Date().timeIntervalSince1970),draft,id])
+                let end = String(Date().timeIntervalSince1970)
+                try run("UPDATE conversations SET history=?,modified=?,draft=?,turn_end=CASE WHEN pending=1 THEN ? ELSE turn_end END,pending=0 WHERE id=?",
+                        [payload,end,draft,end,id])
             } else {
                 try run("UPDATE conversations SET history=? WHERE id=? AND pending=1",[payload,id])
                 guard sqlite3_changes(db) == 1 else { throw Failure("任务已结束，未保存过期的检查点") }
@@ -388,7 +395,7 @@ final class Journal {
         try transaction {
             try run("DELETE FROM task_recovery WHERE conversation=?",[id])
             try run("DELETE FROM entries WHERE scope=?",[id])
-            try run("UPDATE conversations SET history='[]',draft='',pending=0,legacy=0 WHERE id=?",[id])
+            try run("UPDATE conversations SET history='[]',draft='',pending=0,turn_end=NULL,legacy=0 WHERE id=?",[id])
         }
     }
 }
@@ -566,7 +573,7 @@ extension Journal {
             }
             let modified = String(Date().timeIntervalSince1970)
             try run("""
-                UPDATE conversations SET modified=?,pending=1
+                UPDATE conversations SET modified=?,turn_end=NULL,pending=1
                 WHERE id=? AND scope=? AND pending=0
                 AND NOT EXISTS(SELECT 1 FROM task_recovery WHERE conversation=?)
                 """,[modified,id,scope,id])

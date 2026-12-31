@@ -32,6 +32,9 @@ enum BrowserDOM {
     @MainActor
     private static let contentWorld = WKContentWorld.world(name: "SaugerBrowserTools")
 
+    @MainActor
+    private static let componentWorld = WKContentWorld.world(name: "SaugerBrowserComponentScripts")
+
     private final class ScriptCallBox: @unchecked Sendable {
         private let lock = NSLock()
         private var continuation: CheckedContinuation<Any, Error>?
@@ -260,10 +263,82 @@ enum BrowserDOM {
     }
 
     @MainActor
+    static func runComponentUserscript(
+        _ script: String,
+        expectedOrigin: String,
+        expectedPath: String,
+        in webView: WKWebView
+    ) async {
+        let arguments: [String: Any] = [
+            "expectedOrigin": expectedOrigin,
+            "expectedPath": expectedPath,
+            "userCode": script
+        ]
+        let wrapper = #"""
+        if (location.protocol !== 'https:' || location.origin !== expectedOrigin) {
+            return { ok: false };
+        }
+        const fn = new Function(userCode);
+        fn();
+        return { ok: true };
+        """#
+        _ = try? await runScript(wrapper, arguments: arguments, in: webView, world: componentWorld, timeout: 5)
+    }
+
+    @MainActor
+    static func runComponentTool(
+        _ script: String,
+        argumentsJSON: String,
+        expectedOrigin: String,
+        expectedPath: String,
+        in webView: WKWebView,
+        timeout: Double
+    ) async throws -> String {
+        let arguments: [String: Any] = [
+            "expectedOrigin": expectedOrigin,
+            "expectedPath": expectedPath,
+            "toolCode": script,
+            "toolArgsJSON": argumentsJSON
+        ]
+        let wrapper = #"""
+        if (!document || !document.documentElement) {
+            return { ok: false, error: '页面尚未就绪，请稍后重试' };
+        }
+        if (location.protocol !== 'https:' || location.origin !== expectedOrigin) {
+            return { ok: false, error: '当前页面地址已变化或不在 HTTPS 白名单内' };
+        }
+        let parsedArgs = {};
+        try {
+            parsedArgs = JSON.parse(toolArgsJSON || '{}');
+        } catch (_) {
+            return { ok: false, error: '扩展工具参数 JSON 解析失败' };
+        }
+        try {
+            const fn = new Function('args', 'return (async () => {\n' + toolCode + '\n})();');
+            const out = await fn(parsedArgs);
+            let text;
+            if (typeof out === 'string') {
+                text = out;
+            } else if (out === undefined || out === null) {
+                text = '';
+            } else {
+                text = JSON.stringify(out);
+            }
+            return { ok: true, output: String(text || '').slice(0, 16000) };
+        } catch (err) {
+            return { ok: false, error: '浏览器扩展执行异常：' + String(err && err.message ? err.message : err).slice(0, 200) };
+        }
+        """#
+        let response = try await runScript(wrapper, arguments: arguments, in: webView, world: componentWorld, timeout: timeout)
+        return response["output"] as? String ?? ""
+    }
+
+    @MainActor
     private static func runScript(
         _ body: String,
         arguments: [String: Any],
         in webView: WKWebView,
+        world: WKContentWorld = contentWorld,
         timeout: Double
     ) async throws -> [String: Any] {
         try Task.checkCancellation()
@@ -285,7 +360,7 @@ enum BrowserDOM {
                     body,
                     arguments: arguments,
                     in: nil,
-                    in: contentWorld
+                    in: world
                 ) { result in
                     switch result {
                     case .success(let value):

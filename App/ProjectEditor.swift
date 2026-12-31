@@ -141,7 +141,7 @@ struct ProjectEditor: View {
                     documents.tabs.first { $0.path == path }?.text ?? ""
                 },set:{ newValue in
                     documents.edit(path,text:newValue)
-                })).id(path)
+                }),projectKey:documents.root.lastPathComponent).id(path)
             } else {
                 ContentUnavailableView {
                     Label("选择文件",systemImage:"doc.text")

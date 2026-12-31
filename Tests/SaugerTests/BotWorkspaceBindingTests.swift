@@ -213,6 +213,32 @@ final class BotWorkspaceBindingTests: XCTestCase {
         }
     }
 
+    func testOnlyInteractiveStandaloneBotCanRequestExplicitProjectDispatch() async throws {
+        let bot = BotIdentity(name: "SoloBot", avatar: "mascot:D1")
+        try store.upsert(bot)
+        let root = try BotFiles(botID: bot.id, directory: supportDir).root
+        let agent = Agent(connection: try Connection("https://example.invalid", model: "gpt", key: "mock"))
+        let runtime = try BotRuntime(bot: bot, agent: agent, root: root, store: store,
+            documentsDirectory: supportDir, conversation: "home", workspaceMode: .botIsolated, enforceBinding: true)
+        let all = ProjectDirectoryTools.specs() + ProjectChatCommands.specs() + ProjectChatBatch.specs() + GitWorktrees.specs()
+        let names = Set(try runtime.filter(all).compactMap { $0["name"] as? String })
+        XCTAssertTrue(names.isSuperset(of: ["project_search", "project_show", "chat_create", "chat_start", "chat_batch"]))
+        for name in ["chat_read", "chat_list", "chat_send", "chat_takeover", "git_status", "app_runtime", "worktree_create"] {
+            XCTAssertFalse(runtime.permits(name))
+        }
+        for answer in [nil, "允许", "拒绝", "", "ok"] as [String?] {
+            do {
+                try await ProjectChatCommands.authorizeBot(Review(title: "dispatch", detail: "wt"), botName: bot.name) { item in
+                    XCTAssertTrue(item.needsText)
+                    XCTAssertTrue(item.detail.contains("wt"))
+                    return answer
+                }
+                XCTFail("non-explicit approval accepted")
+            } catch {}
+        }
+        XCTAssertNil(try BotWorkspace.loadBinding(botID: bot.id, store: store))
+    }
+
     // MARK: - 2. Binding, Worktree Selection, Restart Persistence, Switching & Unbinding
 
     func testBindMainWorktreeAndLinkedWorktreePersistAcrossRestartWithoutCrossBotInterference() throws {

@@ -79,6 +79,21 @@ final class ZZBotHubTests: XCTestCase {
         XCTAssertTrue(find("bot-panel-toggle").exists)
         XCTAssertFalse(app.buttons["bot-home-chat"].exists)
 
+        // The Bot is the only disclosure. Home is a selectable chat, even without workers.
+        let home = app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH 'sidebar-bot-chat-' AND label CONTAINS '主聊天'"
+        )).firstMatch
+        XCTAssertTrue(home.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.buttons.matching(NSPredicate(
+            format: "identifier BEGINSWITH 'sidebar-bot-subagents-toggle-'"
+        )).firstMatch.exists)
+        botRow.tap()
+        XCTAssertTrue(home.wait(for: \.exists, toEqual: false, timeout: 5))
+        botRow.tap()
+        XCTAssertTrue(home.waitForExistence(timeout: 5))
+        home.tap()
+        XCTAssertTrue(find("chat-input").exists)
+
         // 5. Verify New Group sheet enforces 2-8 Bot selection hint.
         find("bots-add-menu").tap()
         find("bots-new-group").tap()

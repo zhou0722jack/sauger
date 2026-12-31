@@ -160,6 +160,8 @@ final class BrowserTab: ObservableObject, Identifiable {
     private var blockedReason: String?
     private var stoppedByUser = false
     private var followUpCheckTask: Task<Void, Never>?
+    var componentProjectKey: String?
+    var componentBotID: String?
 
     private struct NavigationWaiter {
         let token: UUID
@@ -756,6 +758,7 @@ final class BrowserTab: ObservableObject, Identifiable {
             currentURL = current
             lastRequestedURL = current
             showHomePage = false
+            injectComponentUserscripts(for: current, runAt: .documentStart)
         }
     }
 
@@ -771,9 +774,44 @@ final class BrowserTab: ObservableObject, Identifiable {
             currentURL = current
             lastRequestedURL = current
             showHomePage = false
+            injectComponentUserscripts(for: current, runAt: .documentEnd)
         }
         if let waiter = pendingWaiter, waiter.navigation == nil || waiter.navigation === navigation {
             resolveWaiter(with: .success(()), matching: waiter.token)
+        }
+    }
+
+    private func injectComponentUserscripts(for url: URL, runAt: ComponentWorkspaceBridge.ResolvedBrowserUserscript.RunAt) {
+        guard !isShutDown, let page = try? BrowserCommands.validatePageURL(url.absoluteString) else {
+            return
+        }
+        let scripts = ComponentWorkspaceBridge.browserUserscripts(
+            matching: page.url,
+            runAt: runAt,
+            projectKey: componentProjectKey,
+            botID: componentBotID
+        )
+        guard !scripts.isEmpty else { return }
+        let targetOrigin = page.origin
+        let targetPath = page.path
+        Task { @MainActor [weak self] in
+            guard let self, !self.isShutDown else { return }
+            for item in scripts {
+                guard !self.isShutDown,
+                      let liveURL = self.webView.url,
+                      let livePage = try? BrowserCommands.validatePageURL(liveURL.absoluteString),
+                      livePage.origin == targetOrigin,
+                      livePage.path == targetPath,
+                      item.matches(url: livePage.url) else {
+                    break
+                }
+                await BrowserDOM.runComponentUserscript(
+                    item.script,
+                    expectedOrigin: livePage.origin,
+                    expectedPath: livePage.path,
+                    in: self.webView
+                )
+            }
         }
     }
 

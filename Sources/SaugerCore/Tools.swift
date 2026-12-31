@@ -141,12 +141,16 @@ struct LocalTools {
     var readOnly = false
     var isolated = false
     var dynamicToolLoading = false
+    var validateTarget: (@MainActor () throws -> Void)?
+    var validateWorkerMerge: (() throws -> Void)?
     var features: TurnTools?
     var projectActions: ProjectActions?
     var workerContext: WorkerContext?
     var workerID: String?
     var allowCoordinatorReview: () async -> Bool = { false }
     var parentMessages: [Object] = []
+    var componentCore: ComponentCore = .shared
+    var localMCPExecutor: LocalMCPExecutor = DefaultLocalMCPExecutor()
     static let workerTools: Set<String> = ["list_files","read_file","search_text","curr_time","read_skill","read_agents","list_skills"]
 
     private func approve(_ title: String, _ detail: String) async -> Bool {
@@ -185,13 +189,21 @@ struct LocalTools {
     }
 
     func run(_ name: String, _ args: Object, callID: String = "") async throws -> Any {
+        if let validateTarget { try await validateTarget() }
         if let workerContext,let result = try await workerContext.run(name,args) { return result }
         if let runtime = features?.botRuntime {
             try runtime.validate()
             guard runtime.permits(name) else { throw Failure("此 Bot 没有操作权限") }
             if name.hasPrefix("github_") || name.hasPrefix("actions_") || name.hasPrefix("mcp_") ||
-                name == "web_search" || name == "read_webpage" {
-                try BotConnectors.authorize(name,args,botID:runtime.bot.id,store:runtime.store)
+                name == "web_search" || name == "read_webpage" || name.hasPrefix("browser_") {
+                try BotConnectors.authorize(
+                    name,
+                    args,
+                    botID: runtime.bot.id,
+                    store: runtime.store,
+                    componentCore: runtime.componentCore,
+                    projectKey: ComponentCore.projectKey(for: workspace)
+                )
             }
         }
         guard !isolated || Self.isolatedTools.contains(name) else { throw Failure("副本无此权限") }
@@ -324,7 +336,14 @@ struct LocalTools {
             try await Task.sleep(nanoseconds:UInt64(ms)*1_000_000)
             return "已等待 \(ms) 毫秒"
         case "list_skills","read_skill","read_agents":
-            return try ProjectSkills.run(name,args,workspace:workspace)
+            return try ProjectSkills.run(
+                name,
+                args,
+                workspace: workspace,
+                componentCore: componentCore,
+                projectKey: ComponentCore.projectKey(for: workspace),
+                botID: features?.botRuntime?.bot.id
+            )
         default:
             guard let features else { throw Failure("当前版本不支持 \(name)") }
             return try await features.run(name,args,tools:self)

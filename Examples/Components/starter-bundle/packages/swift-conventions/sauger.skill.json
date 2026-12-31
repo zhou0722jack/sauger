@@ -1,0 +1,21 @@
+{
+  "format": "sauger.component.skill/v1",
+  "id": "example.swift-conventions",
+  "name": "Swift 编码规范",
+  "version": "1.0.0",
+  "summary": "提供 Swift 6 并发安全、错误处理与清晰模块边界的团队工程约定",
+  "author": "Sauger Examples",
+  "license": "MIT",
+  "homepage": "https://github.com/zhou0722jack/sauger",
+  "min_sauger_version": "1.2.0",
+  "requires_host": [],
+  "dependencies": [],
+  "permissions": [],
+  "secrets": [],
+  "skill": {
+    "entry": "SKILL.md",
+    "triggers": ["swift", "swift6", "concurrency", "code-review"],
+    "references": ["references/concurrency.md"],
+    "templates": []
+  }
+}

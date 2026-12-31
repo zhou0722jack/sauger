@@ -5,6 +5,7 @@ import Foundation
 @MainActor
 final class NativeNode {
     static let shared = NativeNode()
+    static let liteUnavailableMessage = "当前轻量化构建未内置 NodeMobile 运行时；请导入 QuickJS 运行时组件或使用全量组件版 Sauger。"
     private var directory: URL?
     private var failed = false
     private var busy = false
@@ -78,6 +79,9 @@ final class NativeNode {
     """#
 
     private func prepare() async throws -> URL {
+        #if SAUGER_LITE
+        throw Failure(Self.liteUnavailableMessage)
+        #else
         guard !failed else { throw Failure("Node.js 已退出，请重启 Sauger") }
         if directory == nil {
             let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString,isDirectory:true)
@@ -99,9 +103,13 @@ final class NativeNode {
             try await Task.sleep(for:.milliseconds(100))
         }
         throw Failure("Node.js 未能启动，请重启 Sauger")
+        #endif
     }
 
     func run(folder:URL,entry:String,input:String,output:(String)->Void) async throws -> Int32 {
+        #if SAUGER_LITE
+        throw Failure(Self.liteUnavailableMessage)
+        #else
         guard !busy else { throw Failure("另一个 Node.js 任务尚未结束") }
         busy = true
         defer { busy = false }
@@ -149,5 +157,6 @@ final class NativeNode {
         }
         failed = true
         throw Failure("Node.js 未正常退出，请重启 Sauger")
+        #endif
     }
 }

@@ -266,12 +266,14 @@ final class ProjectChatTakeoverTests: XCTestCase {
         XCTAssertThrowsError(try ProjectChatTakeover.prepare(
             db, scope: scope, id: target, prompt: "继续", expectedTitle: "旧标题"
         ))
+        XCTAssertThrowsError(try ProjectChatTakeover.validateScope(BotChats.workspaceHomeScope(botID: "bot-1")))
+        XCTAssertThrowsError(try ProjectChatTakeover.validateScope(BotChats.workspaceTaskScope(botID: "bot-1")))
         let botScope = BotChats.scope(base: scope, botID: "bot-1")
         let botChat = try BotChats.create(db, base: scope, botID: "bot-1", title: "Bot任务")
         XCTAssertThrowsError(try ProjectChatTakeover.prepare(
             db, scope: botScope, id: botChat, prompt: "继续"
         ))
-        let badTitleChat = try db.create(scope: scope)
+        let badTitleChat = try db.createDetached(scope: scope, title: "待校验标题")
         try db.rename(badTitleChat, title: "标题\n伪造行")
         XCTAssertThrowsError(try ProjectChatTakeover.prepare(
             db, scope: scope, id: badTitleChat, prompt: "继续"
