@@ -293,13 +293,16 @@ int SGBootstrapGuestExecutable(NSString *executablePath, int argc, char *argv[])
 
     /* 2. Install dyld image/SDK hooks before the Guest image enters dyld's table.
      *    The jitless mmap workaround is required whenever the Guest executable
-     *    lives outside the extension's own container (private container path). */
+     *    lives outside the extension's own container (private container path);
+     *    it temporarily renames the executable into the extension container
+     *    (rename -> __mmap -> rename back) using the host-issued read-write
+     *    sandbox token, with no anonymous executable fallback. */
     DyldHooksInit(guestOutsideExtensionContainer, 0);
     sgAppMainImageIndex = _dyld_image_count();
     SGLog("SGBootstrapGuestExecutable: jitless_dlopen=%d guest=%s",
           guestOutsideExtensionContainer ? 1 : 0, execFSPath);
 
-    /* 3. Load the Guest MH_DYLIB through the jitless mmap workaround. */
+    /* 3. Load the Guest MH_DYLIB through the jitless rename/mmap workaround. */
     void *guestHandle = SGDlopenGuestExecutable(
         execFSPath, RTLD_LAZY | RTLD_GLOBAL | RTLD_FIRST | RTLD_NODELETE);
     sgAppExecutableHandle = guestHandle;

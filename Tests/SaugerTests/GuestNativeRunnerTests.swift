@@ -484,8 +484,18 @@ final class GuestNativeRunnerTests: XCTestCase {
         XCTAssertEqual(GuestDiagnostic.LoadFailure.detect("dlopen: code signature invalid"), .signature)
         XCTAssertEqual(GuestDiagnostic.LoadFailure.detect("dlopen: image not found"), .load)
         XCTAssertEqual(GuestDiagnostic.LoadFailure.detect("[SaugerLiveProcess] launch error: chdir(/var/mobile/foo) failed"), .dataAccess)
+        XCTAssertEqual(
+            GuestDiagnostic.LoadFailure.detect("[DyldLVBypass] mmap recovery failed for /var/mobile/foo (errno=13)"),
+            .sandbox
+        )
         XCTAssertNil(GuestDiagnostic.LoadFailure.detect("process exited -2"))
         XCTAssertNil(GuestDiagnostic.LoadFailure.detect("F_CHECK_LV passed"))
+        XCTAssertFalse(GuestDiagnostic.LoadFailure.sandbox.rawValue.contains("匿名"))
+        let renameFailure = GuestDiagnostic.clean(
+            "[DyldLVBypass] rename /private/var/mobile/Containers/Data/Application/AA1122/App.app/App failed (errno=1); trying staged copy"
+        )
+        XCTAssertTrue(renameFailure.contains("<本机路径>"))
+        XCTAssertFalse(renameFailure.contains("AA1122"))
         let interruption = GuestDiagnostic.failure(load: nil, fallback: "FBScene", exit: "进程提前退出（退出码 -2）：LiveProcess 异常中断（可能是签名、权限或崩溃）", workspace: nil)
         XCTAssertTrue(interruption.contains("-2"))
         XCTAssertFalse(interruption.contains("签名"))
@@ -494,6 +504,36 @@ final class GuestNativeRunnerTests: XCTestCase {
         mounted.didMount()
         _ = mounted.readNewText(final: true)
         XCTAssertNil(mounted.loadFailure)
+    }
+
+    func testGuestSandboxTokensAreReadWriteAndJitlessMmapHasNoAnonymousFallback() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent() // SaugerTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // repo root
+        let host = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/LiveContainerBridge/GuestProcessHost.m"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(host.contains("com.apple.app-sandbox.read-write"))
+        XCTAssertFalse(
+            host.contains("com.apple.app-sandbox.read\""),
+            "Guest bundle token must be read-write so the jitless rename path can move the executable"
+        )
+        XCTAssertTrue(host.contains("sg_issue_guest_sandbox_token"))
+        XCTAssertTrue(host.contains("bundlePath.stringByDeletingLastPathComponent"))
+
+        let dyld = try String(
+            contentsOf: repoRoot.appendingPathComponent("LiveProcess/Bootstrap/Dyld.m"),
+            encoding: .utf8
+        )
+        XCTAssertFalse(dyld.contains("SGDyldBypassMmapExecFallback"))
+        XCTAssertFalse(dyld.contains("anonymous fallback"))
+        XCTAssertTrue(dyld.contains("mmap recovered via rename"))
+        XCTAssertTrue(dyld.contains("failed to restore"))
+        XCTAssertTrue(dyld.contains("clonefile failed (errno=%d)"))
+        XCTAssertTrue(dyld.contains("__mmap on staged copy failed (errno=%d)"))
+        XCTAssertTrue(dyld.contains("return MAP_FAILED"))
     }
 
     func testFullOneClickCompilePackagePatchResignLaunchLogTailAndExit() async throws {

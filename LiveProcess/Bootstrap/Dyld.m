@@ -414,11 +414,15 @@ static bool sg_copy_file(const char *srcPath, const char *dstPath)
 {
     int src = open(srcPath, O_RDONLY | O_CLOEXEC);
     if (src < 0) {
+        SGLog("[DyldLVBypass] open source for staged copy failed (errno=%d): %s", errno, srcPath);
         return false;
     }
     int dst = open(dstPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0755);
     if (dst < 0) {
+        int dstErrno = errno;
+        SGLog("[DyldLVBypass] open staged destination failed (errno=%d): %s", dstErrno, dstPath);
         close(src);
+        errno = dstErrno;
         return false;
     }
 
@@ -470,16 +474,21 @@ static void *sg_jitless_hook_mmap(void *addr, size_t len, int prot, int flags, i
     if (map != MAP_FAILED || !(prot & PROT_EXEC) || fd < 0) {
         return map;
     }
+    int initialErrno = errno;
 
     char filePath[PATH_MAX];
     if (fcntl(fd, F_GETPATH, filePath) != 0) {
-        SGLog("[DyldLVBypass] mmap failed (errno=%d) and F_GETPATH failed", errno);
+        SGLog("[DyldLVBypass] mmap failed (errno=%d) and F_GETPATH failed (errno=%d)",
+              initialErrno, errno);
+        errno = initialErrno;
         return map;
     }
 
     const char *scratch = sg_scratch_directory();
     if (!scratch) {
-        SGLog("[DyldLVBypass] mmap failed and no writable scratch directory is available");
+        SGLog("[DyldLVBypass] mmap failed (errno=%d) and no writable scratch directory is available",
+              initialErrno);
+        errno = initialErrno;
         return map;
     }
 
@@ -488,54 +497,87 @@ static void *sg_jitless_hook_mmap(void *addr, size_t len, int prot, int flags, i
     int n = snprintf(tmpPath, sizeof(tmpPath), "%s/.sauger-lp-%d-%lu.dylib",
                      scratch, (int)getpid(), seq);
     if (n <= 0 || (size_t)n >= sizeof(tmpPath)) {
+        SGLog("[DyldLVBypass] mmap failed (errno=%d) and scratch path is too long", initialErrno);
+        errno = initialErrno;
         return map;
     }
 
-    /* Fast path: rename the existing vnode into the permitted container, map
-     * through the same fd (signature stays attached), then rename it back. */
+    /* Primary path (upstream LiveContainer): rename the existing vnode into the
+     * extension's permitted container, map through the same fd (the code
+     * signature stays attached), then rename it back. */
     if (rename(filePath, tmpPath) == 0) {
         map = __mmap(addr, len, prot, flags, fd, offset);
-        int savedErrno = errno;
-        if (rename(tmpPath, filePath) != 0) {
-            SGLog("[DyldLVBypass] failed to restore %s (errno=%d)", filePath, errno);
+        int mmapErrno = errno;
+        if (map == MAP_FAILED) {
+            SGLog("[DyldLVBypass] __mmap after rename failed (errno=%d): %s", mmapErrno, filePath);
         }
-        errno = savedErrno;
+        if (rename(tmpPath, filePath) != 0) {
+            int restoreErrno = errno;
+            SGLog("[DyldLVBypass] failed to restore %s from %s (errno=%d)",
+                  filePath, scratch, restoreErrno);
+            if (map == MAP_FAILED) {
+                /* The file is still at tmpPath; never unlink the only remaining copy. */
+                errno = mmapErrno;
+                return MAP_FAILED;
+            }
+            SGLog("[DyldLVBypass] mmap recovered via rename, but restore failed: %s", filePath);
+            errno = restoreErrno;
+            return map;
+        }
         if (map != MAP_FAILED) {
             SGLog("[DyldLVBypass] mmap recovered via rename: %s", filePath);
             return map;
         }
-        unlink(tmpPath);
+        errno = mmapErrno;
+    } else {
+        int renameErrno = errno;
+        SGLog("[DyldLVBypass] rename %s into %s failed (errno=%d); trying staged copy",
+              filePath, scratch, renameErrno);
     }
 
-    /* Read-only bundle directory (Sauger's read-only bundle sandbox token):
-     * clone or copy the file into the permitted container and map the copy. */
-    if (clonefile(filePath, tmpPath, 0) == 0 || sg_copy_file(filePath, tmpPath)) {
+    /* Secondary path: if the bundle directory cannot be renamed, clone or copy
+     * the file into the permitted container and map the copy. Failure must
+     * return MAP_FAILED; there is no anonymous executable fallback. */
+    int lastErrno = errno;
+    bool staged = false;
+    if (clonefile(filePath, tmpPath, 0) == 0) {
+        staged = true;
+    } else {
+        int cloneErrno = errno;
+        SGLog("[DyldLVBypass] clonefile failed (errno=%d): %s", cloneErrno, filePath);
+        if (sg_copy_file(filePath, tmpPath)) {
+            staged = true;
+        } else {
+            lastErrno = errno;
+            SGLog("[DyldLVBypass] copy fallback failed (errno=%d): %s", lastErrno, filePath);
+        }
+    }
+
+    if (staged) {
         int copyFd = open(tmpPath, O_RDONLY | O_CLOEXEC);
         if (copyFd >= 0) {
             map = __mmap(addr, len, prot, flags, copyFd, offset);
-            int savedErrno = errno;
+            int copyMapErrno = errno;
             close(copyFd);
             unlink(tmpPath);
-            errno = savedErrno;
+            errno = copyMapErrno;
             if (map != MAP_FAILED) {
                 SGLog("[DyldLVBypass] mmap recovered via staged copy: %s", filePath);
                 return map;
             }
+            lastErrno = copyMapErrno;
+            SGLog("[DyldLVBypass] __mmap on staged copy failed (errno=%d): %s",
+                  copyMapErrno, filePath);
         } else {
-            SGLog("[DyldLVBypass] failed to open staged copy (errno=%d)", errno);
+            lastErrno = errno;
+            SGLog("[DyldLVBypass] open staged copy failed (errno=%d): %s", lastErrno, filePath);
             unlink(tmpPath);
         }
-    } else {
-        SGLog("[DyldLVBypass] failed to stage %s into %s (errno=%d)", filePath, scratch, errno);
     }
 
-    /* Last resort (JIT-enabled hosts only): load into anonymous memory. */
-    void *fallback = SGDyldBypassMmapExecFallback(addr, len, prot, flags, fd, offset);
-    if (fallback != MAP_FAILED) {
-        SGLog("[DyldLVBypass] mmap recovered via anonymous fallback: %s", filePath);
-        return fallback;
-    }
-    return map;
+    SGLog("[DyldLVBypass] mmap recovery failed for %s (errno=%d)", filePath, lastErrno);
+    errno = lastErrno;
+    return MAP_FAILED;
 }
 
 static void *sg_exception_handler(void *arg)

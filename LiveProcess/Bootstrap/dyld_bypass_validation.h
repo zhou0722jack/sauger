@@ -31,10 +31,6 @@ void searchDyldFunctions(void);
 char *searchDyldFunction(char *base, const char *signature, int length);
 void init_bypassDyldLibValidation(void);
 
-/* Anonymous-memory fallback for `mmap(PROT_EXEC)` on files the sandbox refuses
- * to map executable. Only usable when JIT / CS_DEBUGGED permits mprotect(PROT_EXEC). */
-void *SGDyldBypassMmapExecFallback(void *addr, size_t len, int prot, int flags, int fd, off_t offset);
-
 #ifdef __cplusplus
 }
 #endif

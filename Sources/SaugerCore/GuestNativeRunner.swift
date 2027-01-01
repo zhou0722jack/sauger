@@ -399,7 +399,7 @@ final class LiveProcessBridgeBackend: GuestLaunchBackend, @unchecked Sendable {
 /// output is untrusted. Only explicit loader messages can classify a load denial.
 enum GuestDiagnostic {
     enum LoadFailure: String, Sendable {
-        case sandbox = "[扩展加载拒绝] iOS 文件系统沙盒阻止 mmap()，扩展无法执行此目录中的应用代码。宿主验签通过不代表扩展获准加载。可使用源码交互预览，或按开发签名流程单独安装应用。"
+        case sandbox = "[扩展加载拒绝] iOS 文件系统沙盒阻止 mmap()，扩展无法把 Guest 可执行文件临时迁入扩展容器完成映射（需要 Guest Bundle 的读写沙盒令牌）。宿主验签通过不代表扩展获准加载。可使用源码交互预览，或按开发签名流程单独安装应用。"
         case signature = "[扩展加载拒绝] 扩展加载时系统拒绝了代码签名。请核对应用与扩展的正式签名和授权。"
         case load = "[扩展加载失败] dlopen 未成功，尚未进入应用。"
         case dataAccess = "[扩展数据访问失败] 扩展无法访问启动所需的数据目录。"
@@ -407,7 +407,7 @@ enum GuestDiagnostic {
 
         static func detect(_ line: String) -> Self? {
             let text = line.lowercased()
-            if text.contains("file system sandbox blocked mmap") { return .sandbox }
+            if text.contains("file system sandbox blocked mmap") || text.contains("mmap recovery failed") { return .sandbox }
             if text.contains("dlopen") && (text.contains("failed:") || text.contains("dlopen:")) {
                 if text.contains("code signature") || text.contains("library validation") { return .signature }
                 return .load

@@ -65,60 +65,6 @@ static bool sg_redirect_function(const char *name, void *patchAddr, void *target
     return kr == KERN_SUCCESS;
 }
 
-static bool sg_has_protection(vm_address_t regionAddress, vm_prot_t requiredProtection)
-{
-    vm_size_t regionSize = 0;
-    natural_t depth = 0;
-    vm_region_submap_short_info_data_64_t regionInfo;
-    mach_msg_type_number_t infoCount = VM_REGION_SUBMAP_SHORT_INFO_COUNT_64;
-    kern_return_t kr = vm_region_recurse_64(mach_task_self(), &regionAddress, &regionSize,
-                                            &depth, (vm_region_recurse_info_t)&regionInfo,
-                                            &infoCount);
-    if (kr != KERN_SUCCESS || regionSize == 0 ||
-        (regionInfo.protection & requiredProtection) != requiredProtection ||
-        (regionInfo.max_protection & requiredProtection) != requiredProtection) {
-        return false;
-    }
-    return true;
-}
-
-void *SGDyldBypassMmapExecFallback(void *addr, size_t len, int prot, int flags, int fd, off_t offset)
-{
-    if (fd < 0) {
-        return MAP_FAILED;
-    }
-    void *anon = __mmap(addr, len, PROT_READ | PROT_WRITE,
-                        flags | MAP_PRIVATE | MAP_ANON, -1, 0);
-    if (anon == MAP_FAILED) {
-        return MAP_FAILED;
-    }
-    void *fileMap = __mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, offset);
-    if (fileMap == MAP_FAILED) {
-        munmap(anon, len);
-        return MAP_FAILED;
-    }
-    memcpy(anon, fileMap, len);
-    munmap(fileMap, len);
-    if (mprotect(anon, len, prot) != 0) {
-        munmap(anon, len);
-        return MAP_FAILED;
-    }
-    return anon;
-}
-
-static void *sg_hooked_mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset)
-{
-    void *map = __mmap(addr, len, prot, flags, fd, offset);
-    if (fd >= 0 && (prot & PROT_EXEC) &&
-        (map == MAP_FAILED || !sg_has_protection((vm_address_t)map, PROT_EXEC))) {
-        void *fallback = SGDyldBypassMmapExecFallback(addr, len, prot, flags, fd, offset);
-        if (fallback != MAP_FAILED) {
-            return fallback;
-        }
-    }
-    return map;
-}
-
 static int sg_hooked_fcntl(int fildes, int cmd, void *param)
 {
     if (cmd == F_ADDFILESIGS_RETURN) {
@@ -232,9 +178,7 @@ void init_bypassDyldLibValidation(void)
     } else {
         SGLog("[DyldLVBypass] dyld_fcntl signature not found");
     }
-    if (orig_dyld_mmap) {
-        sg_redirect_function("dyld_mmap", (void *)orig_dyld_mmap, (void *)sg_hooked_mmap);
-    } else {
+    if (!orig_dyld_mmap) {
         SGLog("[DyldLVBypass] dyld_mmap signature not found");
     }
 }

@@ -1061,6 +1061,42 @@ static SGGuestProcessSession *gActiveGuestSession = nil;
 
 @end
 
+static BOOL sg_issue_guest_sandbox_token(SGSandboxExtensionIssueFileFn issueFn,
+                                         NSString *extensionClass,
+                                         NSString *path,
+                                         NSString *failureMessage,
+                                         NSMutableSet<NSString *> *issuedPaths,
+                                         NSMutableArray<NSString *> *tokens,
+                                         NSString **errorOut) {
+    if (!issueFn || extensionClass.length == 0 || path.length == 0) {
+        if (errorOut) *errorOut = failureMessage;
+        return NO;
+    }
+    NSString *standardizedPath = path.stringByStandardizingPath;
+    if (standardizedPath.length == 0) {
+        if (errorOut) *errorOut = failureMessage;
+        return NO;
+    }
+    if ([issuedPaths containsObject:standardizedPath]) {
+        return YES;
+    }
+
+    char *rawToken = issueFn(extensionClass.UTF8String, path.fileSystemRepresentation, 0);
+    if (!rawToken) {
+        if (errorOut) *errorOut = failureMessage;
+        return NO;
+    }
+    NSString *tokenString = [NSString stringWithUTF8String:rawToken];
+    free(rawToken);
+    if (tokenString.length == 0) {
+        if (errorOut) *errorOut = failureMessage;
+        return NO;
+    }
+    [issuedPaths addObject:standardizedPath];
+    [tokens addObject:tokenString];
+    return YES;
+}
+
 static NSArray<NSString *> *sg_issue_guest_sandbox_tokens(NSString *bundlePath,
                                                           NSString *dataContainerPath,
                                                           NSString *logFilePath,
@@ -1071,49 +1107,51 @@ static NSArray<NSString *> *sg_issue_guest_sandbox_tokens(NSString *bundlePath,
         if (errorOut) *errorOut = @"无法在当前系统解析 sandbox_extension_issue_file 符号。";
         return nil;
     }
+    if (bundlePath.length == 0 || dataContainerPath.length == 0) {
+        if (errorOut) *errorOut = @"Guest 运行目录或数据目录为空，无法签发沙盒令牌。";
+        return nil;
+    }
 
     NSMutableArray<NSString *> *tokens = [NSMutableArray array];
+    NSMutableSet<NSString *> *issuedPaths = [NSMutableSet set];
+    NSString *readWriteClass = @"com.apple.app-sandbox.read-write";
 
-    char *bundleTok = issueFn("com.apple.app-sandbox.read", bundlePath.fileSystemRepresentation, 0);
-    if (!bundleTok) {
-        if (errorOut) *errorOut = @"签发 Guest Bundle 只读沙盒令牌失败。";
+    /* The jitless dyld mmap path temporarily renames the Guest executable into
+     * the extension's permitted container (rename -> __mmap -> rename back),
+     * so the Guest Bundle must be read-write rather than read-only. */
+    if (!sg_issue_guest_sandbox_token(issueFn, readWriteClass, bundlePath,
+                                      @"签发 Guest Bundle 读写沙盒令牌失败。",
+                                      issuedPaths, tokens, errorOut)) {
         return nil;
     }
-    NSString *bundleTokStr = [NSString stringWithUTF8String:bundleTok];
-    free(bundleTok);
-    if (bundleTokStr.length == 0) {
-        if (errorOut) *errorOut = @"Guest Bundle 沙盒令牌为空。";
-        return nil;
-    }
-    [tokens addObject:bundleTokStr];
 
-    char *dataTok = issueFn("com.apple.app-sandbox.read-write", dataContainerPath.fileSystemRepresentation, 0);
-    if (!dataTok) {
-        if (errorOut) *errorOut = @"签发 Guest Data 读写沙盒令牌失败。";
+    /* The bundle parent (Runtime/Bundle) is issued read-write when needed so
+     * directory-level operations remain permitted; exact duplicate paths are
+     * skipped by issuedPaths. */
+    NSString *bundleParent = bundlePath.stringByDeletingLastPathComponent;
+    if (bundleParent.length > 0 && ![bundleParent isEqualToString:@"/"]) {
+        if (!sg_issue_guest_sandbox_token(issueFn, readWriteClass, bundleParent,
+                                          @"签发 Guest Bundle 父目录读写沙盒令牌失败。",
+                                          issuedPaths, tokens, errorOut)) {
+            return nil;
+        }
+    }
+
+    if (!sg_issue_guest_sandbox_token(issueFn, readWriteClass, dataContainerPath,
+                                      @"签发 Guest Data 读写沙盒令牌失败。",
+                                      issuedPaths, tokens, errorOut)) {
         return nil;
     }
-    NSString *dataTokStr = [NSString stringWithUTF8String:dataTok];
-    free(dataTok);
-    if (dataTokStr.length == 0) {
-        if (errorOut) *errorOut = @"Guest Data 沙盒令牌为空。";
-        return nil;
-    }
-    [tokens addObject:dataTokStr];
 
     if (logFilePath.length > 0) {
         NSString *logDir = [logFilePath stringByDeletingLastPathComponent];
         NSString *stdData = [dataContainerPath stringByStandardizingPath];
         NSString *stdLogDir = [logDir stringByStandardizingPath];
         if (stdLogDir.length > 0 && ![stdLogDir hasPrefix:stdData]) {
-            char *logTok = issueFn("com.apple.app-sandbox.read-write", stdLogDir.fileSystemRepresentation, 0);
-            if (!logTok) {
-                if (errorOut) *errorOut = @"签发 Guest 日志目录读写沙盒令牌失败。";
+            if (!sg_issue_guest_sandbox_token(issueFn, readWriteClass, stdLogDir,
+                                              @"签发 Guest 日志目录读写沙盒令牌失败。",
+                                              issuedPaths, tokens, errorOut)) {
                 return nil;
-            }
-            NSString *logTokStr = [NSString stringWithUTF8String:logTok];
-            free(logTok);
-            if (logTokStr.length > 0) {
-                [tokens addObject:logTokStr];
             }
         }
     }
@@ -1221,7 +1259,7 @@ char *sg_guest_launch_json(const char *request_json,
 
         sg_prepare_extension_languages(ext);
 
-        // 2. Issue sandbox extension tokens for read-only Bundle and read-write Data/logs.
+        // 2. Issue read-write sandbox extension tokens for Guest Bundle, its parent, Data and logs.
         NSString *tokenError = nil;
         NSArray<NSString *> *sandboxTokens = sg_issue_guest_sandbox_tokens(bundlePath, dataContainerPath, logFilePath, &tokenError);
         if (!sandboxTokens) {
