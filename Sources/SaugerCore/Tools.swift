@@ -26,22 +26,33 @@ enum Tools {
                               "required":args.keys.filter { !optional.contains($0) }.sorted()] as Object]
     }
 
-    static let linuxGuide = "Prefix a command with linux to run it via guest ash -c, or use linux alone for an interactive ash PTY. /workspace mounts the authorized project with live writes. Packages installed with apk add persist. Use local development services only within the user's scope. Keep Git operations in the lightweight shell. Never access credentials."
+    static let linuxGuide = "Default: Alpine Linux (ash -c). Run commands directly, e.g. uname -m, without a linux prefix. linux alone opens an interactive PTY. /workspace mounts the authorized worktree with live writes. Packages installed with apk add persist. Use loopback for development services and stop them after testing. Never access credentials. Use lite <command> for the lightweight shell (lite help). Project git, run, swift, objc and test-python use host tools. Use native_build and app_runtime when available for iOS builds, signing and simulation."
 
-    static let restrictedLinuxGuide = "Restricted Linux only: linux uname -m, linux check FILE (ash -n), linux wc -l FILE, linux test -s FILE, linux sha256sum FILE. Use one relative text file. No workspace mount, writes, pipes, PTY or network."
+    static let restrictedLinuxGuide = "Restricted Linux checks run directly: uname -m, check FILE (ash -n), wc -l FILE, test -s FILE, sha256sum FILE. The old linux check FILE form also works. Each check gets a fresh offline guest with at most one relative UTF-8 file. No project mount, writes, pipes or PTY."
+    static let lightweightGuide = "Linux unavailable in this context. Use the Sauger lightweight shell directly or via lite <command> (lite help). No PTY or system SDK. Supports basic file commands, pipelines, local run and test commands. Programs use project text snapshots and may write UTF-8 changes."
+    static let workerGuide = "Lightweight fallback only for single fixed-argument local run/test commands. No shell scripts, pipes, redirection or pip. Edit the isolated copy with apply_patch."
+
+    static func commandGuide(linuxEnabled: Bool, restrictedLinux: Bool, isolated: Bool) -> String {
+        if isolated {
+            return (restrictedLinux ? restrictedLinuxGuide : "Linux unavailable in this copy.") + " " + workerGuide
+        }
+        if restrictedLinux { return restrictedLinuxGuide + " Other commands use the isolated lightweight shell (lite help)." }
+        return linuxEnabled ? linuxGuide : lightweightGuide
+    }
 
     static func specs(customPatch: Bool, shellEnabled: Bool = true, linuxEnabled: Bool = false,
-                      restrictedLinux: Bool = false) -> [Object] {
-        let guest = restrictedLinux ? restrictedLinuxGuide : (linuxEnabled ? linuxGuide : "")
+                      restrictedLinux: Bool = false, isolated: Bool = false) -> [Object] {
+        let guest = commandGuide(linuxEnabled: linuxEnabled, restrictedLinux: restrictedLinux, isolated: isolated)
         let patch = "Edit UTF-8 files relative to project. Use *** Begin Patch, *** Add File: path (+ lines), *** Delete File: path, or *** Update File: path with optional *** Move to: path and @@ hunks (space context, - old, + new), then *** End Patch. Each directive on its own line."
         var specs: [Object] = [
             function("list_files", "List a project directory. Use . for root.", ["path":"string"]),
             function("read_file", "Read numbered lines. Offset starts at 1.", ["path":"string","offset":"integer","limit":"integer"],optional:["offset","limit"]),
             function("search_text","Find literal text in project UTF-8 files.",["query":"string"]),
             function("view_image","Inspect a local PNG or JPEG.",["path":"string"]),
+            FileShareLink.spec,
             customPatch ? ["type":"custom","name":"apply_patch","description":patch,"format":["type":"text"]] :
                 function("apply_patch",patch,["patch":"string"]),
-            function("exec_command","Sauger lightweight shell (default, no native child process, system SDK or PTY). run file.py|.js|.cjs|.go|.rs|.swift|.m|.mm, run main.c lib.c, run main.cpp (up to eight same-language sources), python -c, js -e, python -m unittest discover, node (QuickJS CommonJS subset). make, cmake, ctest for local C/C++ targets. go run ., cargo run, swift run for supported local manifests. sh and bash are subsets. Supports pwd cd ls cat find grep sed awk echo printf read head tail wc sort uniq mkdir touch cp mv rm git help, globbing, pipes, && || ; < > >>. Static public URLs only for restricted curl; pip and npm resolve compatible pure packages, including pip install -r requirements.txt and npm install from package.json. Programs see project text snapshots; successful UTF-8 writes are applied automatically. \(guest) Poll session_id via write_stdin until exit_code; supply a line for waiting_for_input, or Ctrl-D for EOF. Prefer yield_time_ms=30000. Never claim tests passed without a final result.",
+            function("exec_command","\(guest) Use a relative workdir. Poll session_id via write_stdin until exit_code. Prefer yield_time_ms=30000. Never claim tests passed without a final result.",
                      ["cmd":"string","workdir":"string","yield_time_ms":"integer","tty":"boolean","max_output_tokens":"integer"],
                      optional:["workdir","yield_time_ms","tty","max_output_tokens"]),
             function("write_stdin","Write to your own running session. Empty chars polls output. Check exit_code." + (linuxEnabled ? " Linux PTY input is sent as typed; include newline for a command. Stop using a session after user takeover." : ""),
@@ -117,6 +128,7 @@ struct Review: Identifiable {
     var needsText = false
     var options: [String] = []
     var acceptsTurnGrant = true
+    var decision: BotGate?
 
     // Compatibility with hosts that report a denial as text instead of nil.
     // Never apply this to question answers, where "no" is meaningful data.
@@ -180,11 +192,14 @@ struct LocalTools {
     var isolated = false
     var dynamicToolLoading = false
     var validateTarget: (@MainActor () throws -> Void)?
+    var simulatorScope = SimulatorCallScope()
     var validateWorkerMerge: (() throws -> Void)?
+    var validateWorkerAccess: (() throws -> Void)?
     var features: TurnTools?
     var projectActions: ProjectActions?
     var workerContext: WorkerContext?
     var workerID: String?
+    var buildOwner: BotBuildRecovery.Scope?
     var allowCoordinatorReview: () async -> Bool = { false }
     var parentMessages: [Object] = []
     var componentCore: ComponentCore = .shared
@@ -192,9 +207,13 @@ struct LocalTools {
     static let workerTools: Set<String> = ["list_files","read_file","search_text","curr_time","read_skill","read_agents","list_skills"]
 
     var linuxEnabled: Bool {
-        shell.enabled && workspace.mode == .project && !isolated && !readOnly &&
-        workerContext == nil && workerID == nil && features?.botRuntime?.policy.canWrite != false &&
-        Shell.linuxAvailable
+        guard !isolated, !readOnly, workerContext == nil, workerID == nil,
+              shell.supportsProjectLinux(in: workspace) else { return false }
+        guard let runtime = features?.botRuntime else { return true }
+        guard let binding = runtime.expectedBinding else { return false }
+        return runtime.policy.canWrite && runtime.workspaceMode == .project &&
+            runtime.root.path == workspace.root.path && runtime.enforceBinding &&
+            runtime.expectedRootFingerprint == binding.directoryFingerprint
     }
 
     var restrictedLinux: Bool {
@@ -207,6 +226,17 @@ struct LocalTools {
         if let validateTarget { try await validateTarget() }
         try features?.botRuntime?.validate()
         try Task.checkCancellation()
+    }
+
+    // Serialize the final card check and the local read with pause/transfer.
+    // No model, host callback or approval is awaited under the store lock.
+    private func checkedRead<T>(_ body: () throws -> T) throws -> T {
+        guard validateWorkerAccess != nil || features?.botRuntime?.followUp != nil else { return try body() }
+        return try BotStore.shared.transaction {
+            try validateWorkerAccess?()
+            try features?.botRuntime?.validate()
+            return try body()
+        }
     }
 
     /// Evaluate the host grant at the point of use, including callbacks from
@@ -243,6 +273,7 @@ struct LocalTools {
 
     func run(_ name: String, _ args: Object, callID: String = "") async throws -> Any {
         try await validateAccess()
+        guard features?.botRuntime?.finishingReview != true else { throw Failure("复核已收尾") }
         if let workerContext,let result = try await workerContext.run(name,args) { return result }
         if let runtime = features?.botRuntime {
             guard runtime.permits(name) else { throw Failure("此 Bot 没有操作权限") }
@@ -280,13 +311,13 @@ struct LocalTools {
             try await ask(diff ? "将 Git 差异发送给模型？" : "将 Git 状态发送给模型？",report)
             return report
         #endif
-        case "list_files": return try workspace.list(path).joined(separator:"\n")
+        case "list_files": return try checkedRead { try workspace.list(path).joined(separator:"\n") }
         case "read_file":
-            let lines = try workspace.read(path).components(separatedBy:"\n")
+            let lines = try checkedRead { try workspace.read(path) }.components(separatedBy:"\n")
             let start = max(1,number("offset",1))-1
             return lines.enumerated().dropFirst(min(start,lines.count)).prefix(min(800,max(1,number("limit",200))))
                 .map { "\($0.offset+1)  \($0.element)" }.joined(separator:"\n")
-        case "search_text": return try workspace.search(str("query"))
+        case "search_text": return try checkedRead { try workspace.search(str("query")) }
         case "view_image":
             let file = try workspace.url(path)
             let meta = try file.resourceValues(forKeys: [.fileSizeKey,.isRegularFileKey])
@@ -302,7 +333,18 @@ struct LocalTools {
             let patch = str("patch")
             let changes = try workspace.prepare(patch)
             try await ask("审阅 \(changes.count) 项文件变更", patch)
-            try ParallelWorkspace.serialized { try workspace.commit(changes) }
+            try await validateAccess()
+            try ParallelWorkspace.serialized {
+                guard validateWorkerMerge != nil || features?.botRuntime != nil else {
+                    try workspace.commit(changes)
+                    return
+                }
+                try BotStore.shared.transaction {
+                    try validateWorkerMerge?()
+                    try features?.botRuntime?.validate()
+                    try workspace.commit(changes)
+                }
+            }
             emit(.patchSummary(PatchSummary.describe(patch,changes:changes)))
             return "已写入 " + changes.map(\.path).joined(separator:", ")
         case "native_build":
@@ -328,17 +370,23 @@ struct LocalTools {
                 args,
                 workspace: workspace,
                 shellEnabled: shell.enabled,
-                approve: ask
+                approve: ask,
+                simulatorScope: simulatorScope
             )
         case "exec_command":
-            if isolated { try Self.checkIsolatedCommand(str("cmd")) }
+            let command = try ModelCommand(str("cmd"), projectLinux: linuxEnabled,
+                                           restrictedLinux: restrictedLinux, isolated: isolated)
             let relative = args["workdir"] as? String ?? "."
             let cwd = try workspace.url(relative)
-            let linux = linuxEnabled
-            let scope = linux ? "Linux 可实时读写当前项目，安装的软件包会保留，可运行本机开发服务。" : ""
-            try await ask("运行命令 · \(relative)",str("cmd") + "\n\n文件和 Git 操作可能修改项目。\(scope)联网命令会访问网络，工具输出将发往中转站。")
-            let result = try await shell.start(str("cmd"),cwd:cwd,tty:args["tty"] as? Bool ?? false,wait:wait,
-                                               allowLinux:linux,restrictedLinux:restrictedLinux) { diff in
+            let scope: String
+            switch command.backend {
+            case .project: scope = "实时读写当前工作树，可联网和运行本机服务，软件包会保留。"
+            case .restricted: scope = "一次性离线检查，最多只读一个文本文件。"
+            case .lightweight: scope = "文件和 Git 操作可能修改项目，联网命令会访问网络。"
+            }
+            try await ask("运行命令 · \(relative)",str("cmd") + "\n\n\(command.backend.rawValue) · \(scope)工具输出将发往中转站。")
+            let result = try await shell.start(command.line,cwd:cwd,tty:args["tty"] as? Bool ?? false,wait:wait,
+                                               allowLinux:command.backend == .project,restrictedLinux:command.backend == .restricted) { diff in
                 await approve(diff.hasPrefix("程序写入") ? "将程序输出写入项目？" :
                               diff.hasPrefix("本地 Git 操作") ? "确认本地 Git 操作" : "确认提交全部已暂存更改",diff)
             }
@@ -380,13 +428,12 @@ struct LocalTools {
             return try json(["answers":answers])
         case "send_message_to_user_async": emit(.message(str("message"))); return "已展示"
         case "environment_info":
-            if !shell.enabled {
+            if !shell.enabled || features?.botRuntime?.policy.canWrite == false {
                 return "\(ProcessInfo.processInfo.operatingSystemVersionString) · cwd . · native tools only · no Bash or PTY"
             }
             let mode = await hasAutomaticAccess() ? "authorized tools run automatically" : "restricted access"
-            let linux = restrictedLinux ? Tools.restrictedLinuxGuide :
-                (linuxEnabled ? Tools.linuxGuide : "Linux PTY unavailable in this context")
-            return "\(ProcessInfo.processInfo.operatingSystemVersionString) · Sauger lightweight shell · \(linux) · cwd . · \(mode)"
+            let guide = Tools.commandGuide(linuxEnabled: linuxEnabled, restrictedLinux: restrictedLinux, isolated: isolated)
+            return "\(ProcessInfo.processInfo.operatingSystemVersionString) · \(guide) · cwd . · \(mode)"
         case "curr_time": return ISO8601DateFormatter().string(from:Date())
         case "sleep":
             let ms = number("duration_ms",0)
@@ -402,6 +449,9 @@ struct LocalTools {
                 projectKey: ComponentCore.projectKey(for: workspace),
                 botID: features?.botRuntime?.bot.id
             )
+        case FileShareLink.toolName:
+            let scope = features?.botRuntime?.project ?? FileShareLink.scopeID(for: workspace)
+            return try FileShareLink.run(args, workspace: workspace, scope: scope)
         default:
             guard let features else { throw Failure("当前版本不支持 \(name)") }
             return try await features.run(name,args,tools:self)

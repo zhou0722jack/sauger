@@ -3,6 +3,15 @@ import UIKit
 
 struct ConversationFeed: View {
     @EnvironmentObject private var app: Session
+
+    var body: some View {
+        ConversationFeedContent(history: app.chatHistory)
+    }
+}
+
+private struct ConversationFeedContent: View {
+    @EnvironmentObject private var app: Session
+    @ObservedObject var history: ChatHistoryController
     private var entries: [Entry] { app.workerChat == nil ? app.entries : app.workerEntries }
     private var preview: Entry? { app.workerChat == nil ? app.activityPreview : nil }
     private var live: String { app.workerChat == nil ? app.live : "" }
@@ -11,6 +20,9 @@ struct ConversationFeed: View {
     @State private var pending = [PatchSummary]()
     @State private var following = true
     @State private var detail: Entry?
+    @State private var rewind: ChatRewind?
+    @State private var replyIDs = Set<UUID>()
+    @State private var jumpSettleTask: Task<Void, Never>?
 
     var body: some View {
         ScrollViewReader { reader in
@@ -30,10 +42,18 @@ struct ConversationFeed: View {
                     if !live.isEmpty {
                         ChatMarkdownView(source:live)
                     }
-                    if busy && preview == nil {
+                    if app.workerChat == nil && (app.compacting || app.compactionFeedback.phase == .running) {
+                        let runningFeedback = app.compactionFeedback.phase == .running
+                            ? app.compactionFeedback
+                            : ChatCompactionFeedback.running(
+                                beforeTokens: app.estimatedTokens > 0 ? app.estimatedTokens : nil,
+                                source: app.estimatedTokens > 0 ? .estimated : .unknown
+                            )
+                        ChatCompactionDivider(feedback: runningFeedback, fallbackText: "正在压缩上下文…")
+                    } else if busy && preview == nil {
                         HStack(spacing:8) {
                             ProgressView().controlSize(.mini)
-                            Text(app.compacting ? "正在压缩上下文…" : "正在处理…")
+                            Text("正在处理…")
                         }.font(.system(size:12)).foregroundStyle(.secondary)
                     }
                     if !pending.isEmpty {
@@ -47,10 +67,33 @@ struct ConversationFeed: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .onChange(of:entries.last?.id,initial:true) { old,_ in
-                let scroll = following || old == nil || entries.last?.title == "你"
+                let scroll = (following || old == nil || entries.last?.title == "你") && history.jumpTarget == nil
+                app.syncChatHistoryContext()
+                refreshReplies()
                 refreshBlocks()
                 pending = TimelineBlock.pendingFiles(entries)
                 if scroll { Task { @MainActor in reader.scrollTo("bottom",anchor:.bottom) } }
+            }
+            .onChange(of:entries.count) { _,_ in
+                app.syncChatHistoryContext()
+                refreshBlocks()
+            }
+            .onChange(of:history.jumpTarget?.nonce) { _,_ in
+                guard let target = history.jumpTarget else { return }
+                let resolvedID = target.entryID ?? (entries.indices.contains(target.entryIndex) ? entries[target.entryIndex].id : nil)
+                guard let resolvedID else { return }
+                following = false
+                jumpSettleTask?.cancel()
+                reader.scrollTo(resolvedID, anchor: .center)
+                // Second settle hop ensures accurate centering after LazyVStack materializes distant rows in long chats.
+                let expectedNonce = target.nonce
+                jumpSettleTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(90))
+                    guard !Task.isCancelled, history.jumpTarget?.nonce == expectedNonce else { return }
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        reader.scrollTo(resolvedID, anchor: .center)
+                    }
+                }
             }
             .onChange(of:preview?.id) { _,_ in refreshBlocks() }
             .onChange(of:preview?.text) { _,_ in
@@ -77,6 +120,25 @@ struct ConversationFeed: View {
             }
         }
         .sheet(item:$detail) { item in ToolOutput(item:item) }
+        .sheet(item:$rewind) { request in ChatRewindView(request:request).environmentObject(app) }
+        .sheet(item:$history.quoteSelectionRequest) { request in
+            ChatSnippetQuoteSheet(request: request) { range in
+                history.addQuote(
+                    from: request.entry,
+                    at: request.entryIndex,
+                    utf16Range: range,
+                    expectedConversationID: request.conversationID,
+                    expectedWorkerRouteID: request.workerRouteID
+                )
+            }
+        }
+        .onDisappear { jumpSettleTask?.cancel() }
+        .onChange(of:busy) { _,_ in refreshReplies() }
+        .onChange(of:app.outbox?.active?.id) { _,_ in refreshReplies() }
+    }
+
+    private func refreshReplies() {
+        replyIDs = Set(app.branchReplyIndices.map { app.entries[$0].id })
     }
 
     private func refreshBlocks() {
@@ -85,9 +147,50 @@ struct ConversationFeed: View {
         blocks = TimelineBlock.group(entries)
     }
 
+    private func activeAccentColor(_ kind: ChatFeedJumpTarget.Kind?) -> Color? {
+        switch kind {
+        case .searchMatch: return Color.orange
+        case .quoteAnchor: return mint
+        case nil: return nil
+        }
+    }
+
+    private func highlightedPlainText(_ text: String, context: ChatHighlightPlan.MessageContext) -> Text {
+        let spans = ChatHighlightPlan.plainTextSpans(in: text, context: context)
+        guard !spans.isEmpty else { return Text(verbatim: text) }
+        let pieces = ChatHighlightPlan.splitPieces(text: text, baseUTF16Offset: 0, spans: spans)
+        var result = AttributedString()
+        for piece in pieces {
+            var segment = AttributedString(piece.text)
+            if let emphasis = piece.emphasis {
+                switch emphasis {
+                case .searchMatch:
+                    segment.backgroundColor = Color.yellow.opacity(0.38)
+                case .activeSearchMatch:
+                    segment.backgroundColor = Color.orange.opacity(0.52)
+                case .quoteAnchor:
+                    segment.backgroundColor = mint.opacity(0.24)
+                }
+            }
+            result.append(segment)
+        }
+        return Text(result)
+    }
+
     @ViewBuilder private func message(_ block:TimelineBlock) -> some View {
         let entry = block.first
+        let entryIndex = block.entries.startIndex
+        let highlight = history.highlightContext(for: entryIndex)
+        let activeKind = history.activeTargetKind(for: entryIndex)
+        let accent = activeAccentColor(activeKind)
+
         if entry.title == "你" {
+            let sentQuotes = history.sentQuotes(for: entry, at: entryIndex)
+            let split = sentQuotes.isEmpty ? nil : ChatQuoteComposer.splitRenderedUserMessage(entry.text, quotes: sentQuotes)
+            // The selected hit may be beyond the card excerpt or in a repeated
+            // snippet. Keep the saved UTF-16 offsets intact on the active row.
+            let bodyText = highlight?.activeSearchRange == nil ? (split?.body ?? entry.text) : entry.text
+            let bodyHighlight = highlight
             VStack(alignment:.leading,spacing:8) {
                 let images = app.sentImages[entry.id] ?? []
                 ForEach(images.indices,id:\.self) { index in
@@ -97,34 +200,110 @@ struct ConversationFeed: View {
                             .clipShape(RoundedRectangle(cornerRadius:12))
                     }
                 }
-                Text(verbatim:entry.text).lineSpacing(4).textSelection(.enabled)
+                if !sentQuotes.isEmpty {
+                    ChatSentQuotesView(quotes: sentQuotes, searchQuery: highlight?.searchQuery) { quote in
+                        history.jumpToQuote(quote, in: entries)
+                    }
+                }
+                if !bodyText.isEmpty {
+                    if let bodyHighlight, !bodyHighlight.isEmpty {
+                        highlightedPlainText(bodyText, context: bodyHighlight)
+                            .lineSpacing(4).textSelection(.enabled)
+                    } else {
+                        Text(verbatim:bodyText).lineSpacing(4).textSelection(.enabled)
+                    }
+                }
+                if app.supportsChatHistory && ChatBranch.isPrompt(entry) {
+                    Button("回退并编辑",systemImage:"arrow.uturn.backward") {
+                        do { rewind = try app.prepareRewind(entry) }
+                        catch { app.slashCommandNotice = ChatSlashNotice(tone:.warning,text:error.localizedDescription) }
+                    }.font(.caption).foregroundStyle(muted).disabled(busy)
+                        .accessibilityIdentifier("chat-rewind")
+                }
             }
                 .padding(.vertical,10).padding(.horizontal,13)
                 .background(surface,in:RoundedRectangle(cornerRadius:20,style:.continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius:20,style:.continuous)
+                        .stroke(accent?.opacity(0.75) ?? .clear, lineWidth: accent == nil ? 0 : 1.6)
+                )
                 .frame(maxWidth:.infinity,alignment:.trailing).padding(.leading,36).padding(.top,9)
+                .accessibilityIdentifier("chat-message-\(entryIndex)")
         } else if entry.title == "Sauger" {
+            let isStreamingLast = entry.id == entries.last?.id && busy
+            let canQuote = !isStreamingLast && !entry.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             VStack(alignment:.leading,spacing:8) {
-                ChatMarkdownView(source:entry.text)
-                if block.finalReply && !(entry.id == entries.last?.id && busy) {
-                    MessageActions(entry:entry)
+                ChatMarkdownView(source:entry.text, highlight: highlight)
+                let canFork = app.supportsChatHistory && replyIDs.contains(entry.id)
+                if canFork || canQuote || (block.finalReply && !isStreamingLast) {
+                    MessageActions(
+                        entry: entry,
+                        entryIndex: entryIndex,
+                        canFork: canFork,
+                        canQuote: canQuote,
+                        onSelectSnippet: { history.presentQuoteSheet(for: entry, at: entryIndex) },
+                        onQuoteWhole: { _ = history.addWholeMessageQuote(from: entry, at: entryIndex) }
+                    )
                 }
             }
+            .padding(accent == nil ? 0 : 8)
+            .background(
+                accent?.opacity(0.055) ?? .clear,
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(accent?.opacity(0.55) ?? .clear, lineWidth: accent == nil ? 0 : 1.4)
+            )
+            .contextMenu {
+                if canQuote {
+                    Button("选段引用", systemImage: "text.quote") {
+                        history.presentQuoteSheet(for: entry, at: entryIndex)
+                    }
+                    Button("引用整条回复", systemImage: "quote.bubble") {
+                        _ = history.addWholeMessageQuote(from: entry, at: entryIndex)
+                    }
+                }
+                Button("复制", systemImage: "doc.on.doc") {
+                    UIPasteboard.general.string = entry.text
+                }
+            }
+            .accessibilityIdentifier("chat-message-\(entryIndex)")
         } else if entry.title == PatchSummary.turnTitle {
             if !entry.files.isEmpty {
                 ChangedFilesCard(files:entry.files,snapshotID:entry.text)
             }
+        } else if entry.title == "上下文" {
+            Button { detail = entry } label: {
+                ChatCompactionDivider(
+                    feedback: ChatCompactionFeedback.parseNote(entry.text)
+                        ?? .completed(beforeTokens: nil, afterTokens: nil, source: .unknown),
+                    fallbackText: entry.text
+                )
+                .padding(.vertical, accent == nil ? 0 : 4)
+                .padding(.horizontal, accent == nil ? 0 : 6)
+                .background(accent?.opacity(0.10) ?? .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .contentShape(Rectangle())
+            }.buttonStyle(.plain)
         } else {
             Button { detail = entry } label: {
                 HStack(spacing:9) {
                     Image(systemName:entry.failed ? "exclamationmark.circle" : "chevron.right.square")
                     Text(verbatim:entry.title)
-                    Text(verbatim:String(entry.text.prefix(240))).lineLimit(entry.title == "已停止" ? 4 : 1)
+                    if let highlight, !highlight.isEmpty {
+                        highlightedPlainText(highlight.isActivelyTargeted ? entry.text : String(entry.text.prefix(240)), context: highlight)
+                            .lineLimit(highlight.isActivelyTargeted ? nil : (entry.title == "已停止" ? 4 : 1))
+                    } else {
+                        Text(verbatim:String(entry.text.prefix(240))).lineLimit(entry.title == "已停止" ? 4 : 1)
+                    }
                     Spacer(minLength:2)
                     Image(systemName:"chevron.right").font(.caption2)
                 }
                 .foregroundStyle(entry.failed || entry.title == "已停止" ? Color.red : muted)
                 .font(.system(size:12.5))
+                .padding(.horizontal, accent == nil ? 0 : 8)
                 .frame(maxWidth:.infinity,minHeight:44,alignment:.leading)
+                .background(accent?.opacity(0.10) ?? .clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .contentShape(Rectangle())
             }.buttonStyle(.plain)
         }
@@ -132,7 +311,13 @@ struct ConversationFeed: View {
 }
 
 private struct MessageActions: View {
+    @EnvironmentObject private var app: Session
     let entry: Entry
+    let entryIndex: Int
+    let canFork: Bool
+    let canQuote: Bool
+    let onSelectSnippet: () -> Void
+    let onQuoteWhole: () -> Void
     @State private var copied = false
     var body: some View {
         HStack(spacing:4) {
@@ -147,7 +332,26 @@ private struct MessageActions: View {
                 guard copied else { return }
                 do { try await Task.sleep(for:.seconds(1.5)); copied = false } catch {}
             }
+            if canQuote {
+                Button(action: onSelectSnippet) {
+                    Image(systemName: "text.quote")
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("选段引用")
+                .accessibilityIdentifier("chat-quote-reply-\(entryIndex)")
+            }
             Menu {
+                if canQuote {
+                    Button("选段引用", systemImage: "text.quote", action: onSelectSnippet)
+                        .accessibilityIdentifier("chat-quote-snippet-menu")
+                    Button("引用整条回复", systemImage: "quote.bubble", action: onQuoteWhole)
+                        .accessibilityIdentifier("chat-quote-whole-menu")
+                }
+                if canFork {
+                    Button("从此回复创建分支",systemImage:"arrow.triangle.branch") { app.forkReply(entry) }
+                        .accessibilityIdentifier("chat-fork-reply")
+                }
                 ShareLink(item:entry.text) { Label("分享",systemImage:"square.and.arrow.up") }
                 Button("复制",systemImage:"doc.on.doc") { UIPasteboard.general.string = entry.text }
             } label: {

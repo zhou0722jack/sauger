@@ -46,6 +46,9 @@ struct BotGate: Codable, Equatable, Identifiable, Sendable {
     let question: String
     let options: [String]
     let created: Date
+    var responseMode: Mode?
+    var recommended: String?
+    var deferredAt: Date?
     fileprivate(set) var resolution: String?
     fileprivate(set) var resolved: Date?
     fileprivate(set) var canceled = false
@@ -100,27 +103,36 @@ enum BotGates {
 
     @discardableResult
     static func create(botID: String, runID: String, jobID: String, question: String,
-                       options: [String] = [], store: BotStore = .shared) throws -> BotGate {
+                       options: [String] = [], mode: BotGate.Mode = .free, recommended: String? = nil,
+                       store: BotStore = .shared) throws -> BotGate {
         let question = try checked(question,max:2048)
         guard options.count <= 8 else { throw Failure("最多提供 8 个选项") }
         let choices = try options.map { try checked($0,max:512) }
         guard Set(choices).count == choices.count else { throw Failure("选项不能重复") }
-        return try BotRuns(store:store).update(runID) { run in
+        let suggestion = try recommended.map { try checked($0,max:512) }
+        guard mode == .free || (!choices.isEmpty && !choices.contains { $0.contains(where:\.isNewline) }),
+              suggestion.map(choices.contains) ?? true else {
+            throw Failure("单选和多选需填写单行选项，推荐项必须来自本题。")
+        }
+        let saved = try BotRuns(store:store).update(runID) { run in
             guard run.botID == botID, let job = run.jobs.first(where:{ $0.id == jobID }) else {
                 throw Failure("找不到当前 Bot 的任务")
             }
             if let prior = run.gates?.first(where:{ $0.blockReason == job.blockReason && $0.pending }),
-               prior.question == question, prior.options == choices { return prior }
+               prior.question == question, prior.options == choices,
+               prior.mode == mode, prior.recommended == suggestion { return prior }
             guard job.status == .ready || job.status == .pending else {
                 throw Failure("只能为排队中或就绪的任务添加决策")
             }
             guard (run.gates?.count ?? 0) < 256 else { throw Failure("任务组已达决策记录上限") }
             let gate = BotGate(id:Foundation.UUID().uuidString,runID:run.id,jobID:job.id,
-                               question:question,options:choices,created:Date())
+                               question:question,options:choices,created:Date(),responseMode:mode,recommended:suggestion)
             try run.block(jobID:job.id,reason:gate.blockReason)
             run.gates = (run.gates ?? []) + [gate]
             return gate
         }
+        try BotDelivery.sync(runID,store:store)
+        return saved
     }
 
     /// Identical answers can be retried. A different answer never replaces a
@@ -128,12 +140,14 @@ enum BotGates {
     @discardableResult
     static func resolve(botID:String, runID:String, gateID:String, answer:String,
                         cancel:Bool = false, store:BotStore = .shared) throws -> BotGate {
-        let value = try checked(answer,max:2048)
-        return try BotRuns(store:store).update(runID) { run in
+        let raw = try checked(answer,max:4096 + 8)
+        let saved = try BotRuns(store:store).update(runID) { run in
             guard run.botID == botID, var records = run.gates,
                   let index = records.firstIndex(where:{ $0.id == gateID && $0.runID == runID })
             else { throw Failure("当前 Bot 无此决策") }
             var gate = records[index]
+            let value = try cancel ? raw : gate.canonical(raw)
+            guard value.utf8.count <= (gate.mode == .multiple ? 4104 : 2048) else { throw Failure("答复过长") }
             if let old = gate.resolution {
                 guard old == value && gate.canceled == cancel else { throw Failure("已有其他答复，保留首次决定") }
                 return gate
@@ -149,12 +163,15 @@ enum BotGates {
             run.gates = records
             return gate
         }
+        try BotDelivery.sync(runID,store:store)
+        return saved
     }
 
     static func specs() -> [Object] {
         [
-            Tools.function("gate_create","Pause a ready or pending task for a user decision. options is optional text with one suggested answer per line. Use gate_list to check the decision.",
-                           ["run_id":"string","task_id":"string","question":"string","options":"string"],optional:["options"]),
+            Tools.function("gate_create","Pause one task. mode: single, multiple (one choice per line) or free (default). Supply options one per line. recommended must be one option, never an answer.",
+                           ["run_id":"string","task_id":"string","question":"string","options":"string","mode":"string","recommended":"string"],
+                           optional:["options","mode","recommended"]),
             Tools.function("gate_list","List the current bot's pending decisions and past answers, optionally for one run.",
                            ["run_id":"string","offset":"integer"],optional:["run_id","offset"]),
             Tools.function("gate_resolve","Present a pending decision to the user. resolution is a suggestion; only the user's answer is recorded. cancel=true cancels the task; otherwise clears only this gate, without starting any work. The first answer wins.",
@@ -172,6 +189,9 @@ enum BotGates {
         func details(_ gate:BotGate) -> Object {
             var record:Object = ["run_id":gate.runID,"gate_id":gate.id,"task_id":gate.jobID,
                                 "question":gate.question,"options":gate.options,"pending":gate.pending]
+            record["mode"] = gate.mode.rawValue
+            record["recommended"] = gate.recommended
+            record["deferred"] = gate.pending && gate.deferredAt != nil
             if let answer = gate.resolution {
                 record["resolution"] = answer
                 record["canceled"] = gate.canceled
@@ -190,22 +210,24 @@ enum BotGates {
         guard let runID else { throw Failure("请指定任务组") }
         if name == "gate_create", let job = args["task_id"] as? String, let question = args["question"] as? String {
             let choices = (args["options"] as? String ?? "").split(whereSeparator:\.isNewline).map(String.init)
+            guard let mode = BotGate.Mode(rawValue:args["mode"] as? String ?? "free") else { throw Failure("无效的答复模式") }
             return try store.transaction {
                 guard try policy(botID:bot.id,store:store).canWrite else { throw Failure("只读 Bot 不能更改决策") }
                 try authorize(runID)
-                return try json(details(create(botID:bot.id,runID:runID,jobID:job,question:question,options:choices,store:store)))
+                return try json(details(create(botID:bot.id,runID:runID,jobID:job,question:question,options:choices,
+                                               mode:mode,recommended:args["recommended"] as? String,store:store)))
             }
         }
         guard let id = args["gate_id"] as? String, let answer = args["resolution"] as? String,
               let gate = try list(botID:bot.id,runID:runID,store:store).first(where:{ $0.id == id })
         else { throw Failure("找不到决策") }
         let cancel = args["cancel"] as? Bool == true
-        var value = try checked(answer,max:2048)
+        var value = try checked(answer,max:gate.mode == .multiple ? 4104 : 2048)
         if gate.pending {
             try authorize(gate.runID)
             let detail = "\(bot.name) · \(gate.runID)\n任务 \(gate.jobID)\n\n\(gate.question)\n\n模型建议：\(value)\n\n仅记录你的选择或输入。跳过将保留待决状态。"
             let response = await review(Review(title:cancel ? "回答后取消任务" : "回答后解除决策阻塞",detail:detail,
-                                               needsText:true,options:gate.options))
+                                               needsText:true,options:gate.options,decision:gate))
             try Task.checkCancellation()
             guard let response
             else { throw Failure("未获批准，保留待决状态") }

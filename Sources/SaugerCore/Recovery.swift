@@ -64,6 +64,12 @@ struct RelayHTTPFailure: LocalizedError {
     var errorDescription: String? { message }
 }
 
+/// Nested model requests (summary, fallback, transport retries) inherit the
+/// current turn's live validation, without modifying the transport protocol.
+enum ModelRequestAccess {
+    @TaskLocal static var check: (() async throws -> Void)?
+}
+
 /// Retry just the model request. Tool dispatch, approvals, commits and GitHub
 /// requests all sit outside this boundary and cannot be replayed by this loop.
 struct RetryingTransport: Transport {
@@ -112,6 +118,7 @@ struct RetryingTransport: Transport {
         var attempt = 0
         while true {
             try Task.checkCancellation()
+            try await ModelRequestAccess.check?()
             var began = false
             do {
                 let items = try await base.send(request) { text in

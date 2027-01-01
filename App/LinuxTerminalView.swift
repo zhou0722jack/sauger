@@ -4,29 +4,59 @@ import UIKit
 struct LinuxTerminalView: View {
     @ObservedObject var terminal: LinuxPTY
     let focusRequest: UUID
+    var theme: LinuxTerminalTheme = .defaultLight
+    @State private var selectionOverlay = LinuxTerminalSelectionOverlayState.hidden
 
     var body: some View {
         VStack(spacing: 0) {
-            TerminalViewport(terminal: terminal, focusRequest: focusRequest)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            TerminalViewport(
+                terminal: terminal,
+                focusRequest: focusRequest,
+                theme: theme,
+                onSelectionChange: { selectionOverlay = $0 }
+            )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: selectionOverlay.overlayAlignment) {
+                if selectionOverlay.isVisible {
+                    LinuxTerminalSelectionBar(
+                        theme: theme,
+                        copy: { terminal.surface?.copySelection() },
+                        clear: { terminal.surface?.clearSelection() }
+                    )
+                    .padding(8)
+                    .allowsHitTesting(selectionOverlay.allowsHitTesting)
+                }
+            }
             if let notice = terminal.notice {
                 Button { terminal.notice = nil } label: {
                     HStack {
                         Text(verbatim: notice).font(.caption).lineLimit(2)
                         Spacer()
                         Image(systemName: "xmark.circle")
-                    }.foregroundStyle(.orange).padding(.horizontal, 10)
+                    }
+                    .foregroundStyle(theme.noticeForegroundColor)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
                 }
+                .background(theme.chromeBackgroundColor)
             }
+            Divider().overlay(theme.chromeDividerColor)
             HStack(spacing: 2) {
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 2) {
+                    HStack(spacing: 4) {
                         ForEach(TerminalKey.allCases, id: \.self) { key in
-                            Button { terminal.key(key) } label: {
+                            Button {
+                                terminal.surface?.clearSelection()
+                                terminal.key(key)
+                            } label: {
                                 Text(verbatim: key.rawValue)
                                     .font(.system(size: 14, weight: .medium, design: .monospaced))
                                     .frame(minWidth: 38, minHeight: 34)
-                                    .background(.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 7))
+                                    .background(theme.chromeKeyBackgroundColor, in: RoundedRectangle(cornerRadius: 7))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .stroke(theme.chromeKeyBorderColor, lineWidth: 0.75)
+                                    )
                                     .frame(height: 44)
                             }
                             .accessibilityIdentifier(identifier(key))
@@ -34,9 +64,11 @@ struct LinuxTerminalView: View {
                     }
                 }
                 PasteButton(payloadType: String.self) { items in
+                    terminal.surface?.clearSelection()
                     if let text = items.first { terminal.paste(text) }
                 }
                 .labelStyle(.iconOnly)
+                .tint(theme.chromeForegroundColor)
                 .accessibilityLabel("粘贴")
                 .accessibilityIdentifier("linux-paste")
                 Button { terminal.surface?.toggleKeyboard() } label: {
@@ -47,11 +79,12 @@ struct LinuxTerminalView: View {
             }
             .frame(height: 44)
             .buttonStyle(.plain)
-            .foregroundStyle(.white)
+            .foregroundStyle(theme.chromeForegroundColor)
             .padding(.leading, 6)
-            .background(Color(white: 0.14))
+            .background(theme.chromeBackgroundColor)
         }
-        .background(Color(uiColor: TerminalCanvas.background))
+        .background(theme.backgroundColor, ignoresSafeAreaEdges: .all)
+        .preferredColorScheme(theme.preferredColorScheme)
         .id(ObjectIdentifier(terminal))
         .task {
             while !Task.isCancelled {
@@ -73,12 +106,16 @@ struct LinuxTerminalView: View {
 private struct TerminalViewport: UIViewRepresentable {
     let terminal: LinuxPTY
     let focusRequest: UUID
+    let theme: LinuxTerminalTheme
+    let onSelectionChange: (LinuxTerminalSelectionOverlayState) -> Void
 
     func makeUIView(context: Context) -> LinuxTerminalSurface {
-        LinuxTerminalSurface(terminal: terminal)
+        LinuxTerminalSurface(terminal: terminal, theme: theme, onSelectionChange: onSelectionChange)
     }
 
     func updateUIView(_ view: LinuxTerminalSurface, context: Context) {
+        view.onSelectionChange = onSelectionChange
+        view.apply(theme: theme)
         view.focus(focusRequest)
     }
 
@@ -91,32 +128,67 @@ private struct TerminalViewport: UIViewRepresentable {
 /// indicators and a stable position when new output arrives below the viewport.
 final class LinuxTerminalSurface: UIScrollView, UIScrollViewDelegate {
     private let terminal: LinuxPTY
+    private var theme: LinuxTerminalTheme
     private let canvas: TerminalCanvas
     private let keyboard: TerminalKeyboard
     private var lastFocus: UUID?
     private var lastBounds = CGSize.zero
     private var following = true
     private var dropped = 0
+    private var selection: TerminalSelection?
+    private var longPressAnchor: TerminalSelection.Position?
+    private var didDragSelection = false
+    private var isDraggingSelection = false
+    private var lastPublishedOverlay = LinuxTerminalSelectionOverlayState.hidden
+    var onSelectionChange: ((LinuxTerminalSelectionOverlayState) -> Void)?
 
-    init(terminal: LinuxPTY) {
+    init(
+        terminal: LinuxPTY,
+        theme: LinuxTerminalTheme = .defaultLight,
+        onSelectionChange: ((LinuxTerminalSelectionOverlayState) -> Void)? = nil
+    ) {
         self.terminal = terminal
-        canvas = TerminalCanvas(screen: terminal.screen)
-        keyboard = TerminalKeyboard(terminal: terminal)
+        self.theme = theme
+        self.onSelectionChange = onSelectionChange
+        canvas = TerminalCanvas(screen: terminal.screen, theme: theme)
+        keyboard = TerminalKeyboard(terminal: terminal, theme: theme)
         super.init(frame: .zero)
-        backgroundColor = TerminalCanvas.background
+        isOpaque = true
+        backgroundColor = theme.scrollBackgroundUIColor
+        overrideUserInterfaceStyle = theme.userInterfaceStyle
         contentInsetAdjustmentBehavior = .never
-        indicatorStyle = .white
+        indicatorStyle = theme.scrollIndicatorStyle
         alwaysBounceVertical = true
         delegate = self
         addSubview(canvas)
         addSubview(keyboard)
-        addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(showKeyboard)))
+        keyboard.onInput = { [weak self] in self?.clearSelection() }
+        let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap))
+        let longPress = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+        longPress.minimumPressDuration = 0.35
+        tap.require(toFail: longPress)
+        addGestureRecognizer(tap)
+        addGestureRecognizer(longPress)
         terminal.surface = self
     }
 
     required init?(coder: NSCoder) { nil }
 
+    func apply(theme: LinuxTerminalTheme) {
+        guard self.theme != theme else { return }
+        self.theme = theme
+        backgroundColor = theme.scrollBackgroundUIColor
+        overrideUserInterfaceStyle = theme.userInterfaceStyle
+        indicatorStyle = theme.scrollIndicatorStyle
+        canvas.apply(theme: theme)
+        keyboard.apply(theme: theme)
+    }
+
     func disconnect() {
+        panGestureRecognizer.isEnabled = true
+        isDraggingSelection = false
+        longPressAnchor = nil
+        onSelectionChange = nil
         if terminal.surface === self { terminal.surface = nil }
         keyboard.resignFirstResponder()
     }
@@ -125,6 +197,104 @@ final class LinuxTerminalSurface: UIScrollView, UIScrollViewDelegate {
         guard lastFocus != token else { return }
         lastFocus = token
         DispatchQueue.main.async { [weak self] in self?.showKeyboard() }
+    }
+
+    @objc private func handleTap() {
+        if selection != nil {
+            clearSelection()
+            return
+        }
+        showKeyboard()
+    }
+
+    @objc private func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
+        let point = gesture.location(in: canvas)
+        guard let pos = cellPosition(for: point) else {
+            if gesture.state == .ended || gesture.state == .cancelled || gesture.state == .failed {
+                finishLongPressDrag()
+            }
+            return
+        }
+        switch gesture.state {
+        case .began:
+            longPressAnchor = pos
+            didDragSelection = false
+            isDraggingSelection = true
+            panGestureRecognizer.isEnabled = false
+            setSelection(TerminalSelection.wordSelection(in: terminal.screen, at: pos) ??
+                         TerminalSelection(anchor: pos, head: pos))
+        case .changed:
+            guard let anchor = longPressAnchor else { return }
+            if pos != anchor { didDragSelection = true }
+            if didDragSelection {
+                setSelection(TerminalSelection(anchor: anchor, head: pos))
+            }
+        case .ended:
+            if let anchor = longPressAnchor, didDragSelection {
+                setSelection(TerminalSelection(anchor: anchor, head: pos))
+            }
+            finishLongPressDrag()
+        case .cancelled, .failed:
+            finishLongPressDrag()
+        default:
+            break
+        }
+    }
+
+    private func finishLongPressDrag() {
+        longPressAnchor = nil
+        isDraggingSelection = false
+        panGestureRecognizer.isEnabled = true
+        publishOverlayState()
+    }
+
+    private func cellPosition(for point: CGPoint) -> TerminalSelection.Position? {
+        let screen = terminal.screen
+        guard screen.lineCount > 0, screen.columns > 0,
+              canvas.cell.width > 0, canvas.cell.height > 0 else { return nil }
+        let col = max(0, min(screen.columns - 1, Int(floor((point.x - 6) / canvas.cell.width))))
+        let row = max(0, min(screen.lineCount - 1, Int(floor((point.y + canvas.offset - 4) / canvas.cell.height))))
+        return TerminalSelection.Position(row: row, col: col)
+    }
+
+    private func setSelection(_ next: TerminalSelection?) {
+        selection = next
+        canvas.selection = next
+        publishOverlayState()
+    }
+
+    private func publishOverlayState() {
+        let next = LinuxTerminalSelectionOverlayState.resolve(
+            selection: selection,
+            isDragging: isDraggingSelection,
+            viewportOffsetY: Double(contentOffset.y),
+            viewportHeight: Double(bounds.height),
+            cellHeight: Double(canvas.cell.height)
+        )
+        guard next != lastPublishedOverlay else { return }
+        lastPublishedOverlay = next
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.lastPublishedOverlay == next else { return }
+            self.onSelectionChange?(next)
+        }
+    }
+
+    func clearSelection() {
+        longPressAnchor = nil
+        didDragSelection = false
+        isDraggingSelection = false
+        panGestureRecognizer.isEnabled = true
+        guard selection != nil || lastPublishedOverlay.isVisible else { return }
+        setSelection(nil)
+    }
+
+    func copySelection() {
+        guard let selection else { return }
+        let text = selection.extractText(from: terminal.screen)
+        if !text.isEmpty {
+            UIPasteboard.general.string = text
+        }
+        clearSelection()
     }
 
     @objc private func showKeyboard() {
@@ -140,13 +310,28 @@ final class LinuxTerminalSurface: UIScrollView, UIScrollViewDelegate {
     override func layoutSubviews() {
         super.layoutSubviews()
         guard bounds.width > 30, bounds.height > 20 else { return }
-        if lastBounds != bounds.size {
+        let boundsChanged = abs(lastBounds.width - bounds.width) > 0.5 ||
+            abs(lastBounds.height - bounds.height) > 0.5
+        if boundsChanged {
             lastBounds = bounds.size
-            canvas.setFont(size: bounds.width < 350 ? 12 : 14)
-            let cols = Int((bounds.width - 12) / canvas.cell.width)
-            let rows = Int((bounds.height - 8) / canvas.cell.height)
-            if cols != terminal.screen.columns || rows != terminal.screen.rows || contentSize == .zero {
-                terminal.resize(columns: cols, rows: rows)
+            let fontSize: CGFloat = bounds.width < 350 ? 12 : 14
+            canvas.setFont(size: fontSize)
+            keyboard.setFont(size: fontSize)
+            let grid = LinuxTerminalViewportGrid.compute(
+                viewportWidth: Double(bounds.width),
+                viewportHeight: Double(bounds.height),
+                cellWidth: Double(canvas.cell.width),
+                cellHeight: Double(canvas.cell.height)
+            )
+            let gridChanged = grid.shouldResetSelection(
+                previousColumns: terminal.screen.columns,
+                previousRows: terminal.screen.rows
+            )
+            if gridChanged {
+                clearSelection()
+            }
+            if gridChanged || contentSize == .zero {
+                terminal.resize(columns: grid.columns, rows: grid.rows)
             }
             redisplay()
         } else { positionCanvas() }
@@ -169,8 +354,12 @@ final class LinuxTerminalSurface: UIScrollView, UIScrollViewDelegate {
     func redisplay() {
         let screen = terminal.screen
         let height = CGFloat(screen.lineCount - screen.rows) * canvas.cell.height + bounds.height
-        let offset = contentOffset.y - CGFloat(screen.discardedLines - dropped) * canvas.cell.height
+        let discardedDelta = screen.discardedLines - dropped
+        let offset = contentOffset.y - CGFloat(discardedDelta) * canvas.cell.height
         dropped = screen.discardedLines
+        if discardedDelta > 0, let current = selection {
+            setSelection(current.shifted(by: -discardedDelta, maxRows: screen.lineCount))
+        }
         contentSize = CGSize(width: bounds.width, height: height)
         if !isDragging && !isDecelerating {
             contentOffset = CGPoint(x: 0, y: following ? height - bounds.height : max(0, min(offset, height - bounds.height)))
@@ -182,6 +371,9 @@ final class LinuxTerminalSurface: UIScrollView, UIScrollViewDelegate {
     private func positionCanvas() {
         canvas.frame = bounds
         canvas.offset = contentOffset.y
+        if selection != nil {
+            publishOverlayState()
+        }
         let screen = terminal.screen
         let x = 6 + CGFloat(screen.x) * canvas.cell.width
         let y = 4 + CGFloat(screen.cursorLine) * canvas.cell.height
@@ -193,25 +385,25 @@ final class LinuxTerminalSurface: UIScrollView, UIScrollViewDelegate {
 }
 
 private final class TerminalCanvas: UIView {
-    static let background = UIColor(red: 0.065, green: 0.08, blue: 0.11, alpha: 1)
-    private static let foreground = UIColor(white: 0.92, alpha: 1)
-    private static let palette = [
-        0x161821, 0xe76a75, 0x92ca79, 0xe5c07b, 0x629bed, 0xc678dd, 0x56b6c2, 0xd5d8df,
-        0x737986, 0xff8892, 0xb1ea8c, 0xffdc96, 0x91baff, 0xeea0ff, 0x86e4ed, 0xffffff
-    ]
     private let screen: TerminalScreen
+    private var theme: LinuxTerminalTheme
     private var normal = UIFont.monospacedSystemFont(ofSize: 14, weight: .regular)
     private var bold = UIFont.monospacedSystemFont(ofSize: 14, weight: .bold)
     private(set) var cell = CGSize(width: 9, height: 18)
     var offset: CGFloat = 0 {
         didSet { if oldValue != offset { setNeedsDisplay() } }
     }
+    var selection: TerminalSelection? {
+        didSet { if oldValue != selection { setNeedsDisplay() } }
+    }
 
-    init(screen: TerminalScreen) {
+    init(screen: TerminalScreen, theme: LinuxTerminalTheme) {
         self.screen = screen
+        self.theme = theme
         super.init(frame: .zero)
         isOpaque = true
-        backgroundColor = Self.background
+        backgroundColor = theme.blankAreaBackgroundUIColor
+        overrideUserInterfaceStyle = theme.userInterfaceStyle
         isAccessibilityElement = true
         accessibilityIdentifier = "linux-screen"
         accessibilityLabel = "Linux 终端"
@@ -221,6 +413,13 @@ private final class TerminalCanvas: UIView {
 
     required init?(coder: NSCoder) { nil }
 
+    func apply(theme: LinuxTerminalTheme) {
+        self.theme = theme
+        backgroundColor = theme.blankAreaBackgroundUIColor
+        overrideUserInterfaceStyle = theme.userInterfaceStyle
+        setNeedsDisplay()
+    }
+
     func setFont(size: CGFloat) {
         normal = .monospacedSystemFont(ofSize: size, weight: .regular)
         bold = .monospacedSystemFont(ofSize: size, weight: .bold)
@@ -228,24 +427,8 @@ private final class TerminalCanvas: UIView {
                       height: ceil(normal.lineHeight) + 2)
     }
 
-    private func color(_ value: Int?, default fallback: UIColor) -> UIColor {
-        guard let value else { return fallback }
-        let rgb: Int
-        switch value {
-        case 0...15: rgb = Self.palette[value]
-        case 16...231:
-            let n = value - 16
-            let levels = [0, 95, 135, 175, 215, 255]
-            rgb = levels[n / 36] << 16 | levels[n / 6 % 6] << 8 | levels[n % 6]
-        case 232...255: rgb = (8 + (value - 232) * 10) * 0x010101
-        default: rgb = value
-        }
-        return UIColor(red: CGFloat((rgb >> 16) & 255) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
-                       blue: CGFloat(rgb & 255) / 255, alpha: 1)
-    }
-
     override func draw(_ rect: CGRect) {
-        Self.background.setFill()
+        theme.backgroundUIColor.setFill()
         UIRectFill(rect)
         let first = max(0, Int(floor((offset - 4) / cell.height)))
         let end = min(screen.lineCount, Int(ceil((offset + bounds.height) / cell.height)))
@@ -258,22 +441,21 @@ private final class TerminalCanvas: UIView {
             for (col, item) in line.cells.enumerated() where item.width > 0 {
                 let cursor = screen.cursorVisible && row == screen.cursorLine &&
                     (col == screen.x || (item.width == 2 && col + 1 == screen.x))
+                let selected = selection?.contains(row: row, col: col, width: item.width) ?? false
                 let style = item.style
-                if !cursor && item.text == " " && style.paper == nil && !style.inverse && !style.underline { continue }
+                if !cursor && !selected && item.text == " " && style.paper == nil && !style.inverse && !style.underline { continue }
                 let box = CGRect(x: 6 + CGFloat(col) * cell.width, y: y,
                                  width: CGFloat(item.width) * cell.width, height: cell.height)
-                var ink = color(style.ink, default: Self.foreground)
-                var paper = color(style.paper, default: Self.background)
-                if style.inverse { swap(&ink, &paper) }
-                if cursor { paper = .systemMint; ink = Self.background }
-                if cursor || style.inverse || style.paper != nil {
-                    paper.setFill()
+                let paint = theme.resolveCell(style: style, isCursor: cursor, isSelected: selected)
+                let ink = paint.ink.uiColor
+                if paint.fillsBackground {
+                    paint.paper.uiColor.setFill()
                     UIRectFill(box)
                 }
-                let font = style.bold ? bold : normal
+                let font = paint.bold ? bold : normal
                 (item.text as NSString).draw(at: CGPoint(x: box.minX, y: box.minY + 1),
                                               withAttributes: [.font: font, .foregroundColor: ink])
-                if style.underline {
+                if paint.underline {
                     ink.setFill()
                     UIRectFill(CGRect(x: box.minX, y: box.maxY - 2, width: box.width, height: 1))
                 }
@@ -287,17 +469,21 @@ private final class TerminalCanvas: UIView {
 /// Its backing text never contains the transcript or previously sent input.
 private final class TerminalKeyboard: UITextView, UITextViewDelegate {
     private weak var terminal: LinuxPTY?
+    private var theme: LinuxTerminalTheme
     private var resetting = false
     private var marking = false
+    var onInput: (() -> Void)?
 
-    init(terminal: LinuxPTY) {
+    init(terminal: LinuxPTY, theme: LinuxTerminalTheme) {
         self.terminal = terminal
+        self.theme = theme
         super.init(frame: .zero, textContainer: nil)
         delegate = self
         backgroundColor = .clear
+        overrideUserInterfaceStyle = theme.userInterfaceStyle
         textContainerInset = .zero
         textContainer.lineFragmentPadding = 0
-        textColor = .white
+        textColor = theme.foregroundUIColor
         tintColor = .clear
         font = .monospacedSystemFont(ofSize: 14, weight: .regular)
         autocorrectionType = .no
@@ -318,12 +504,40 @@ private final class TerminalKeyboard: UITextView, UITextViewDelegate {
     override var hasText: Bool { true }
     override var undoManager: UndoManager? { nil }
 
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        // Keep long-press and tap gestures on the cursor row routed to
+        // LinuxTerminalSurface unless active IME marked text is being edited.
+        markedTextRange != nil && super.point(inside: point, with: event)
+    }
+
+    func apply(theme: LinuxTerminalTheme) {
+        self.theme = theme
+        overrideUserInterfaceStyle = theme.userInterfaceStyle
+        textColor = theme.foregroundUIColor
+        syncCompositionBackdrop()
+    }
+
+    func setFont(size: CGFloat) {
+        font = .monospacedSystemFont(ofSize: size, weight: .regular)
+    }
+
+    private func syncCompositionBackdrop() {
+        let active = markedTextRange != nil || !(text ?? "").isEmpty
+        backgroundColor = active ? theme.backgroundUIColor : .clear
+    }
+
     override func deleteBackward() {
-        if markedTextRange != nil || !text.isEmpty { super.deleteBackward() }
-        else { terminal?.send("\u{7f}") }
+        if markedTextRange != nil || !text.isEmpty {
+            super.deleteBackward()
+            syncCompositionBackdrop()
+        } else {
+            onInput?()
+            terminal?.send("\u{7f}")
+        }
     }
 
     override func paste(_ sender: Any?) {
+        onInput?()
         if let source = UIPasteboard.general.string { terminal?.paste(source) }
     }
 
@@ -332,15 +546,20 @@ private final class TerminalKeyboard: UITextView, UITextViewDelegate {
         marking = true
         super.setMarkedText(markedText, selectedRange: selectedRange)
         marking = false
+        syncCompositionBackdrop()
         flush()
     }
 
     override func unmarkText() {
         super.unmarkText()
         flush()
+        syncCompositionBackdrop()
     }
 
-    func textViewDidChange(_ textView: UITextView) { flush() }
+    func textViewDidChange(_ textView: UITextView) {
+        syncCompositionBackdrop()
+        flush()
+    }
 
     private func flush() {
         guard !resetting, !marking, markedTextRange == nil, !text.isEmpty else { return }
@@ -348,6 +567,8 @@ private final class TerminalKeyboard: UITextView, UITextViewDelegate {
         let value = text ?? ""
         text = ""
         resetting = false
+        syncCompositionBackdrop()
+        onInput?()
         terminal?.send(value.replacingOccurrences(of: "\n", with: "\r"))
     }
 
@@ -370,6 +591,7 @@ private final class TerminalKeyboard: UITextView, UITextViewDelegate {
 
     @objc private func handleKey(_ command: UIKeyCommand) {
         guard let input = command.input, markedTextRange == nil else { return }
+        onInput?()
         if command.modifierFlags.contains(.control), let code = input.utf8.first {
             terminal?.send(String(Unicode.Scalar(code & 31)))
         } else if let key = Self.keys[input] { terminal?.key(key) }

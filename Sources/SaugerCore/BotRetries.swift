@@ -62,7 +62,7 @@ struct BotRetries: Sendable {
             guard !run.dispatches.contains(where:{ $0.status == .running }) else {
                 throw Failure("请等待本组其余任务结束后再重新排队")
             }
-            try run.retry(jobID:current.id)
+            try run.retry(jobID:current.id,reviewed:approved.uncertain ? approved.dispatch : nil)
         }
     }
 

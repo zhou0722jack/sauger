@@ -10,6 +10,7 @@ final class SimulatorImportTests: XCTestCase {
         let device = XCUIDevice.shared
         device.orientation = .landscapeLeft
         defer { device.orientation = .portrait }
+        app.launchEnvironment["SAUGER_TEST_PREVIEW_ENTRY"] = ".::CounterApp.swift::swiftui-app"
         app.launch()
 
         func item(_ id: String) -> XCUIElement {
@@ -76,7 +77,28 @@ final class SimulatorImportTests: XCTestCase {
             shot.lifetime = .keepAlways
             add(shot)
         }
+        func controls() {
+            var previous: CGRect?
+            for id in ["device", "rotate", "preview", "test", "install"] {
+                let button = item("simulator-control-" + id)
+                XCTAssertTrue(button.isHittable)
+                let frame = button.frame
+                XCTAssertEqual(frame.width, frame.height, accuracy: 1)
+                XCTAssertGreaterThanOrEqual(frame.width, 43)
+                if let previous {
+                    XCTAssertGreaterThan(frame.minX, previous.maxX)
+                    XCTAssertEqual(frame.midY, previous.midY, accuracy: 1)
+                }
+                previous = frame
+            }
+        }
         simulator()
+        controls()
+        XCTAssertFalse(app.staticTexts["Value: 0"].exists)
+        item("simulator-control-preview").tap()
+        let counter = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Counter'")).firstMatch
+        XCTAssertTrue(counter.waitForExistence(timeout: 10))
+        counter.tap()
         assertValue(0)
         XCTAssertFalse(app.buttons["simulator-ipa-import"].exists)
         XCTAssertFalse(app.buttons["simulator-logs-clear"].exists)
@@ -90,15 +112,21 @@ final class SimulatorImportTests: XCTestCase {
         tap("Reset")
         assertValue(0)
         tap("Increment")
-        simulator()
-        let choice = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "机型")).firstMatch
-        XCTAssertTrue(choice.waitForExistence(timeout: 10))
-        choice.tap()
-        tap("iPad")
-        tap("完成")
+        item("simulator-control-rotate").tap()
+        controls()
+        assertValue(1)
+        tap("Increment")
+        assertValue(2)
+        tap("Decrement")
+        item("simulator-control-device").tap()
+        controls()
+        assertValue(1)
+        item("simulator-control-rotate").tap()
+        controls()
         assertValue(1)
         device.orientation = .portrait
         assertValue(1)
+        controls()
         device.orientation = .landscapeLeft
         assertValue(1)
         capture("Counter-iPad")
@@ -108,6 +136,14 @@ final class SimulatorImportTests: XCTestCase {
         assertValue(1)
         tap("Reset")
         assertValue(0)
+        item("simulator-control-test").tap()
+        XCTAssertTrue(app.staticTexts["暂无 IPA 测试包"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["simulator-ipa-import"].exists)
+        tap("完成")
+        item("simulator-control-install").tap()
+        XCTAssertTrue(app.buttons["签名与导出"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.segmentedControls["安装方式"].exists)
+        tap("完成")
         simulator()
         item("runtime-library").tap()
 

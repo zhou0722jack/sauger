@@ -4,17 +4,19 @@
 
 ## 使用
 
-在终端执行以下任一命令。单独输入 `linux` 可进入持续的交互式 ash，同一 PTY 中保留 cd、变量和正在运行的前台程序。
+项目全屏和分屏终端打开时自动进入交互式 Alpine ash。同一 PTY 中保留当前目录、变量和正在运行的前台程序。选择「切换轻量终端」挂起会话，执行项目 Git 等轻量命令，再点「恢复」返回原会话。缺少 Linux 资源或启动失败时，终端会说明原因并提供轻量输入框，输入 `help` 查看可用命令。
 
 ```sh
-linux uname -msr
-linux apk add bash git python3
-linux python3 -m http.server 8000 --bind 127.0.0.1
+uname -msr
+apk add bash python3
+python3 -m http.server 8000 --bind 127.0.0.1
 ```
 
 前台 HTTP 服务启动后，可在终端选择监听端口打开内置 WebKit 预览。会话实际监听的 IPv4 回环地址才会列出。不要在项目根目录对不可信客户端发布服务。iOS 进入后台后可暂停执行，停止或结束前台会话会同时终止其子进程。挂起终端界面仅释放控制权，进程仍在运行。应用进程退出后 PTY 不会恢复，已安装的软件包和 Linux 文件仍在。
 
-主项目与获准写入该项目的绑定 Bot 可使用完整后端。模型用 `exec_command` 执行 `linux <命令>`，用 `write_stdin` 传原始字符串，发送一行须含换行符。空字符串读取下一段，直到收到 exit_code。前台程序可接收 Ctrl-C、Ctrl-D 等控制字节，强制停止通过宿主停止操作完成。单次最多 4095 字节输入。每个 PTY 最多保留 256 KiB 未读输出，超限提示截断。一个调用方至多同时控制四个新启动的 Linux 会话，全局至多十六个。数字会话 ID 本身不授予访问权。
+普通项目模型与获准写入绑定项目的 Bot 通过 `exec_command` 直接执行上述命令，每次使用独立的 `ash -c`。仍兼容 `linux <命令>`，单独 `linux` 开启交互 PTY。`environment_info` 标明当前后端。项目 `git` 走宿主接口，`run`、`swift`、`objc`、`test-python` 和 `help` 继续用内置实现。用 `lite <命令>` 明确选择轻量命令。缺少 Linux 时默认提供轻量命令，Linux 启动失败时提示备用入口，不自动重跑。iOS 编译、签名和模拟器继续使用已授权的 `native_build`、`app_runtime` 等专用工具。
+
+用 `write_stdin` 传原始字符串，发送一行须含换行符。空字符串读取下一段，直到收到 exit_code。前台程序可接收 Ctrl-C、Ctrl-D 等控制字节，强制停止通过宿主停止操作完成。单次最多 4095 字节输入。每个 PTY 最多保留 256 KiB 未读输出，超限提示截断。一个调用方至多同时控制四个新启动的 Linux 会话，全局至多十六个。数字会话 ID 本身不授予访问权。
 
 用户终端可以接管当前工作树中的模型 PTY。接管期间模型无法读写，用户确认交还后模型才可继续，用户未读取的缓冲内容会被丢弃。交还不会撤销已经写入的文件、环境变量或子进程。用户自行启动的终端不交给模型。请勿在共享 Linux 环境中存放令牌、SSH 私钥或其他秘密。
 
@@ -23,7 +25,7 @@ linux python3 -m http.server 8000 --bind 127.0.0.1
 - 授权工作树直接映射在 /workspace。新容器布局映射 main，旧仓库、链接工作树和普通项目映射当前工作目录。使用独立的目录描述符逐级打开路径，拒绝符号链接、硬链接文件、特殊文件以及 .git、.env、.ssh、.npmrc、私钥等敏感名称。允许直接修改普通项目文件。项目 Git 操作继续用轻量终端的原生 git 接口。Alpine 中的 Git 可操作 /root 下单独的 Linux 仓库。
 - Linux 包、/root 和 /tmp 属于当前工作树的持久 fakefs。存储在 Application Support/SaugerLinux-v1 下，按项目标识和目录身份分开。替换、重建或改名后可能使用新环境。包和项目文件在同一授权范围的用户与模型之间共享。不会把宿主环境变量、钥匙串、剪贴板、照片或父目录挂给 guest。
 - 上游任务结构增加工作树与会话标识，派生进程继承。限制进程查询、信号、PTY 和挂载，关闭 guest 的 mount、umount、ptrace 与全局内核日志入口。服务绑定在回环地址，guest 对 IPv4 回环的访问限定为本工作树登记的监听端口。普通 Linux 有外网能力。运行程序与宿主位于同一 iOS 进程，仍需信任所运行的软件，不能把解释器当作隔离恶意原生代码的虚拟机。
-- 独立 Bot 和可写子代理只获得受限执行能力。副本的 Shell 必须由宿主交付匹配的 ParallelWorkspace，独立 Bot 必须使用 UUID 对应的 BotWorkspaces 目录。每次创建全新临时根，只把一份通过权限、路径、文件类型、大小和 UTF-8 校验的文本副本投影为 /workspace/input。命令与路径不拼接。只允许 linux uname -m、linux check FILE（ash -n 语法检查）、linux wc -l FILE、linux test -s FILE、linux sha256sum FILE。禁用 guest socket，禁止交互、接管、持久化和写回，15 秒超时。只读角色不开放执行。
+- 独立 Bot 和可写子代理只获得受限执行能力。副本的 Shell 必须由宿主交付匹配的 ParallelWorkspace，独立 Bot 必须使用 UUID 对应的 BotWorkspaces 目录。每次创建全新临时根，只把一份通过权限、路径、文件类型、大小和 UTF-8 校验的文本副本投影为 /workspace/input。命令与路径不拼接。模型可直接执行 `uname -m`、`check FILE`（ash -n 语法检查）、`wc -l FILE`、`test -s FILE`、`sha256sum FILE`。独立 Bot 的用户终端保留轻量模式，手动使用 `linux` 前缀调用检查。受限 Linux 禁用 guest socket，禁止交互、接管、持久化和写回，15 秒超时。可写子代理仍可用原有的单条固定参数轻量运行或测试命令。只读角色不开放执行。
 - iSH 使用进程级 SIGUSR1 唤醒被阻塞的 guest 线程，并忽略 SIGPIPE。与 Go、原生运行器共存时需要真机回归。上游未实现全部 Linux 系统调用。文件监视、调试器、容器、完整后台守护服务和原生扩展无兼容保证。
 
 ## 构建与复核
@@ -45,7 +47,7 @@ mkdir -p "$work/tests-temp"
 python3 -B xtool/ish.py --host "$work/host" --cache "$work/cache"
 python3 -B xtool/test_ish.py "$work/host"
 TMPDIR="$work/tests-temp" SAUGER_ISH_TEST_ROOT="$work/host" \
-  swift test -j 2 --scratch-path "$work/swift" --filter 'LinuxTerminalTests|TurnAuthorizationTests|ShellExtrasTests'
+  swift test -j 2 --scratch-path "$work/swift" --filter 'ModelCommandTests|LinuxTerminalTests|TurnAuthorizationTests|ShellExtrasTests'
 python3 -B xtool/test_ish.py "$work/host" --packages --rounds 2
 ```
 

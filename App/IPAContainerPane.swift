@@ -194,8 +194,7 @@ struct IPAContainerPane: View {
                         .buttonStyle(.bordered)
                         .controlSize(.small)
                         Button("返回源码交互预览") {
-                            controller.detail = nil
-                            controller.runPreview()
+                            controller.detail = .pages
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)

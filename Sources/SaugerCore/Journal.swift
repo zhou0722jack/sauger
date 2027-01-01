@@ -95,6 +95,18 @@ final class Journal {
                 conversation TEXT PRIMARY KEY, prompt TEXT NOT NULL,
                 reason TEXT NOT NULL, checkpoints INTEGER NOT NULL DEFAULT 0)
             """,[])
+        try run("""
+            CREATE TABLE IF NOT EXISTS chat_points(
+                conversation TEXT NOT NULL, position INTEGER NOT NULL, shared INTEGER NOT NULL,
+                tail TEXT NOT NULL, prompt TEXT, planning INTEGER NOT NULL,
+                PRIMARY KEY(conversation,position))
+            """,[])
+        try run("CREATE TABLE IF NOT EXISTS chat_outbox(conversation TEXT PRIMARY KEY, revision INTEGER NOT NULL, state TEXT NOT NULL)",[])
+        try run("""
+            CREATE TABLE IF NOT EXISTS chat_files(conversation TEXT NOT NULL, id TEXT NOT NULL,
+                name TEXT NOT NULL, kind TEXT NOT NULL, pages INTEGER NOT NULL, payload TEXT NOT NULL,
+                PRIMARY KEY(conversation,id))
+            """,[])
     }
 
     deinit { sqlite3_close(db) }
@@ -284,32 +296,59 @@ final class Journal {
         try run("INSERT INTO entries(scope,title,body,presentation) VALUES (?,?,?,?)",[id,entry.title,entry.text,String(decoding:data,as:UTF8.self)])
     }
 
+    /// Append without opening the conversation, replacing its checkpoint or
+    /// interfering with drafts. The receipt commits with the visible message.
+    func writeScheduled(_ entry: Entry, botID: String, chat: String, eventID: String) throws -> Bool {
+        try transaction {
+            guard try BotChats.list(self,botID:botID).contains(where:{ $0.id == chat }) else {
+                throw Failure("原定时会话不可用")
+            }
+            try run("CREATE TABLE IF NOT EXISTS scheduled_receipts (event TEXT PRIMARY KEY)",[])
+            try run("INSERT OR IGNORE INTO scheduled_receipts(event) VALUES(?)",[eventID])
+            guard sqlite3_changes(db) == 1 else { return false }
+            try write(entry,id:chat)
+            try run("UPDATE conversations SET modified=? WHERE id=?",[String(Date().timeIntervalSince1970),chat])
+            return true
+        }
+    }
+
     func saveDraft(_ draft: String,id: String) throws {
         try run("UPDATE conversations SET draft=? WHERE id=?",[draft,id])
     }
 
-    private func startPending(_ prompt: String, id: String, renameUntitled: Bool) throws {
+    private func startPending(_ prompt: String, id: String, renameUntitled: Bool, outbox: ChatOutbox? = nil,
+                              botUserText: String? = nil) throws {
         let modified = String(Date().timeIntervalSince1970)
+        // Keep references in the visible transcript only. Crash recovery and
+        // editable drafts must not turn them into the user's next instruction.
+        let original = botUserText ?? prompt
         if renameUntitled {
             let title = String(prompt.split(whereSeparator:\.isWhitespace).joined(separator:" ").prefix(40))
             try run("""
                 UPDATE conversations SET title=CASE WHEN title='新会话' AND history='[]' THEN ? ELSE title END,
                 modified=?,turn_end=NULL,pending=1,draft=? WHERE id=? AND pending=0
-                """,[title,modified,prompt,id])
+                """,[title,modified,original,id])
         } else {
             try run("UPDATE conversations SET modified=?,turn_end=NULL,pending=1,draft=? WHERE id=? AND pending=0",
                     [modified,prompt,id])
         }
         guard sqlite3_changes(db) == 1 else { throw Failure("会话不存在或已有任务正在运行") }
+        try markPrompt(id,prompt:outbox?.active?.prompt ?? prompt,planning:outbox?.plan?.active == true)
         try write(Entry("你",prompt),id:id)
         try run("""
             INSERT OR REPLACE INTO task_recovery(conversation,prompt,reason,checkpoints)
             VALUES(?,?,?,0)
-            """,[id,prompt,TaskRecovery.Reason.crash.rawValue])
+            """,[id,original,TaskRecovery.Reason.crash.rawValue])
     }
 
-    func begin(_ prompt: String,id: String) throws {
-        try transaction { try startPending(prompt,id:id,renameUntitled:true) }
+    func begin(_ prompt: String,id: String,outbox: ChatOutbox? = nil,draft: String = "",botUserText: String? = nil) throws {
+        try transaction {
+            try startPending(prompt,id:id,renameUntitled:true,outbox:outbox,botUserText:botUserText)
+            if let outbox {
+                try writeOutbox(outbox,id:id)
+                try saveDraft(draft,id:id)
+            }
+        }
     }
 
     private func recovery(_ id: String) throws -> TaskRecovery? {
@@ -344,18 +383,30 @@ final class Journal {
         return present
     }
 
-    func dismissRecovery(id: String) throws {
-        try run("""
-            DELETE FROM task_recovery WHERE conversation=?
-            AND NOT EXISTS(SELECT 1 FROM conversations WHERE id=? AND pending=1)
-            """,[id,id])
+    func dismissRecovery(id: String, outbox: ChatOutbox? = nil) throws {
+        try transaction {
+            try run("""
+                DELETE FROM task_recovery WHERE conversation=?
+                AND NOT EXISTS(SELECT 1 FROM conversations WHERE id=? AND pending=1)
+                """,[id,id])
+            if let outbox {
+                guard sqlite3_changes(db) == 1 else { throw Failure("任务状态已变化") }
+                try writeOutbox(outbox,id:id)
+            }
+        }
     }
 
-    func checkpoint(_ history: [Object],id: String,finished: Bool,draft: String = "") throws {
+    func checkpoint(_ history: [Object],id: String,finished: Bool,draft: String = "",
+                    outbox: ChatOutbox? = nil, receipts: [Entry] = []) throws {
         try TaskRecovery.validate(history)
         let payload = try json(history)
         try transaction {
+            if let outbox {
+                try writeOutbox(outbox,id:id)
+                for entry in receipts { try write(entry,id:id) }
+            }
             if finished {
+                try markReply(id,history:history,planning:outbox?.plan?.active == true)
                 // Updating idle history (manual compression or undo) must
                 // not accidentally dismiss an interrupted task.
                 try run("""
@@ -385,6 +436,7 @@ final class Journal {
 
     func remove(_ id: String) throws {
         try transaction {
+            try clearOutbox(id)
             try run("DELETE FROM task_recovery WHERE conversation=?",[id])
             try run("DELETE FROM entries WHERE scope=?",[id])
             try run("DELETE FROM conversations WHERE id=?",[id])
@@ -393,6 +445,17 @@ final class Journal {
 
     func clear(_ id: String) throws {
         try transaction {
+            var sideScope: String?
+            try run("SELECT state FROM chat_outbox WHERE conversation=?",[id]) {
+                if let box = try? JSONDecoder().decode(ChatOutbox.self,from:Data(self.text($0,0).utf8)),
+                   box.sideQuestion == true { sideScope = box.scope }
+            }
+            try clearOutbox(id)
+            if let sideScope {
+                var next = ChatOutbox(scope:sideScope,conversation:id)
+                next.sideQuestion = true
+                try writeOutbox(next.nextRevision(),id:id)
+            }
             try run("DELETE FROM task_recovery WHERE conversation=?",[id])
             try run("DELETE FROM entries WHERE scope=?",[id])
             try run("UPDATE conversations SET history='[]',draft='',pending=0,turn_end=NULL,legacy=0 WHERE id=?",[id])
@@ -403,6 +466,90 @@ final class Journal {
 
 #if canImport(SQLite3)
 extension Journal {
+    private func clearOutbox(_ id: String) throws {
+        try run("DELETE FROM chat_points WHERE conversation=?",[id])
+        try run("DELETE FROM chat_outbox WHERE conversation=?",[id])
+        try run("DELETE FROM chat_files WHERE conversation=?",[id])
+    }
+
+    func loadOutbox(scope: String, id: String) throws -> ChatOutbox {
+        try readSnapshot {
+            var state: String?
+            try run("""
+                SELECT COALESCE(o.state,'') FROM conversations c
+                LEFT JOIN chat_outbox o ON o.conversation=c.id WHERE c.id=? AND c.scope=?
+                """, [id,scope]) { state = self.text($0,0) }
+            guard let state else { throw Failure("会话已变化，无法读取队列") }
+            if state.isEmpty { return ChatOutbox(scope:scope,conversation:id) }
+            var box = try JSONDecoder().decode(ChatOutbox.self,from:Data(state.utf8))
+            guard box.conversation == id, box.scope == scope else { throw Failure("消息队列与会话不一致") }
+            try run("SELECT id,name,kind,pages,payload FROM chat_files WHERE conversation=?",[id]) { row in
+                guard let key = UUID(uuidString:self.text(row,0)),
+                      let kind = ChatAttachment.Kind(rawValue:self.text(row,2)),
+                      let bytes = Data(base64Encoded:self.text(row,4)) else { return }
+                box.files[key] = try? ChatAttachment(name:self.text(row,1),data:bytes,kind:kind,
+                    pages:Int(sqlite3_column_int(row,3)),id:key)
+            }
+            _ = try box.resolve(Array(box.fileIDs))
+            return box
+        }
+    }
+
+    /// Callers publish the new revision only after this transaction commits.
+    private func writeOutbox(_ box: ChatOutbox, id: String) throws {
+        guard box.conversation == id else { throw Failure("消息队列与会话不一致") }
+        let payload = String(decoding:try JSONEncoder().encode(box),as:UTF8.self)
+        try run("""
+            INSERT INTO chat_outbox(conversation,revision,state)
+            SELECT id,?,? FROM conversations WHERE id=? AND scope=?
+              AND COALESCE((SELECT revision FROM chat_outbox WHERE conversation=?),0)=CAST(? AS INTEGER)
+            ON CONFLICT(conversation) DO UPDATE SET revision=excluded.revision,state=excluded.state
+            """, [String(box.revision),payload,id,box.scope,id,String(box.revision - 1)])
+        guard sqlite3_changes(db) == 1 else { throw Failure("会话队列已更新，请重新打开会话") }
+        var existing = Set<UUID>()
+        try run("SELECT id FROM chat_files WHERE conversation=?",[id]) {
+            if let key = UUID(uuidString:self.text($0,0)) { existing.insert(key) }
+        }
+        let needed = box.fileIDs
+        for key in existing.subtracting(needed) {
+            try run("DELETE FROM chat_files WHERE conversation=? AND id=?",[id,key.uuidString])
+        }
+        for file in try box.resolve(Array(needed.subtracting(existing))) {
+            try run("INSERT INTO chat_files VALUES(?,?,?,?,?,?)",
+                    [id,file.id.uuidString,file.name,file.kind.rawValue,String(file.estimate / 4096),file.data.base64EncodedString()])
+        }
+    }
+
+    func saveOutbox(_ box: ChatOutbox, draft: String) throws {
+        try transaction {
+            try writeOutbox(box,id:box.conversation)
+            try saveDraft(draft,id:box.conversation)
+        }
+    }
+
+    /// Context commands replace only the model input. Check the source history
+    /// again after a slow summary request, and never finish someone else's turn.
+    func replaceIdleContext(scope: String, id: String, expected: [Object], with items: [Object],
+                            draft: String, receipt: Entry, outbox: ChatOutbox? = nil) throws {
+        try TaskRecovery.validate(items)
+        try transaction {
+            var saved: String?
+            try run("""
+                SELECT history FROM conversations WHERE id=? AND scope=? AND pending=0
+                AND NOT EXISTS(SELECT 1 FROM task_recovery WHERE conversation=?)
+                """,[id,scope,id]) { saved = self.text($0,0) }
+            guard let saved, let current = try JSONSerialization.jsonObject(with:Data(saved.utf8)) as? NSArray,
+                  current.isEqual(to:expected) else { throw Failure("会话已更新或有待恢复任务，请重新打开会话后再试。") }
+            if let outbox {
+                guard outbox.active == nil else { throw Failure("请先处理待恢复任务。") }
+                try writeOutbox(outbox,id:id)
+            }
+            try run("UPDATE conversations SET history=?,draft=?,modified=? WHERE id=?",
+                    [try json(items),draft,String(Date().timeIntervalSince1970),id])
+            try write(receipt,id:id)
+        }
+    }
+
     private func readSnapshot<T>(_ work: () throws -> T) throws -> T {
         try run("BEGIN",[])
         do {
@@ -571,6 +718,15 @@ extension Journal {
             guard current.state.recovery == nil else {
                 throw Failure("会话存在待处理的恢复记录，请先打开原会话确认，未修改原记录")
             }
+            // Detached executors have no foreground planning control. They must
+            // not take over a read-only conversation with writable tools.
+            var outbox: String?
+            try run("SELECT state FROM chat_outbox WHERE conversation=?",[id]) { outbox = self.text($0,0) }
+            if let outbox {
+                let box = try JSONDecoder().decode(ChatOutbox.self,from:Data(outbox.utf8))
+                if box.sideQuestion == true { throw Failure("旁支为只读会话，请在原会话中追问。") }
+                if box.plan?.active == true { throw Failure("会话处于只读规划模式，请先在原会话中退出规划。") }
+            }
             let modified = String(Date().timeIntervalSince1970)
             try run("""
                 UPDATE conversations SET modified=?,turn_end=NULL,pending=1
@@ -580,6 +736,7 @@ extension Journal {
             guard sqlite3_changes(db) == 1 else {
                 throw Failure("会话状态已变化或存在冲突，未修改原记录")
             }
+            try markPrompt(id,prompt:prompt,planning:false)
             try write(Entry("你",prompt),id:id)
             try run("""
                 INSERT INTO task_recovery(conversation,prompt,reason,checkpoints)
@@ -596,6 +753,221 @@ extension Journal {
                 legacy:current.state.legacy,
                 recovery:armedRecovery
             )
+        }
+    }
+}
+#endif
+
+#if canImport(SQLite3)
+extension Journal {
+    // Store only the changed suffix at each boundary. A compaction/clear may
+    // replace every item, in which case this starts a new independent chain.
+    private struct Point {
+        let position: Int
+        let history: [Object]
+        let prompt: String?
+        let planning: Bool
+    }
+
+    private func point(_ id: String, through position: Int) throws -> Point? {
+        var rows = [(Int,Int,String,String?,Bool)]()
+        try run("""
+            SELECT position,shared,tail,prompt,planning FROM chat_points
+            WHERE conversation=? AND position<=? ORDER BY position DESC
+            """,[id,String(position)]) { row in
+            guard rows.last?.1 != 0 else { return }
+            rows.append((Int(sqlite3_column_int(row,0)),Int(sqlite3_column_int(row,1)),self.text(row,2),
+                         sqlite3_column_type(row,3) == SQLITE_NULL ? nil : self.text(row,3),
+                         sqlite3_column_int(row,4) != 0))
+        }
+        guard let latest = rows.first else { return nil }
+        var items = [Object]()
+        for (_,shared,tail,_,_) in rows.reversed() {
+            guard shared >= 0, shared <= items.count,
+                  let rest = try JSONSerialization.jsonObject(with:Data(tail.utf8)) as? [Object] else {
+                throw Failure("历史轮次边界损坏，未修改会话。")
+            }
+            items.removeLast(items.count - shared)
+            items += rest
+        }
+        try TaskRecovery.validate(items)
+        return Point(position:latest.0,history:items,prompt:latest.3,planning:latest.4)
+    }
+
+    private func mark(_ id: String, position: Int, history: [Object], prompt: String?, planning: Bool) throws {
+        let previous = try point(id,through:position - 1)?.history ?? []
+        let shared = zip(previous,history).prefix { ($0 as NSDictionary).isEqual(to:$1) }.count
+        try run("""
+            INSERT INTO chat_points(conversation,position,shared,tail,prompt,planning)
+            VALUES(?,?,?,?,NULLIF(?,''),?)
+            """,[id,String(position),String(shared),try json(Array(history.dropFirst(shared))),prompt ?? "",planning ? "1" : "0"])
+    }
+
+    private func markPrompt(_ id: String, prompt: String, planning: Bool) throws {
+        var payload = "", position = 0
+        try run("SELECT history,(SELECT COUNT(*) FROM entries WHERE scope=?) FROM conversations WHERE id=?",[id,id]) {
+            payload = self.text($0,0)
+            position = Int(sqlite3_column_int($0,1))
+        }
+        guard let items = try JSONSerialization.jsonObject(with:Data(payload.utf8)) as? [Object] else {
+            throw Failure("无法记录本轮上下文。")
+        }
+        try mark(id,position:position,history:items,prompt:prompt,planning:planning)
+    }
+
+    private func markReply(_ id: String, history: [Object], planning: Bool) throws {
+        var position: Int?
+        try run("""
+            SELECT COUNT(*)-1 FROM entries WHERE scope=?
+            AND rowid <= (SELECT MAX(rowid) FROM entries WHERE scope=? AND title='Sauger')
+            AND EXISTS(SELECT 1 FROM conversations WHERE id=? AND pending=1)
+            """,[id,id,id]) { position = Int(sqlite3_column_int($0,0)) }
+        guard let position, position >= 0 else { return }
+        var current = false
+        try run("SELECT position,prompt FROM chat_points WHERE conversation=? ORDER BY position DESC LIMIT 1",[id]) {
+            current = sqlite3_column_int($0,0) < position && sqlite3_column_type($0,1) != SQLITE_NULL
+        }
+        if current { try mark(id,position:position,history:history,prompt:nil,planning:planning) }
+    }
+
+    private func branchBox(scope: String, id: String) throws -> ChatOutbox {
+        var payload: String?
+        try run("SELECT state FROM chat_outbox WHERE conversation=?",[id]) { payload = self.text($0,0) }
+        guard let payload else { return ChatOutbox(scope:scope,conversation:id) }
+        let box = try JSONDecoder().decode(ChatOutbox.self,from:Data(payload.utf8))
+        guard box.scope == scope, box.conversation == id else { throw Failure("队列和会话不匹配。") }
+        return box
+    }
+
+    /// During streaming the visible assistant text may still precede tool
+    /// calls. Offer only committed positions, including the previous reply
+    /// while a new turn is still preparing its first workspace snapshot.
+    func completedReplies(id: String, entries: [Entry], unfinished: Bool) throws -> Set<Int> {
+        var first = entries.count, replies = Set<Int>()
+        try run("SELECT position,prompt IS NULL FROM chat_points WHERE conversation=?",[id]) { row in
+            let position = Int(sqlite3_column_int(row,0))
+            first = min(first,position)
+            if sqlite3_column_int(row,1) == 1, entries.indices.contains(position), entries[position].title == "Sauger" {
+                replies.insert(position)
+            }
+        }
+        if first > 0 {
+            replies.formUnion(ChatBranch.replyIndices(Array(entries.prefix(first)),unfinished:unfinished && first == entries.count))
+        }
+        return replies
+    }
+
+    /// No restore(), activation change, recovery, grants, automation, draft or
+    /// queued inputs are inherited. A running source remains checked out.
+    func branch(scope: String, id: String, replyAt index: Int?, expected: [Entry], title: String) throws -> String {
+        try Self.validateDetachedIdentity(scope:scope,id:id)
+        return try transaction {
+            let source = try readDetachedState(scope:scope,id:id)
+            let state = source.state
+            let box = try branchBox(scope:scope,id:id)
+            var planning = false, legacy = false
+            let items: [Object]
+            if let index {
+                guard expected.indices.contains(index), state.entries.indices.contains(index),
+                      ChatBranch.matches(Array(expected[...index]),Array(state.entries[...index])) else {
+                    throw Failure("历史回复已变化，请刷新后重试。")
+                }
+                let point = try point(id,through:index)
+                if let point, point.position == index, point.prompt == nil, state.entries[index].title == "Sauger" {
+                    items = point.history
+                    planning = point.planning
+                } else {
+                    guard point == nil, ChatBranch.replyIndices(state.entries,unfinished:source.pending).contains(index)
+                    else { throw Failure("只能从已完成的回复创建分支。") }
+                    items = ChatBranch.visibleHistory(state.entries[...index])
+                    legacy = true
+                }
+                planning = planning || box.plan?.active == true
+            } else {
+                items = ChatBranch.sideHistory(state,pending:source.pending)
+            }
+            try TaskRecovery.validate(items)
+            let newID = try insert(scope:scope,title:Self.validateTitle(title),activate:false)
+            try run("UPDATE conversations SET history=?,legacy=? WHERE id=?",[try json(items),legacy ? "1" : "0",newID])
+            if let index {
+                try run("""
+                    INSERT INTO entries(scope,title,body,presentation)
+                    SELECT ?,title,body,presentation FROM entries WHERE scope=? ORDER BY rowid LIMIT ?
+                    """,[newID,id,String(index + 1)])
+                try run("""
+                    INSERT INTO chat_points(conversation,position,shared,tail,prompt,planning)
+                    SELECT ?,position,shared,tail,prompt,planning FROM chat_points WHERE conversation=? AND position<=?
+                    """,[newID,id,String(index)])
+            }
+            var next = ChatOutbox(scope:scope,conversation:newID)
+            if planning { next.plan = ChatPlan() }
+            if index == nil || box.sideQuestion == true { next.sideQuestion = true }
+            try writeOutbox(next.nextRevision(),id:newID)
+            return newID
+        }
+    }
+
+    func prepareRewind(scope: String, id: String, position: Int, expected: [Entry], revision: Int) throws -> ChatRewind {
+        try readSnapshot {
+            let source = try readDetachedState(scope:scope,id:id)
+            let entries = source.state.entries
+            let box = try branchBox(scope:scope,id:id)
+            guard !source.pending, source.state.recovery == nil, box.revision == revision,
+                  box.occupied.isEmpty, box.waiting.isEmpty, box.draftFiles.isEmpty, box.draftSkills.isEmpty,
+                  source.state.draft.isEmpty, ChatBranch.matches(expected,entries),
+                  entries.indices.contains(position), ChatBranch.isPrompt(entries[position]) else {
+                throw Failure("会话已变化或有未处理的任务、队列或草稿，请先处理后再回退。")
+            }
+            let saved = try point(id,through:position)
+            let exact = saved?.position == position ? saved : nil
+            let snapshotIDs = entries[position...].filter { $0.title == PatchSummary.turnTitle && !$0.files.isEmpty }.map(\.text)
+            return ChatRewind(scope:scope,conversation:id,position:position,entries:entries,
+                draft:exact?.prompt ?? entries[position].text,revision:revision,
+                expectedHistory:source.state.history,
+                history:exact?.history ?? ChatBranch.visibleHistory(entries[..<position]),
+                legacy:exact == nil,planning:exact?.planning == true || box.plan?.active == true,snapshotIDs:snapshotIDs)
+        }
+    }
+
+    /// Install files under the same exclusive journal transaction. TurnUndo
+    /// retains the originals until SQLite commits and rolls back on failure.
+    func rewind(_ request: ChatRewind, files: TurnUndo? = nil) throws {
+        let id = request.conversation
+        try run("BEGIN IMMEDIATE",[])
+        do {
+            let source = try readDetachedState(scope:request.scope,id:id)
+            let box = try branchBox(scope:request.scope,id:id)
+            guard !source.pending, source.state.recovery == nil, source.state.draft.isEmpty,
+                  (source.state.history as NSArray).isEqual(to:request.expectedHistory),
+                  box.revision == request.revision, ChatBranch.matches(request.entries,source.state.entries),
+                  request.entries.indices.contains(request.position), ChatBranch.isPrompt(request.entries[request.position])
+            else { throw Failure("会话已变化，未回退。") }
+            try TaskRecovery.validate(request.history)
+            if let files {
+                guard !request.snapshotIDs.isEmpty, files.conversation == id, files.rangeIDs == request.snapshotIDs,
+                      box.sideQuestion != true, box.plan?.active != true else { throw Failure("恢复范围与会话不匹配。") }
+                var busy = false
+                try run("SELECT 1 FROM conversations WHERE scope=? AND pending=1 LIMIT 1",[request.scope]) { _ in busy = true }
+                guard !busy else { throw Failure("项目中有会话正在执行，请稍后重试。") }
+            }
+            try run("DELETE FROM entries WHERE rowid IN (SELECT rowid FROM entries WHERE scope=? ORDER BY rowid LIMIT -1 OFFSET ?)",
+                    [id,String(request.position)])
+            try run("DELETE FROM chat_points WHERE conversation=? AND position>=?",[id,String(request.position)])
+            try run("UPDATE conversations SET history=?,draft=?,turn_end=NULL,modified=?,legacy=? WHERE id=?",
+                    [try json(request.history),request.draft,String(Date().timeIntervalSince1970),request.legacy ? "1" : "0",id])
+            var next = ChatOutbox(scope:request.scope,conversation:id)
+            next.revision = box.revision
+            next.sideQuestion = box.sideQuestion
+            if request.planning { next.plan = ChatPlan() }
+            try writeOutbox(next.nextRevision(),id:id)
+            if let files {
+                try files.apply { try self.run("COMMIT",[]) }
+            } else {
+                try run("COMMIT",[])
+            }
+        } catch {
+            try? run("ROLLBACK",[])
+            throw error
         }
     }
 }

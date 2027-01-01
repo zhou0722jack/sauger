@@ -79,7 +79,7 @@ enum BotOrchestration {
         guard !run.ready.isEmpty, !run.jobs.contains(where:{ $0.activeDispatchID != nil }) else {
             throw Failure("没有就绪任务或已有派发在运行，请先检查任务状态")
         }
-        let pending = run.jobs.filter { $0.status == .ready || $0.status == .pending }
+        let pending = run.jobs.filter { [.ready,.pending,.blocked].contains($0.status) }
         var text = "\(bot.name) · \(run.objective)\n当前项目中将按依赖调度最多 \(pending.count) 个任务，可能修改文件并产生模型费用。"
         for job in pending {
             text += "\n\n\(job.title) · \(job.id)\n\(job.spec)"

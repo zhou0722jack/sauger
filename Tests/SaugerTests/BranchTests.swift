@@ -37,7 +37,8 @@ final class BranchTests: XCTestCase {
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "dirty")
         XCTAssertTrue(try run("branches").contains("* main\n"))
         try "# demo\n".write(to: file, atomically: true, encoding: .utf8)
-        let lock = repo.appendingPathComponent(".git/HEAD.lock")
+        let git = try XCTUnwrap(ProjectLayout.descriptor(for: repo).gitDirURL)
+        let lock = git.appendingPathComponent("HEAD.lock")
         try Data().write(to: lock)
         XCTAssertThrowsError(try run("switch", "topic/feature"))
         XCTAssertEqual(try String(contentsOf: file, encoding: .utf8), "# demo\n")
@@ -53,7 +54,7 @@ final class BranchTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: dir) }
         let repo = try await ProjectStore(documents: dir).create("demo").url
         try commit(repo, "initial")
-        let git = repo.appendingPathComponent(".git")
+        let git = try XCTUnwrap(ProjectLayout.descriptor(for: repo).gitDirURL)
         let config = git.appendingPathComponent("config")
         var text = try String(contentsOf: config, encoding: .utf8)
         text += "[remote \"origin\"]\n\turl = https://github.com/example/demo.git\n"

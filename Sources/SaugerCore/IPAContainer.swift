@@ -447,10 +447,12 @@ actor IPAContainerStore {
     func importProjectArtifact(
         relativePath: String,
         expectedDigest: String?,
+        expectedBundleID: String? = nil,
         in workspace: Workspace
     ) throws -> IPAContainer {
         let resolved = try IPAStage.run("导入项目原包") { try ProjectArtifacts.resolveArtifact(relativePath, for: workspace) }
-        return try store(resolved.url, origin: .project, digest: expectedDigest, projectAnchor: resolved.anchorRoot, in: workspace)
+        return try store(resolved.url, origin: .project, digest: expectedDigest, projectAnchor: resolved.anchorRoot,
+                         expectedBundleID: expectedBundleID, in: workspace)
     }
 
     func importPickedFile(_ url: URL, in workspace: Workspace) throws -> IPAContainer {
@@ -462,7 +464,7 @@ actor IPAContainerStore {
     }
 
     private func store(_ url: URL, origin: IPAContainer.Origin, digest: String?,
-                       projectAnchor: URL?, in workspace: Workspace) throws -> IPAContainer {
+                       projectAnchor: URL?, expectedBundleID: String? = nil, in workspace: Workspace) throws -> IPAContainer {
         guard url.isFileURL, url.pathExtension.lowercased() == "ipa" else { throw Failure("请选择 .ipa 文件") }
         try Task.checkCancellation()
         let root = try IPAStage.run("暂存目录") { try library(workspace) }
@@ -477,6 +479,9 @@ actor IPAContainerStore {
             try IPAContainer.inspect(copy, origin: origin, expectedDigest: digest)
         }
         guard record.sha256 == source.sha256 else { throw Failure("IPA 暂存副本与原文件不符") }
+        if let expectedBundleID, record.bundleID != expectedBundleID {
+            throw Failure("导出 IPA 的 Bundle ID 与指定目标不符，未保存副本。")
+        }
         try JSONEncoder().encode(record).write(to: stage.appendingPathComponent("record.json"), options: .withoutOverwriting)
         try Task.checkCancellation()
         try IPAStage.run("保存副本") { try fm.moveItem(at: stage, to: root.appendingPathComponent(record.id.uuidString)) }

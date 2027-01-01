@@ -391,6 +391,8 @@ struct BotWorkers: Sendable {
                       prior.writable == request.writable, prior.payload == data else {
                     throw Failure("子代理权限、模型或会话内容已变化，请刷新后重试")
                 }
+                guard prior.autoCommit?.state != .processing else { throw Failure("正在核对本地提交，请稍后再跟进") }
+                try BotDeliveryCommit.record(prior,store:store)
                 records[i].message = request.message
                 records[i].process = process
                 records[i].attempt = attempt
@@ -438,7 +440,20 @@ struct BotWorkers: Sendable {
                   records[i].attempt == worker.attempt, records[i].status == .running else {
                 throw Failure("此任务已结束或有新的执行记录")
             }
-            edit(&records[i])
+            let valid: Bool
+            do {
+                let permit = try BotWorkerPermit.linked(to:worker,store:store)
+                try permit?.validate(store:store)
+                edit(&records[i])
+                if records[i].autoCommit?.attempt == worker.attempt {
+                    records[i].autoCommit?.deliveryItemID = permit?.itemID
+                }
+                valid = true
+            } catch { valid = false }
+            if !valid {
+                records[i].status = .interrupted
+                records[i].issue = "原待办或执行授权已变化，结果需人工核对。"
+            }
             if records[i].keptOpenAt == nil {
                 records[i].lifecycle = .dormant
             } else {
@@ -447,6 +462,8 @@ struct BotWorkers: Sendable {
             records[i].updated = Date()
             records[i].completedAt = records[i].updated
             try store.save(records,for:key)
+            guard valid else { throw Failure("原执行授权已失效") }
+            try BotDelivery.notify(records[i],store:store)
         }
     }
 
@@ -494,13 +511,18 @@ struct BotWorkers: Sendable {
                   records[i].botID == botID,
                   records[i].project == project,
                   records[i].endpoint == endpoint,
+                  records[i].attempt == expectedAttempt,
                   records[i].autoCommit?.attempt == expectedAttempt else {
                 return nil
             }
             let now = Date()
+            let previousState = records[i].autoCommit?.state
             let changed = try mutate(&records[i], now)
             if changed {
                 try store.save(records, for: key)
+                if previousState != .committed {
+                    try BotDeliveryCommit.record(records[i],store:store)
+                }
             }
             return records[i]
         }
@@ -677,6 +699,8 @@ struct BotWorkers: Sendable {
                   records[i].lifecycle == worker.lifecycle else {
                 throw Failure("子任务正在运行或已变化，请刷新")
             }
+            guard records[i].autoCommit?.state != .processing else { throw Failure("正在核对本地提交，请稍后再移除") }
+            try BotDeliveryCommit.record(records[i],store:store)
             records.remove(at:i)
             try store.save(records,for:key)
         }

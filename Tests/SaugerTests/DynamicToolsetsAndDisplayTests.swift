@@ -98,9 +98,13 @@ final class DynamicToolsetsAndDisplayTests: XCTestCase {
         XCTAssertTrue(NativeBuild.help.contains("app_runtime"))
         let params = try XCTUnwrap(AppRuntimeTool.spec["parameters"] as? Object)
         let fields = try XCTUnwrap(params["properties"] as? [String: Object])
-        XCTAssertEqual(Set(fields.keys), ["action", "path", "stage", "sdk", "run_id", "offset", "limit", "device", "orientation", "zoom", "entry_id", "target", "text", "direction", "timeout_ms", "ipa_id"])
+        XCTAssertEqual(Set(fields.keys), ["action", "path", "stage", "sdk", "run_id", "offset", "limit", "device", "orientation", "zoom", "entry_id", "target", "text", "direction", "timeout_ms", "ipa_id", "name", "bundle_id", "sha256", "install_mode"])
         XCTAssertEqual(params["required"] as? [String], ["action"])
         let actions = AppRuntimeTool.readOnlyActions.union(AppRuntimeTool.mutatingActions)
+        for action in ["preview_list", "preview_upsert", "preview_remove", "ipa_test_list", "ipa_test_upsert", "ipa_test_remove", "install_mode"] {
+            XCTAssertTrue(AppRuntimeTool.panelActions.contains(action))
+            XCTAssertTrue(guide.contains(action))
+        }
         XCTAssertTrue(actions.isDisjoint(with: ["install", "import_ipa", "interactive_preview", "live_process"]))
         for action in actions { XCTAssertTrue(help.contains(action), action) }
         for (only, hidden) in [(AppRuntimeTool.spec, "native_build"), (NativeBuild.spec, "app_runtime")] {

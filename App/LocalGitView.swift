@@ -56,6 +56,7 @@ struct LocalGitView: View {
             if let root = session.folder {
                 Section {
                     LabeledContent("项目", value: ProjectLayout.projectID(for: root))
+                    BotDeliveryBacklinks(session:session,source:.project(ProjectLayout.projectID(for:root)))
                     if let snapshot {
                         LabeledContent("当前分支", value: snapshot.current)
                         if snapshot.current == "分离的 HEAD" {

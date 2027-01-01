@@ -36,6 +36,8 @@ struct BotDispatch: Codable, Identifiable, Equatable, Sendable {
     fileprivate(set) var status: Status
     fileprivate(set) var result: String?
     fileprivate(set) var finished: Date?
+    fileprivate(set) var reviewedInterruptionAt: Date?
+    var uncheckedInterruption: Bool { status == .interrupted && reviewedInterruptionAt == nil }
 
     fileprivate init(jobID: String, workerID: String, attempt: Int) {
         id = UUID().uuidString
@@ -167,11 +169,26 @@ struct BotRun: Codable, Identifiable, Equatable, Sendable {
         refresh()
     }
 
-    mutating func retry(jobID: String) throws {
+    mutating func interrupt(_ dispatch: BotDispatch) throws {
+        let i = try index(dispatch.jobID)
+        guard jobs[i].activeDispatchID == dispatch.id,
+              let j = dispatches.firstIndex(where:{ $0 == dispatch && $0.status == .running }) else {
+            throw Failure("原派发已结束")
+        }
+        settle(i,j,status:.interrupted,result:"待办归属、授权或执行批次已变化。请先核对实际结果。")
+        refresh()
+    }
+
+    mutating func retry(jobID: String, reviewed: BotDispatch? = nil) throws {
         let i = try index(jobID)
         guard jobs[i].status == .failed else { throw Failure("只能重试失败或中断的任务") }
         guard dispatches.lazy.filter({ $0.jobID == jobID }).count < Self.maxAttempts else {
             throw Failure("任务已尝试三次，请检查失败原因后另建任务")
+        }
+        if let reviewed {
+            guard let j = dispatches.lastIndex(where:{ $0.jobID == jobID }),
+                  dispatches[j] == reviewed, reviewed.uncheckedInterruption else { throw Failure("中断批次已改变") }
+            dispatches[j].reviewedInterruptionAt = Date()
         }
         jobs[i].result = nil
         jobs[i].status = .pending
@@ -241,6 +258,7 @@ struct BotRun: Codable, Identifiable, Equatable, Sendable {
                   attempts[d.jobID].map({ [.failed,.interrupted].contains($0.status) }) ?? true,
                   (d.status == .running) == (d.finished == nil),
                   (d.status == .running) == (d.result == nil),
+                  d.reviewedInterruptionAt == nil || d.status == .interrupted,
                   (d.result?.utf8.count ?? 0) <= 32768,
                   d.status != .running || active.insert(d.workerID).inserted else {
                 throw Failure("派发记录不一致")

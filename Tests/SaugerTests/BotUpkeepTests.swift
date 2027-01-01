@@ -50,6 +50,38 @@ final class BotUpkeepTests: XCTestCase {
         XCTAssertThrowsError(try service.undo(botID:bot.id))
     }
 
+    func testManualDedupPreservesMultilineItemsThroughApprovalAndUndo() throws {
+        let protected = "- A\r\n- B\r\n- A\r\n  - 子项\r\n- C\r\n- D\r\n- C\r\n\r\n  续行\r\n"
+        let original = "- 普通\r\n- 普通\r\n" + protected
+        let expected = "- 普通\r\n" + protected
+        try docs.save(soul:"保持不变",memory:original,replacing:docs.read())
+        XCTAssertTrue(try service.generate(botID:bot.id))
+        let review = try XCTUnwrap(service.overview(botID:bot.id).proposal)
+        XCTAssertEqual(review.duplicates,1)
+        XCTAssertEqual(review.suggested,expected)
+        try service.approve(review,botID:bot.id,edited:review.suggested)
+        XCTAssertEqual(try docs.read().memory,expected)
+        XCTAssertFalse(try service.generate(botID:bot.id))
+        try service.undo(botID:bot.id)
+        XCTAssertEqual(try docs.read().memory,original)
+    }
+
+    func testOnlySimpleItemsAreDeduplicated() {
+        let prefix = "- A\n- B\n- A\n"
+        for continuation in ["  text", "\t- child", "  1. ordered", "\n  > quote", " \n\n    code",
+                             "lazy continuation", "#not-a-heading", "  ~~~\n  code\n  ~~~"] {
+            let body = prefix + continuation
+            let preview = BotUpkeep.chatPreview(body)
+            XCTAssertEqual(preview.duplicates,0,continuation)
+            XCTAssertEqual(preview.suggested,body,continuation)
+        }
+        for boundary in ["", "## Heading", "- C", "\nnew paragraph", "~~~\ncode\n~~~"] {
+            let preview = BotUpkeep.chatPreview(prefix + boundary)
+            XCTAssertEqual(preview.duplicates,1,boundary)
+            XCTAssertEqual(preview.suggested,"- A\n- B\n" + boundary,boundary)
+        }
+    }
+
     func testStaleApprovalAndUndoDoNotOverwrite() throws {
         let item = try BotItems.create(BotItem(botID:bot.id,title:"更新主页",status:.done),store:store)
         try service.generate(botID:bot.id)

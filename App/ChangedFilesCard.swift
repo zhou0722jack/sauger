@@ -71,6 +71,8 @@ private struct FileChangeDetails: View {
     let file: PatchSummary
     let snapshotID: String?
     @State private var lines: LineEdits?
+    @State private var snapshotRoot: URL?
+    @State private var annotate = false
     @State private var notice = ""
 
     var body: some View {
@@ -100,12 +102,26 @@ private struct FileChangeDetails: View {
             }.navigationTitle(file.kind ?? "文件变更").navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement:.cancellationAction) { Button("关闭") { dismiss() } }
+                    ToolbarItem(placement:.topBarTrailing) {
+                        if lines != nil, app.currentBot == nil, app.workerChat == nil {
+                            Button("批注") { annotate = true }
+                                .disabled(snapshotRoot != app.activeBoundProjectURL)
+                                .accessibilityIdentifier("snapshot-review")
+                        }
+                    }
                     ToolbarItem(placement:.primaryAction) {
                         Button("查看 Git") { dismiss(); app.tab = 2; app.local("git") }
                             .disabled(app.busy || app.activeBoundProjectURL == nil)
                     }
                 }
-        }.task {
+        }
+        .sheet(isPresented: $annotate, onDismiss: { if app.busy { dismiss() } }) {
+            if let lines, let snapshotID, let snapshotRoot {
+                GitDiffView(report: "", root: snapshotRoot,
+                            snapshot: SideBySideDiff(snapshotID: snapshotID, path: file.path, edits: lines))
+            }
+        }
+        .task {
             guard let snapshotID, let root = app.activeWorkspaceRoot, let conversation = app.currentID else {
                 notice = "这里显示已应用的补丁统计。完整行差异需要本轮快照完成。"
                 return
@@ -118,7 +134,8 @@ private struct FileChangeDetails: View {
                     guard let saved else { throw Failure("此轮快照已撤销或过期，保留文件变更记录。") }
                     return LineEdits(saved)
                 }.value
-                if let diff { lines = diff }
+                guard !Task.isCancelled, app.activeWorkspaceRoot == root, app.currentID == conversation else { return }
+                if let diff { snapshotRoot = root; lines = diff }
                 else { notice = "文件为二进制或差异过大，无法显示逐行内容。" }
             } catch { notice = error.localizedDescription }
         }

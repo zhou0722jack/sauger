@@ -5,7 +5,7 @@ import PDFKit
 import PhotosUI
 import UniformTypeIdentifiers
 
-private enum AttachmentImport {
+enum AttachmentImport {
     static func read(_ url: URL, photo: Bool = false) throws -> ChatAttachment {
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
@@ -54,7 +54,7 @@ private enum AttachmentImport {
     }
 }
 
-private struct ImportedPhoto: Transferable {
+struct ImportedPhoto: Transferable {
     let value: ChatAttachment
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(importedContentType:.image) { transfer in
@@ -69,12 +69,12 @@ struct AttachmentPicker: View {
     @Binding var attachments: [ChatAttachment]
     var settings: (() -> Void)? = nil
     @State private var showFiles = false
+    @State private var showChatSkills = false
     @State private var showPhotos = false
     @State private var photos = [PhotosPickerItem]()
     @State private var importing = false
     @State private var problem: String?
-    @State private var conversation: String?
-    @State private var scope = ""
+    @State private var target: ChatAttachment.ImportTarget?
     @State private var job: Task<Void,Never>?
 
     var body: some View {
@@ -86,6 +86,10 @@ struct AttachmentPicker: View {
             }
             Button("照片图库",systemImage:"photo") { prepare(); showPhotos = true }.disabled(cannotAttach)
             Button("浏览文件",systemImage:"folder") { prepare(); showFiles = true }.disabled(cannotAttach)
+            if session.outbox != nil {
+                Button("选择技能",systemImage:"wand.and.stars") { showChatSkills = true }
+                Text("普通聊天的草稿和待发送附件暂存于本机，完成或移除后清除。")
+            }
             Text("附件本轮可能多次发送，请移除敏感内容。最多 4 项、合计 8 MiB。支持图片、256 KiB 以内的 UTF-8 文本和最多 20 页的 PDF。")
         } label: {
             Group {
@@ -101,6 +105,7 @@ struct AttachmentPicker: View {
         }
         .accessibilityLabel("添加附件").accessibilityIdentifier("attach-file")
         .disabled(importing)
+        .sheet(isPresented:$showChatSkills) { ChatSkillPicker().environmentObject(session) }
         .photosPicker(isPresented:$showPhotos,selection:$photos,
                       maxSelectionCount:max(1,ChatAttachment.maxCount - attachments.count),
                       selectionBehavior:.ordered,matching:.images)
@@ -135,28 +140,28 @@ struct AttachmentPicker: View {
     }
 
     private var cannotAttach: Bool {
-        session.busy || session.currentID == nil || session.endpoint.isEmpty || session.model.isEmpty ||
+        (session.busy && session.outbox == nil) || session.currentID == nil || session.endpoint.isEmpty || session.model.isEmpty ||
             attachments.count >= ChatAttachment.maxCount
     }
 
-    private func prepare() {
-        scope = session.scope
-        conversation = session.currentID
+    private var currentTarget: ChatAttachment.ImportTarget {
+        .init(scope:session.scope,conversation:session.currentID,draftID:session.attachmentDraftID)
     }
 
+    private func prepare() { target = currentTarget }
+
     private func load(_ fetch: @escaping () async throws -> [ChatAttachment]) {
-        guard !importing else { return }
+        guard !importing, let target else { return }
         importing = true
         job = Task {
             defer { importing = false; job = nil }
             do {
                 let files = try await fetch()
                 try Task.checkCancellation()
-                guard conversation == session.currentID, scope == session.scope, !session.busy else {
+                guard !session.busy || session.outbox != nil else {
                     throw Failure("对话状态已变化，请重新选择文件")
                 }
-                try ChatAttachment.validate(attachments + files)
-                attachments += files
+                attachments = try target.append(files,to:attachments,current:currentTarget)
             } catch is CancellationError { }
             catch { problem = (error as? Failure)?.errorDescription ?? "读取失败，请检查格式、大小和文件权限" }
         }
@@ -233,7 +238,7 @@ struct AttachedFiles: View {
     }
 }
 
-private struct PDFThumbnailPreview: View {
+struct PDFThumbnailPreview: View {
     let data: Data
     var body: some View {
         ScrollView {

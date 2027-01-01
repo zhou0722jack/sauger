@@ -14,8 +14,13 @@ private struct IPAActivitySheet: UIViewControllerRepresentable {
 
 struct IPAExportActions: View {
     @ObservedObject var controller: SplitSimulatorController
+    var installOnly = false
     @ObservedObject private var installer = LocalIPAInstaller.shared
-    @State private var mode = InstallMode.local
+    private var mode: InstallMode { controller.targets.installMode }
+    private var panel: SplitSimulatorController.Detail { installOnly ? .install : .signing }
+    @State private var candidates: [SimulatorTargets.Test] = []
+    @State private var exports: [String: LocalRunRecord] = [:]
+    @State private var pendingTest: SimulatorTargets.Test?
     @State private var pendingRecordID: String?
     @State private var verification: Task<Void, Never>?
     @State private var saveFile: IPAExportSnapshot?
@@ -32,29 +37,16 @@ struct IPAExportActions: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Button("核验、编译并签名打包", systemImage: "signature") {
-                notice = ""
-                buildProgress = "正在核验项目签名…"
-                controller.runNativeOperation(.packageSigned)
-            }
-            .accessibilityIdentifier("simulator-export-signed-ipa")
-            .buttonStyle(.borderedProminent)
-            .disabled(busy || installer.active || controller.selectedEntry == nil || !controller.signingPreflight.allRequirementsMet)
-            Button("导出未签名 IPA", systemImage: "archivebox") {
-                notice = ""
-                buildProgress = "正在启动编译器…"
-                controller.runNativeOperation(.package)
-            }
-            .accessibilityIdentifier("simulator-export-unsigned-ipa")
-            .buttonStyle(.bordered)
-            .disabled(busy || installer.active || controller.selectedEntry == nil)
+            if !installOnly { buildActions }
             if let operation = controller.activeNativeOp {
                 ProgressView(buildProgress.isEmpty ? operation.rawValue : buildProgress)
             } else if preparing {
                 ProgressView("复核构建记录和 IPA 内容…")
             }
             installSettings.disabled(preparing || installer.active)
-            if let record = controller.exportResult {
+            if installOnly {
+                installChoices
+            } else if let record = controller.exportResult {
                 Divider()
                 Text(record.signingVerified ? "已签名并通过独立验签" : "未签名 IPA").font(.headline)
                 Text(record.artifactPath ?? "").font(.caption).textSelection(.enabled)
@@ -64,14 +56,18 @@ struct IPAExportActions: View {
                     Button("分享", systemImage: "square.and.arrow.up") { export(record, share: true) }
                 }.buttonStyle(.bordered).disabled(busy)
                 if record.mode == .signedExport && record.signed && record.signingVerified {
-                    Button(installTitle(record), systemImage: "iphone.and.arrow.forward") {
-                        beginInstall(record)
+                    if exports[record.id] == record {
+                        Button(installTitle(record), systemImage: "iphone.and.arrow.forward") {
+                            beginInstall(record)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(busy || installer.active)
+                        .accessibilityIdentifier("simulator-install-local")
+                        Text("开发签名还需设备在描述文件内、开启开发者模式，系统可能拒绝无线安装。")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        expiredExport(record.bundleID)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(busy || installer.active)
-                    .accessibilityIdentifier("simulator-install-local")
-                    Text("开发签名还需设备在描述文件内、开启开发者模式，系统可能拒绝无线安装。")
-                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             installState
@@ -83,8 +79,17 @@ struct IPAExportActions: View {
                   controller.activeNativeOp != nil, let title = event.object as? String else { return }
             buildProgress = title
         }
-        .task {
-            if installer.active, installer.recordID == controller.exportResult?.id { mode = installer.currentMode }
+        .onReceive(NotificationCenter.default.publisher(for: LocalRunSessionRegistry.didEvict)
+            .receive(on: DispatchQueue.main)) { _ in refreshExports() }
+        .onChange(of: controller.exportResult) { _, _ in refreshExports() }
+        .task(id: controller.targetRevision) {
+            refreshExports()
+            if installOnly {
+                do {
+                    candidates = try controller.targets.tests().filter { $0.exportID != nil }
+                } catch { notice = error.localizedDescription }
+                return
+            }
             guard let request = controller.pendingRequest, let record = controller.exportResult else { return }
             controller.pendingRequest = nil
             do { try await Task.sleep(for: .milliseconds(450)) } catch { return }
@@ -115,6 +120,71 @@ struct IPAExportActions: View {
         .onDisappear { clearPending() }
     }
 
+    @ViewBuilder private var buildActions: some View {
+        Button("核验、编译并签名打包", systemImage: "signature") {
+            notice = ""
+            buildProgress = "正在核验项目签名…"
+            controller.runNativeOperation(.packageSigned)
+        }
+        .accessibilityIdentifier("simulator-export-signed-ipa")
+        .buttonStyle(.borderedProminent)
+        .disabled(busy || installer.active || controller.selectedEntry == nil || !controller.signingPreflight.allRequirementsMet)
+        Button("导出未签名 IPA", systemImage: "archivebox") {
+            notice = ""
+            buildProgress = "正在启动编译器…"
+            controller.runNativeOperation(.package)
+        }
+        .accessibilityIdentifier("simulator-export-unsigned-ipa")
+        .buttonStyle(.bordered)
+        .disabled(busy || installer.active || controller.selectedEntry == nil)
+    }
+
+    private func refreshExports() {
+        exports = LocalRunSessionRegistry.shared.signedExports(workspaceRoot: controller.root)
+    }
+
+    private func expiredExport(_ name: String) -> some View {
+        Text("\(name) · 签名导出记录已失效，请重新签名导出。")
+            .font(.footnote).foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private var installChoices: some View {
+        ForEach(candidates) { test in
+            if let record = test.installRecord(in: exports) {
+                Button {
+                    do {
+                        guard try controller.targets.tests().contains(test) else {
+                            throw Failure("测试清单已变化，请重新选择。")
+                        }
+                        try controller.selectInstallRecord(record)
+                        beginInstall(record, test: test)
+                    } catch { notice = GuestDiagnostic.clean(error.localizedDescription, workspace: controller.root) }
+                } label: {
+                    VStack(alignment: .leading) {
+                        Text("安装 \(test.name) · \(test.version) (\(test.build))")
+                        Text("\(test.bundleID) · \(test.sha256.prefix(12))").font(.caption)
+                    }
+                }
+                .buttonStyle(.bordered).disabled(busy || installer.active)
+            } else {
+                expiredExport(test.name)
+            }
+        }
+        if let record = controller.exportResult, record.mode == .signedExport, record.signingVerified,
+           !candidates.contains(where: { $0.exportID == record.id }) {
+            if exports[record.id] == record {
+                Button("安装当前导出 · \(record.bundleID) · \((record.artifactSHA256 ?? "").prefix(12))") {
+                    beginInstall(record)
+                }.buttonStyle(.borderedProminent).disabled(busy || installer.active)
+            } else {
+                expiredExport(record.bundleID)
+            }
+        } else if candidates.isEmpty {
+            Text("暂无可安装的签名导出。请先为当前项目签名打包并独立验签。")
+        }
+        Button("签名与导出") { controller.detail = .signing }.disabled(busy || installer.active)
+    }
+
     private var modeExplanation: String {
         mode == .local
             ? "清单与 IPA 仅在本机通过 HTTPS 提供。系统可能联网查询回环主机名，不会改用外部清单。"
@@ -123,10 +193,6 @@ struct IPAExportActions: View {
 
     private var installSettings: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker("安装方式", selection: $mode) {
-                Text("一键安装").tag(InstallMode.oneTap)
-                Text("本机证书").tag(InstallMode.local)
-            }.pickerStyle(.segmented)
             Text(modeExplanation).font(.caption).foregroundStyle(.secondary)
             if mode == .local {
                 Text("旧版 IP 证书请先在下方 HTTPS 设置中更新。")
@@ -175,6 +241,7 @@ struct IPAExportActions: View {
         verification?.cancel()
         verification = nil
         pendingRecordID = nil
+        pendingTest = nil
         pendingRequest = nil
         identity = nil
         package = nil
@@ -198,23 +265,26 @@ struct IPAExportActions: View {
         }
     }
 
-    private func beginInstall(_ record: LocalRunRecord, request: SplitSimulatorController.PanelRequest? = nil) {
+    private func beginInstall(_ record: LocalRunRecord, request: SplitSimulatorController.PanelRequest? = nil,
+                              test: SimulatorTargets.Test? = nil) {
         guard !busy, !installer.active, controller.workspaceIsCurrent, controller.exportResult == record else { return }
         let step = IPAInstallAuthorization.next(mode:mode,externalIdentity:externalIdentity,userInitiated:request == nil)
         guard step != .requireUserSelection else {
-            notice = "外部清单涉及第三方服务，请本人选择安装方式并发起安装。"
+            notice = "外部清单涉及第三方服务，请核对上方导出信息后点按安装。"
             return
         }
         preparing = true
         notice = ""
         pendingRecordID = record.id
+        pendingTest = test
         pendingRequest = request
         verification = Task {
             do {
                 let workspace = try Workspace(controller.root, mode: controller.workspaceMode)
+                if let test { _ = try await IPAContainerStore.shared.verifiedTest(test, in: workspace) }
                 let verified = try await LocalInstallPackage.verified(record, in: workspace)
                 guard !Task.isCancelled else { return }
-                guard preparing, request?.isCurrent() != false, controller.detail == .signing,
+                guard preparing, request?.isCurrent() != false, controller.detail == panel,
                       controller.workspaceIsCurrent, controller.exportResult == record else { clearPending(); return }
                 package = verified
                 if step == .submit {
@@ -244,7 +314,8 @@ struct IPAExportActions: View {
 
     private func submitInstall() {
         defer { clearPending() }
-        guard !Task.isCancelled, !installer.active, controller.detail == .signing, controller.workspaceIsCurrent,
+        guard !Task.isCancelled, !installer.active, controller.detail == panel, controller.workspaceIsCurrent,
+              pendingTest.map({ (try? controller.targets.tests().contains($0)) == true }) != false,
               let package, let id = pendingRecordID, let record = controller.exportResult, record.id == id,
               (try? LocalRunSessionRegistry.shared.record(runID:id,workspaceRoot:controller.root)) == record,
               pendingRequest?.isCurrent() != false, mode != .oneTap || pendingRequest == nil,

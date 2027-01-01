@@ -19,7 +19,7 @@ struct BotSchedulesView: View {
                     Text(issue).foregroundStyle(.orange).font(.footnote)
                 }
             } footer: {
-                Text("应用在前台检查到期任务。错过多次只补一次，加入事件队列后按唤醒设置处理。暂停或删除计划不取消已经入队的事件。")
+                Text("回到前台时合并补查。聊天创建的提醒和巡视直接回到原会话，模型任务按唤醒设置领取。")
             }
             Section("定时任务 · \(schedules.count)") {
                 if schedules.isEmpty { Text("还没有定时任务").foregroundStyle(.secondary) }
@@ -61,7 +61,7 @@ struct BotSchedulesView: View {
                     var updated = item
                     updated.enabled = value
                     perform { try BotSchedules().save(updated) }
-                })).labelsHidden().accessibilityLabel("启用 \(item.title)")
+                })).labelsHidden().accessibilityLabel("启用 \(item.title)").disabled(item.automation?.fired == true)
             }
             Text(item.detail + " · " + item.zoneID).font(.subheadline)
             Text(item.project + " · " + item.endpoint)
@@ -71,7 +71,8 @@ struct BotSchedulesView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             HStack {
-                Button("编辑") { editing = item }
+                if item.automation?.single == true { Text(item.automation?.fired == true ? "已触发" : "在聊天中修改条件") }
+                else { Button("编辑") { editing = item } }
                 Spacer()
                 Button("删除",role:.destructive) { removing = item }
             }.font(.subheadline).buttonStyle(.borderless)
@@ -104,7 +105,9 @@ struct BotSchedulesView: View {
         do {
             try body()
             schedules = try BotSchedules().list(botID:bot.id)
-            events = try BotWake().list(botID:bot.id).filter { $0.kind == "schedule" }.sorted { $0.created > $1.created }
+            events = try BotWake().list(botID:bot.id).filter {
+                ["schedule",BotAutomation.localKind,BotAutomation.taskKind].contains($0.kind)
+            }.sorted { $0.created > $1.created }
             issue = ""
         } catch { issue = error.localizedDescription }
     }
@@ -115,7 +118,11 @@ struct BotSchedulesView: View {
             issue = resolution.issueMessage ?? "请先在设置中保存 HTTPS 中转站和模型，并确保该 Bot 的工作空间可用。"
             return
         }
-        editing = BotSchedule(botID:bot.id,project:scopeID,endpoint:endpoint.absoluteString)
+        do {
+            var item = BotSchedule(botID:bot.id,project:scopeID,endpoint:endpoint.absoluteString)
+            item.automation = BotAutomation(origin:try session.automationOrigin(bot),key:item.id,action:.task)
+            editing = item
+        } catch { issue = error.localizedDescription }
     }
 }
 

@@ -8,11 +8,19 @@ struct TurnUndo: Sendable {
     let conversation: String
     let mode: Workspace.Mode
     private let directory: URL?
+    let rangeIDs: [String]
+
+    static func range(root: URL, conversation: String, ids: [String], mode: Workspace.Mode = .project,
+                      directory: URL? = nil) throws -> TurnUndo {
+        try TurnSnapshot.withRange(root:root,conversation:conversation,ids:ids,directory:directory,consume:false) {
+            TurnUndo(snapshot:$0,root:root,conversation:conversation,mode:mode,directory:directory,rangeIDs:ids)
+        }
+    }
 
     static func latest(root: URL, conversation: String, mode: Workspace.Mode = .project, directory: URL? = nil) throws -> TurnUndo? {
-        guard let snapshot = try TurnSnapshot.latest(root: root, conversation: conversation, directory: directory)
+        guard let id = try TurnSnapshot.latest(root:root,conversation:conversation,directory:directory)?.id
         else { return nil }
-        return TurnUndo(snapshot: snapshot, root: root, conversation: conversation, mode: mode, directory: directory)
+        return try range(root:root,conversation:conversation,ids:[id],mode:mode,directory:directory)
     }
 
     private func workspace() throws -> Workspace {
@@ -59,12 +67,21 @@ struct TurnUndo: Sendable {
         return blocked
     }
 
+    func apply() throws {
+        try apply(commit:{})
+    }
+
+    func apply(commit: () throws -> Void) throws {
+        try Task.checkCancellation()
+        try TurnSnapshot.withRange(root:root,conversation:conversation,ids:rangeIDs,directory:directory,consume:true) {
+            guard $0.changes == snapshot.changes else { throw Failure("快照在预览后已变化。") }
+            try install(commit)
+        }
+    }
+
     /// Stage all replacement data before touching the working tree, then move
     /// originals aside so rollback does not depend on free space or permissions.
-    func apply() throws {
-        try Task.checkCancellation()
-        guard try TurnSnapshot.latest(root: root, conversation: conversation, directory: directory)?.id == snapshot.id
-        else { throw Failure("可撤销的轮次已改变，请刷新后重试。") }
+    private func install(_ commit: () throws -> Void) throws {
         if let path = try conflicts().sorted().first {
             throw Failure("文件已改变，未执行撤销 · \(path)")
         }
@@ -114,7 +131,7 @@ struct TurnUndo: Sendable {
                 try Task.checkCancellation()
                 try verify(ws.url(change.path), data: change.before, mode: change.beforeMode, path: change.path)
             }
-            try snapshot.discard()
+            try commit()
         } catch {
             var failures = [String]()
             for step in steps.reversed() {

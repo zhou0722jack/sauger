@@ -46,6 +46,8 @@ struct BotItemsView: View {
                                     }
                                     HStack {
                                         Text(verbatim:item.assignedToMe ? "我" : bot.name).lineLimit(1)
+                                        if item.paused == true { Label("已暂停",systemImage:"pause.circle") }
+                                        else if item.handoff != nil { Label("接手事件",systemImage:"bell") }
                                         let count = item.events.filter { $0.kind == .comment }.count
                                         if count > 0 { Label("\(count)",systemImage:"bubble.left") }
                                         Spacer()
@@ -143,12 +145,11 @@ private struct BotItemEditor: View {
 }
 
 @MainActor
-private struct BotItemDetail: View {
+struct BotItemDetail: View {
     @ObservedObject var session: Session
     @State var item: BotItem
     @Environment(\.dismiss) private var dismiss
     @State private var bots = [BotIdentity]()
-    @State private var comment = ""
     @State private var editing = false
     @State private var transfer: BotIdentity?
     @State private var issue = ""
@@ -167,6 +168,19 @@ private struct BotItemDetail: View {
                     }
                 }.accessibilityIdentifier("bot-item-status")
                 assignment
+                if !item.status.closed {
+                    Button(item.paused == true ? "解除暂停" : "暂停自动续办",
+                           systemImage:item.paused == true ? "play.circle" : "pause.circle") {
+                        do { item = try BotDelivery.pause(item,item.paused != true) }
+                        catch { issue = error.localizedDescription }
+                    }.accessibilityIdentifier("bot-item-pause")
+                }
+                if item.handoff != nil, let owner {
+                    NavigationLink("查看接手事件与自动处理权限") { BotWakeView(bot:owner,session:session) }
+                }
+                if let owner, item.creatorID != item.botID, !item.assignedToMe, !item.status.closed {
+                    BotRecipientAuthorization(session:session,bot:owner,item:$item,issue:$issue)
+                }
                 if let runID = item.runID {
                     LabeledContent("运行编号",value:runID).textSelection(.enabled)
                 }
@@ -174,23 +188,14 @@ private struct BotItemDetail: View {
                     Button(item.linkedChatID != nil ? "打开关联会话" : "准备交给 Bot") {
                         do { try open(owner) }
                         catch { issue = error.localizedDescription }
-                    }.disabled(session.busy || item.assignedToMe)
+                    }.disabled(session.busy || (item.assignedToMe && item.linkedChatID == nil))
                         .accessibilityIdentifier("bot-item-chat")
                 }
             } footer: {
-                Text("任务状态只用于跟踪。修改状态或转交不会启动、取消或重新运行已关联的程序。")
+                Text("取消、转交或改回计划会停止原 Bot 续办。正在执行的程序需在原聊天中停止。")
             }
-            Section {
-                TextField("添加评论",text:$comment,axis:.vertical)
-                    .lineLimit(2...8).accessibilityIdentifier("bot-item-comment")
-                Button("保存评论") {
-                    do {
-                        item = try BotItems.comment(item,text:comment)
-                        comment = ""
-                    } catch { issue = error.localizedDescription }
-                }.disabled(comment.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
-                .accessibilityIdentifier("bot-item-post")
-            }
+            BotDeliverySections(session:session,item:$item)
+            BotItemComment(item:$item,issue:$issue)
             history
         }
         .navigationTitle("任务详情").navigationBarTitleDisplayMode(.inline)
@@ -200,6 +205,7 @@ private struct BotItemDetail: View {
             }
         }
         .onAppear { load() }
+        .onChange(of:session.busy) { _,busy in if !busy { load() } }
         .refreshable { load() }
         .sheet(isPresented:$editing) {
             BotItemEditor(botID:item.botID,original:item) { item = $0 }
@@ -213,7 +219,7 @@ private struct BotItemDetail: View {
             Button("取消",role:.cancel) {}
             Button("转交") { assign(bot) }
         } message: { _ in
-            Text("任务及评论将移到对方的任务中心，原会话不会转移。对方会收到本地通知。")
+            Text("待办、验收记录、评论和本机附件将移到对方任务中心。开启事件自动处理后，接收方会在前台只读跟进一次，向模型发送待办、评论和允许转交的附件。原聊天与执行权限不会转移。")
         }
     }
 
@@ -222,7 +228,7 @@ private struct BotItemDetail: View {
             Button("我") { assign(nil) }
             ForEach(bots.filter(\.enabled)) { bot in
                 Button(BotAvatar.plainPrefix(bot.avatar) + bot.name) {
-                    if bot.id == item.botID { assign(bot) }
+                    if bot.id == item.botID && !item.assignedToMe { assign(bot) }
                     else { transfer = bot }
                 }
             }
@@ -240,6 +246,7 @@ private struct BotItemDetail: View {
                           systemImage:event.kind == .comment ? "bubble.left" : "clock")
                         .font(.caption).foregroundStyle(.secondary)
                     Text(verbatim:event.text).textSelection(.enabled)
+                    if let attachments = event.attachments { BotItemFiles(itemID:item.id,attachments:attachments) }
                 }
             }
         } header: { Text("变更记录") }
@@ -254,7 +261,7 @@ private struct BotItemDetail: View {
     }
 
     private func changeStatus(_ status: BotItem.Status) {
-        do { item = try BotItems.setStatus(item.id,status:status,revision:item.revision) }
+        do { item = try BotItems.setStatus(item.id,status:status,revision:item.revision,workspace:session.deliveryWorkspace(item)) }
         catch { issue = error.localizedDescription }
     }
 

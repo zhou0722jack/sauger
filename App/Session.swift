@@ -514,12 +514,25 @@ final class Session: ObservableObject {
     @Published var sidebarRevealWorktree: String?
     @Published var creationReport = ""
     @Published var entries: [Entry] = []
-    @Published var attachments: [ChatAttachment] = []
+    @Published private(set) var outbox: ChatOutbox?
+    @Published private(set) var acceptingSteering = false
+    var nextOnly: UUID? { outbox?.singleWaiting }
+    private(set) var attachmentDraftID = UUID()
+    var editingQueuedMessage: UUID?
+    @Published var selectedChatSkills = [String]() { didSet { persistComposerSelection() } }
+    @Published var selectedBuiltInSkills = [String]()
+    @Published var slashCommandNotice: ChatSlashNotice?
+    @Published private(set) var compactionFeedback: ChatCompactionFeedback = .idle
+    let chatHistory = ChatHistoryController()
+    var slashCommandHandlers = ChatSlashCommandHandlers()
+    @Published var attachments: [ChatAttachment] = [] { didSet { persistComposerSelection() } }
     @Published private(set) var sentImages = [UUID:[Data]]()
     @Published var draft = "" {
         didSet {
+            // Also rotate on an empty-to-empty submission (attachment-only).
+            if draft.isEmpty { attachmentDraftID = UUID() }
             draftJob?.cancel()
-            guard !loading, let id = currentID, !inFlight else { return }
+            guard !loading, let id = currentID, !inFlight || outbox != nil else { return }
             draftJob = Task { [weak self] in
                 try? await Task.sleep(for:.milliseconds(300))
                 guard !Task.isCancelled, self?.currentID == id else { return }
@@ -548,6 +561,7 @@ final class Session: ObservableObject {
         workerEntries = []
         workerChat = nil
         if !isSecondary { UserDefaults.standard.removeObject(forKey: Self.workerRouteKey) }
+        syncChatHistoryContext()
     }
 
     func openWorkerChat(_ item: ConversationSubagent) {
@@ -577,6 +591,7 @@ final class Session: ObservableObject {
             workerChat = fresh
             workerEntries = lines
             workerDraft = workerDrafts[route] ?? ""
+            syncChatHistoryContext()
             if !isSecondary {
                 UserDefaults.standard.set(try JSONEncoder().encode(route), forKey: Self.workerRouteKey)
             }
@@ -595,7 +610,8 @@ final class Session: ObservableObject {
     }
 
     func sendToWorker() {
-        let text = workerDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let stagedQuotes = chatHistory.stagedQuotes
+        let text = ChatQuoteComposer.composePrompt(quotes: stagedQuotes, draft: workerDraft)
         guard !busy, !text.isEmpty, let route = workerChat?.route else { return }
         do {
             refreshSubagentBindings()
@@ -630,7 +646,11 @@ final class Session: ObservableObject {
             turnID = token
             sendingToWorker = route
             workerDraft = ""
-            workerEntries.append(Entry("你", text))
+            let message = Entry("你", text)
+            chatHistory.didSendDirect(stagedQuotes, entry:message, at:workerEntries.count,
+                                      conversationID:origin, workerRouteID:item.id)
+            workerEntries.append(message)
+            syncChatHistoryContext()
             task = Task {
                 defer {
                     sendingToWorker = nil
@@ -958,7 +978,43 @@ final class Session: ObservableObject {
         autoReview = wakeOrigin.flatMap { try? CoordinatorWake().isEnabled(for:$0) } ?? false
     }
     @Published var live = ""
-    @Published var task: Task<Void,Never>?
+    @Published var task: Task<Void,Never>? {
+        didSet { if task == nil { restoreDiffReviewModel() } }
+    }
+    private var beforeDiffReview: (chat: String, model: String?, options: ModelOptions)?
+
+    private func restoreDiffReviewModel() {
+        guard let previous = beforeDiffReview else { return }
+        beforeDiffReview = nil
+        guard currentID == previous.chat else { return }
+        selectedModel = previous.model
+        options = previous.options
+        updateContext()
+    }
+
+    // Keep the turn's model visible to the existing authorization checks.
+    // Never save this temporary choice to the chat or workspace defaults.
+    func sendDiffReview(_ notes: DiffReview, model target: String, chat: String, root: URL) throws {
+        guard !busy, currentID == chat, activeBoundProjectURL == root,
+              currentBot == nil, workerChat == nil, recovery == nil, editingQueuedMessage == nil else {
+            throw Failure("请回到本工作树的空闲普通会话发送批注")
+        }
+        guard !target.isEmpty, activeModel == target || catalogModelChoices().contains(where: { $0.id == target }) else {
+            throw Failure("所选模型已不可用")
+        }
+        let prepared = try notes.prepare(in: checkedOutbox())
+        if target != activeModel {
+            let address = try Connection.resolve(endpoint)
+            beforeDiffReview = (chat, selectedModel, options)
+            selectedModel = target
+            restoreModelOptions(address)
+        }
+        startTurn(prepared, single: true)
+        guard busy else {
+            restoreDiffReviewModel()
+            throw Failure(error ?? "未能开始返修，请检查会话状态")
+        }
+    }
     @Published var review: Review?
     @Published var error: String?
     @Published var changes = ""
@@ -974,6 +1030,7 @@ final class Session: ObservableObject {
     private var reply: CheckedContinuation<String?,Never>?
     private var botTurnReview = BotPolicy.TurnReview()
     private var history: [Object] = []
+    var ordinaryHistory: [Object] { history }
     private var journal: Journal?
     private var activeShell: Shell?
     private var store: ProjectStore?
@@ -993,11 +1050,8 @@ final class Session: ObservableObject {
             let protectedReplicas = BotWorkers.allProtectedReplicaIDs()
             ParallelWorkspace.cleanupAbandoned(protectedReplicaIDs: protectedReplicas)
             do {
-                let ledger = BotRuns()
-                for run in try ledger.list() where run.jobs.contains(where:{ $0.status == .dispatched }) {
-                    _ = try ledger.update(run.id) { $0.recoverInterrupted() }
-                }
                 _ = try BotWake().recoverInterrupted()
+                try BotDelivery.recover()
                 _ = try DispatchRequests().recoverInterrupted()
                 _ = try CoordinatorWake().recoverInterrupted()
             } catch { botIssue = error.localizedDescription }
@@ -1010,7 +1064,8 @@ final class Session: ObservableObject {
         processDueBotAutoCommits()
         if folder == nil { tab = 1 }
         restoreWorkerChat()
-        RuntimePanel.handler = { [weak self] workspace, command in
+        configureBuiltInWorkflowSlashSkills()
+        RuntimePanel.handler = { [weak self] workspace, command, caller in
             guard let self, !self.isSecondary, self.tab == 0, let target = self.currentTerminalTarget().target,
                   target.mode == .project, target.rootPath == workspace.root.path,
                   target.fingerprint == (try BotWorkspace.directoryFingerprint(workspace.root)) else {
@@ -1035,7 +1090,7 @@ final class Session: ObservableObject {
             let turn = self.turnID
             let origin = self.currentID
             let owner = self.task
-            return try await panel.handleRuntime(command, workspace: workspace, turn: turn) { [weak self, weak panel] in
+            return try await panel.handleRuntime(command, workspace: workspace, caller: caller) { [weak self, weak panel] in
                 guard let self, let panel, self.splitSimulator === panel, self.tab == 0,
                       self.turnID == turn, self.currentID == origin, self.currentBot?.id == panel.ownerBotID,
                       owner?.isCancelled != true else { return false }
@@ -1163,6 +1218,28 @@ final class Session: ObservableObject {
         }
     }
 
+    func mountSideQuestion(_ state: ConversationState, config: Connection) throws -> Session {
+        guard currentRightPaneState == .none, !isSecondary, let folder, let project = activeProjectID,
+              let journal, let store, try store.open(project).standardizedFileURL == folder.standardizedFileURL
+        else { throw Failure("项目或分屏状态已变化。") }
+        let rows = try journal.list(scope:scope)
+        let side = Session(secondaryFor:self,scope:scope,state:state,existing:rows,
+                           inheritedModel:config.model,inheritedOptions:config.options,autoTitle:"")
+        guard side.outbox?.sideQuestion == true else { throw Failure("旁支会话初始化失败。") }
+        splitSession = side
+        conversations = rows
+        return side
+    }
+
+    func refreshBranchedChats(reload: Bool = false) throws {
+        guard let id = currentID, let project = activeProjectID, let journal else { return }
+        if reload { loadConversation(try journal.inspectDetached(scope:scope,id:id)) }
+        refreshTitleList()
+        parentSession?.refreshConversationList(for:scope,project:project)
+    }
+
+    var peerRunning: Bool { parentSession?.busy == true || splitSession?.busy == true }
+
     func closeSplitChat() {
         guard let secondary = splitSession else { return }
         let targetScope = secondary.scope
@@ -1180,7 +1257,7 @@ final class Session: ObservableObject {
         draftJob = nil
         sidebarScanTask?.cancel()
         sidebarScanTask = nil
-        if !inFlight && !loading {
+        if (!inFlight || outbox != nil) && !loading {
             flushDraft()
         }
         stop()
@@ -1604,7 +1681,7 @@ final class Session: ObservableObject {
     func flushDraft() {
         draftJob?.cancel()
         draftJob = nil
-        guard !inFlight, !loading, let id = currentID else { return }
+        guard !inFlight || outbox != nil, !loading, let id = currentID else { return }
         do { try journal?.saveDraft(draft,id:id) }
         catch { self.error = error.localizedDescription }
     }
@@ -1621,7 +1698,24 @@ final class Session: ObservableObject {
         loadCoordinatorSettings()
         recovery = state?.recovery
         agentStates.removeAll()
+        outbox = nil
+        acceptingSteering = false
+        attachmentDraftID = UUID()
+        editingQueuedMessage = nil
+        selectedChatSkills = []
+        selectedBuiltInSkills = []
+        slashCommandNotice = nil
+        compactionFeedback = .idle
         attachments = []
+        if currentBot == nil, let state, let journal {
+            do {
+                let restored = try journal.loadOutbox(scope:scope,id:state.id)
+                attachments = try restored.resolve(restored.draftFiles)
+                selectedChatSkills = restored.draftSkills
+                outbox = restored
+                chatHistory.reconcileQueue(restored)
+            } catch { self.error = error.localizedDescription }
+        }
         activityPreview = nil
         thinkingSince = nil
         patchSummary = []
@@ -1641,6 +1735,7 @@ final class Session: ObservableObject {
         sentImages.removeAll()
         entries = state?.entries ?? []
         deliverReceipts()
+        syncChatHistoryContext()
         updateContext()
         refreshSubagentBindings()
     }
@@ -1781,6 +1876,7 @@ final class Session: ObservableObject {
                 }
                 UserDefaults.standard.removeObject(forKey:"chatModel." + id)
                 ConversationEffort.remove(chat:id)
+                chatHistory.clearConversation(id)
                 if currentID == id { loadConversation(nil); reset() }
                 try TurnSnapshot.clear(conversation:id)
                 try? ProjectSubagentStore.shared.removeForConversation(id: id)
@@ -1804,6 +1900,7 @@ final class Session: ObservableObject {
         guard !busy, let id = currentID else { return }
         do {
             try journal?.clear(id)
+            chatHistory.clearConversation(id)
             if isSecondary {
                 guard let journal else { return }
                 let keptOptions = options
@@ -1892,34 +1989,94 @@ final class Session: ObservableObject {
         return try Connection(endpoint,model:activeModel,key:Vault.read(url),customPatch:customPatch,options:options)
     }
 
-    private func updateContext() {
+    private func contextEstimate(_ items: [Object]) -> Int {
+        guard !items.isEmpty else { return 0 }
         let projectKey = currentBot == nil ? activeProjectID : botWorkspaceResolution?.binding?.folderID
         let allSpecs = Tools.specs(customPatch:customPatch) + ProjectSkills.specs() + TurnTools.specs(autonomous:workerCount == 4, projectKey: projectKey, botID: currentBot?.id)
-        let active = DynamicToolsets.previouslyActivated(in: history)
-        let specs = DynamicToolsets.visibleSpecs(from: allSpecs, active: active)
-        estimatedTokens = history.isEmpty ? 0 : ContextWindow.cost(history,tools:specs)
+        let active = DynamicToolsets.previouslyActivated(in: items)
+        let specs = outbox?.plan?.active == true
+            ? allSpecs.filter { LocalTools.workerTools.contains($0["name"] as? String ?? "") }
+            : DynamicToolsets.visibleSpecs(from: allSpecs, active: active)
+        return ContextWindow.cost(items,tools:specs)
+    }
+
+    func updateContext() {
+        estimatedTokens = contextEstimate(history)
         canCompact = ContextWindow.split(history,manual:true,limit:options.limit) != nil
     }
 
-    func compress() {
-        guard !busy, canCompact, let currentID else { return }
+    func clearModelContext() throws {
+        guard !busy, recovery == nil, let currentID, let journal else { throw Failure("请先处理待恢复任务。") }
+        var next = currentBot == nil ? try checkedOutbox() : nil
+        next?.goal = nil
+        // Clearing conversation data must not implicitly authorize writes.
+        if next?.plan?.active == true { next?.plan = ChatPlan() }
+        else { next?.plan = nil }
+        next = next?.nextRevision()
+        let receipt = Entry("上下文已清除","以上聊天记录仅供查看。",kind:.message)
+        try journal.replaceIdleContext(scope:activeConversationScope,id:currentID,expected:history,with:[],
+                                       draft:"",receipt:receipt,outbox:next)
+        outbox = next
+        history = []
+        entries.append(receipt)
+        draft = ""
+        lastUsage = nil
+        contextNote = ""
+        compactionFeedback = .idle
+        updateContext()
+        refreshTitleList()
+    }
+
+    func updateCompactionFeedback(_ feedback: ChatCompactionFeedback) {
+        compactionFeedback = feedback
+        if !feedback.timelineText.isEmpty {
+            contextNote = feedback.timelineText
+        }
+    }
+
+    func compress(focus: String = "") {
+        guard !busy, canCompact, let currentID, let journal else { return }
+        guard outbox?.active == nil, recovery == nil else {
+            error = "请先处理待恢复的任务，以保留工具结果。"
+            return
+        }
+        let original = history
+        let originalScope = activeConversationScope
+        let beforeEstimate = contextEstimate(original)
+        compacting = true
+        updateCompactionFeedback(.running(beforeTokens:beforeEstimate))
         task = Task {
-            compacting = true
             defer { task = nil; compacting = false }
             do {
                 let config = try connection()
-                guard let packed = try await Agent(connection:config).compact(history,manual:true) else {
-                    contextNote = "没有可缩短的内容，原上下文已保留。"
+                guard let packed = try await Agent(connection:config).compact(original,manual:true,focus:focus) else {
+                    let fb = ChatCompactionFeedback.noOp()
+                    compactionFeedback = fb
+                    contextNote = fb.timelineText
                     return
                 }
                 try Task.checkCancellation()
-                try journal?.checkpoint(packed.items,id:currentID,finished:true,draft:draft)
+                guard self.currentID == currentID, activeConversationScope == originalScope,
+                      activeModel == config.model else { throw CancellationError() }
+                let fb = ChatCompactionFeedback.completed(
+                    beforeTokens: beforeEstimate,
+                    afterTokens: contextEstimate(packed.items),
+                    source: .estimated
+                )
+                let receipt = Entry("上下文",fb.timelineText)
+                try journal.replaceIdleContext(scope:originalScope,id:currentID,expected:original,with:packed.items,
+                                               draft:draft,receipt:receipt)
                 history = packed.items
-                contextNote = packed.note
+                lastUsage = nil
+                updateCompactionFeedback(fb)
                 updateContext()
-                append(Entry("上下文",packed.note))
+                entries.append(receipt)
             } catch {
-                contextNote = Task.isCancelled ? "已取消压缩，原上下文已保留。" : "压缩失败，保留原内容 · " + error.localizedDescription
+                let fb: ChatCompactionFeedback = Task.isCancelled
+                    ? .cancelled()
+                    : .failed(error.localizedDescription)
+                compactionFeedback = fb
+                contextNote = fb.timelineText
             }
         }
     }
@@ -1933,6 +2090,12 @@ final class Session: ObservableObject {
 
     func prepareResume() {
         guard let recovery, !busy else { return }
+        if currentBot == nil {
+            do {
+                try ChatSlashCommandParser.requireOrdinaryMessage(recovery.prompt)
+                try ChatSlashCommandParser.requireOrdinaryMessage(draft)
+            } catch { self.error = error.localizedDescription; return }
+        }
         let continuation = recovery.continuation
         if draft.isEmpty || draft == recovery.prompt { draft = continuation }
         else if !draft.hasPrefix(continuation) { draft = continuation + "\n\n" + draft }
@@ -1940,7 +2103,15 @@ final class Session: ObservableObject {
 
     func dismissResume() {
         guard let currentID, !busy else { return }
-        do { try journal?.dismissRecovery(id:currentID); recovery = nil }
+        do {
+            var next = outbox
+            next?.abandon()
+            next = next?.nextRevision()
+            try journal?.dismissRecovery(id:currentID,outbox:next)
+            outbox = next
+            if let next { chatHistory.reconcileQueue(next) }
+            recovery = nil
+        }
         catch { self.error = error.localizedDescription }
     }
 
@@ -1984,7 +2155,12 @@ final class Session: ObservableObject {
     }
 
     func stop() {
+        acceptingSteering = false
         task?.cancel()
+        if let bot = currentBot, let currentID {
+            do { try BotDelivery.stop(botID:bot.id,chat:currentID) }
+            catch { botIssue = error.localizedDescription }
+        }
         answer(nil)
         if let shell = activeShell { Task { await shell.stopAll() } }
     }
@@ -2090,7 +2266,22 @@ final class Session: ObservableObject {
             } catch { self.error = error.localizedDescription }
         case .context(let note,let size):
             estimatedTokens = size
-            if !note.isEmpty { contextNote = note }
+            if !note.isEmpty {
+                contextNote = note
+                if note.hasPrefix("正在压缩") {
+                    compactionFeedback = .running(
+                        beforeTokens: size > 0 ? size : nil,
+                        source: size > 0 ? .estimated : .unknown
+                    )
+                } else if let parsed = ChatCompactionFeedback.parseNote(note) {
+                    compactionFeedback = parsed
+                    if parsed.phase == .completed {
+                        append(Entry("上下文", parsed.timelineText))
+                    }
+                }
+            } else if compactionFeedback.phase == .running {
+                compactionFeedback = .idle
+            }
         case .usage(let usage): lastUsage = usage
         case .delta(let fragment): live += fragment
         case .message(let text): live = ""; append(Entry("Sauger",text))
@@ -2141,11 +2332,112 @@ final class Session: ObservableObject {
         }
     }
 
-    func send() {
+    func checkedOutbox() throws -> ChatOutbox {
+        guard !closing, currentBot == nil, let outbox, currentID == outbox.conversation,
+              scope == outbox.scope else { throw Failure("当前会话不可用，请重新打开聊天") }
+        return outbox
+    }
+
+    func storeOutbox(_ box: ChatOutbox, clearing: Bool = false) throws {
+        let current = try checkedOutbox()
+        guard let journal, box.conversation == current.conversation, box.revision == current.revision else {
+            throw Failure("队列已变化，请重试")
+        }
+        var next = box
+        if clearing { try next.stage(files:[],skills:[]) }
+        next = next.nextRevision()
+        try journal.saveOutbox(next,draft:clearing ? "" : draft)
+        outbox = next
+        if clearing {
+            loading = true
+            draft = ""
+            attachments = []
+            selectedChatSkills = []
+            loading = false
+        }
+    }
+
+    private func persistComposerSelection() {
+        guard !loading, !closing, var next = outbox,
+              next.draftFiles != attachments.map(\.id) || next.draftSkills != selectedChatSkills else { return }
+        do {
+            try next.stage(files:attachments,skills:selectedChatSkills)
+            try storeOutbox(next)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    private func chatControl(turn: UUID, conversation: String, journal: Journal) -> ChatTurnControl {
+        @MainActor func checked() throws -> ChatOutbox {
+            try Task.checkCancellation()
+            guard turnID == turn, currentID == conversation, acceptingSteering else { throw CancellationError() }
+            return try checkedOutbox()
+        }
+        @MainActor func save(_ box: ChatOutbox, _ items: [Object], _ receipts: [Entry] = []) throws {
+            let next = box.nextRevision()
+            try journal.checkpoint(items,id:conversation,finished:false,outbox:next,receipts:receipts)
+            outbox = next
+            history = items
+            entries += receipts
+        }
+        return ChatTurnControl(take: { ending in
+            var box = try checked()
+            if box.steering.isEmpty {
+                if ending { self.acceptingSteering = false }
+                return []
+            }
+            let pending = try box.claimSteering()
+            let batch = try pending.map {
+                ChatTurnControl.Input(id:$0.id,prompt:$0.prompt,files:try box.resolve($0.attachments))
+            }
+            try self.storeOutbox(box)
+            return batch
+        }, received: { ids, items in
+            var box = try checked()
+            let receipts = try box.submitting.map {
+                Entry("你","插话已送达 · " + ChatAttachment.display($0.prompt,try box.resolve($0.attachments)))
+            }
+            try box.acknowledge(ids)
+            try save(box,items,receipts)
+            let first = self.entries.count - receipts.count
+            for (offset, id) in ids.enumerated() {
+                self.chatHistory.didDeliver(id, entry:receipts[offset], at:first + offset, conversationID:conversation)
+            }
+        }, before: { tool in
+            var box = try checked()
+            guard box.steering.isEmpty else { return false }
+            box.record(tool)
+            try self.storeOutbox(box)
+            return true
+        }, checkpoint: { tool, items in
+            var box = try checked()
+            if let tool { box.record(tool) }
+            try save(box,items)
+        }, completedCalls:outbox?.completedCalls ?? [], planning:outbox?.plan?.active == true,
+           goal:outbox?.activeGoal, advanceGoal:{ goal, items in
+            var box = try checked()
+            guard box.activeGoal?.itemID == goal.itemID else { throw CancellationError() }
+            box.goal = goal
+            try save(box,items)
+        }, receipts:outbox?.receipts ?? [:])
+    }
+
+    func startTurn(_ prepared: ChatOutbox? = nil, single: Bool = false, consumeComposer: Bool = false,
+                   botInput: BotChatInput? = nil) {
         guard workerChat == nil else { return }
         let originalDraft = draft
-        let typed = originalDraft.trimmingCharacters(in:.whitespacesAndNewlines)
-        let files = attachments
+        let directQuotes = consumeComposer || botInput != nil ? chatHistory.stagedQuotes : []
+        guard (currentBot == nil) == (prepared != nil), (currentBot != nil) == (botInput != nil) else { return }
+        let typed = prepared?.active?.prompt ?? botInput?.modelPrompt ?? ""
+        let files: [ChatAttachment]
+        do {
+            if let prepared {
+                guard let active = prepared.active, prepared.revision == (try checkedOutbox()).revision else {
+                    throw Failure("消息状态已变化")
+                }
+                try active.validateMessage()
+                files = try prepared.resolve(active.attachments)
+            } else { files = attachments }
+        } catch { self.error = error.localizedDescription; return }
         guard !busy, !closing, !typed.isEmpty || !files.isEmpty else { return }
         let prompt = typed.isEmpty ? "请分析所附文件。" : typed
         let visible = ChatAttachment.display(prompt,files)
@@ -2217,16 +2509,57 @@ final class Session: ObservableObject {
                 return
             }
         }
-        let count = bot != nil && !botPolicy.canDelegate ? 0 : workerCount
+        let planOnly = botInput?.planningOnly == true
+        let planning = prepared?.plan?.active == true || prepared?.sideQuestion == true
+        let count = planning || (bot != nil && (!botPolicy.canDelegate || planOnly)) ? 0 : workerCount
+        let pauseAfterTurn = single || prepared?.pauseAfterActive == true
+        if let prepared {
+            var next = prepared.nextRevision()
+            next.pauseAfterActive = pauseAfterTurn
+            do {
+                try journal.begin(visible,id:conversation,outbox:next,draft:consumeComposer ? "" : draft)
+                if consumeComposer {
+                    chatHistory.didSendDirect(directQuotes, entry:Entry("你",visible), at:entries.count, conversationID:conversation)
+                } else if let active = next.active {
+                    chatHistory.didDeliver(active.id, entry:Entry("你",visible), at:entries.count, conversationID:conversation)
+                }
+                outbox = next
+                if consumeComposer {
+                    loading = true
+                    draft = ""
+                    selectedBuiltInSkills = []
+                    attachments = []
+                    selectedChatSkills = []
+                    loading = false
+                }
+                recovery = nil
+                acceptingSteering = true
+            } catch { self.error = error.localizedDescription; return }
+        }
         let id = UUID()
         turnID = id
-        let shell = Shell(root:executionRoot,author:author,workspaceMode:workspaceMode)
+        let shell = Shell(root:executionRoot,author:author,enabled:!planning,workspaceMode:workspaceMode)
         activeShell = shell
         task = Task {
-            defer { live = ""; thinkingSince = nil; activityPreview = nil; patchSummary = []; task = nil; activeShell = nil }
+            var completedTurn = false
+            var started = false
+            defer {
+                live = ""; thinkingSince = nil; activityPreview = nil; patchSummary = []; task = nil; activeShell = nil
+                acceptingSteering = false
+                if prepared != nil, !started {
+                    do { recovery = try journal.interrupt(id:conversation,draft:draft,reason:.cancelled) }
+                    catch { self.error = error.localizedDescription }
+                }
+                let priority = nextOnly
+                if prepared != nil, completedTurn, !Task.isCancelled, !closing, turnID == id, editingQueuedMessage == nil,
+                   currentID == conversation, currentBot == nil, endpoint == turnEndpoint,
+                   model == turnProfile, activeModel == config.model, !pauseAfterTurn || priority != nil {
+                    sendWaiting(priority)
+                }
+            }
             guard !Task.isCancelled, !closing else { return }
             let snapshot: TurnSnapshot?
-            do { snapshot = try await startSnapshot(executionRoot,conversation,mode:workspaceMode) }
+            do { snapshot = planning ? nil : try await startSnapshot(executionRoot,conversation,mode:workspaceMode) }
             catch { return }
             guard !Task.isCancelled, !closing else { try? snapshot?.discard(); return }
             if isSecondary && ProjectChatStatus.shared.isRunning(chatID:conversation,project:projectID) {
@@ -2234,14 +2567,18 @@ final class Session: ObservableObject {
                 error = "该会话已有任务正在运行，请稍后重试。"
                 return
             }
-            draftJob?.cancel()
+            if prepared == nil { draftJob?.cancel() }
             var pendingSplitTitle: String?
             if isSecondary, let autoTitle = autoSplitTitle, history.isEmpty,
                (try? journal.list(scope:scope).first(where:{ $0.id == conversation })?.title) == autoTitle {
                 pendingSplitTitle = Self.derivedSplitTitle(from:visible)
             }
             do {
-                try journal.begin(visible,id:conversation)
+                if let botInput {
+                    try journal.begin(visible,id:conversation,botUserText:botInput.userText)
+                    chatHistory.didSendDirect(directQuotes, entry:Entry("你",visible), at:entries.count, conversationID:conversation)
+                }
+                started = true
                 recovery = nil
                 agentStates.removeAll()
             } catch { try? snapshot?.discard(); self.error = error.localizedDescription; return }
@@ -2269,8 +2606,10 @@ final class Session: ObservableObject {
             }
             // A large project can take time to snapshot. Preserve text typed
             // while preparing the current request.
-            if draft.utf8.elementsEqual(originalDraft.utf8) { draft = "" }
-            attachments = []
+            if prepared == nil {
+                if draft.utf8.elementsEqual(originalDraft.utf8) { draft = "" }
+                attachments = []
+            }
             let message = Entry("你",visible)
             let images = files.filter { $0.kind == .image }.map(\.data)
             if !images.isEmpty {
@@ -2286,6 +2625,7 @@ final class Session: ObservableObject {
             if count > 0 { showTeam = true }
             lastUsage = nil
             contextNote = ""
+            compactionFeedback = .idle
             changes = ""
             let events = AsyncStream<Activity>.makeStream()
             let renderer = Task {
@@ -2311,6 +2651,7 @@ final class Session: ObservableObject {
                     fullAccess:{ @MainActor in (try? validateTurn()) != nil },
                     validateTarget: validateTurn)
                 tools.dynamicToolLoading = true
+                if prepared?.sideQuestion == true { tools.readOnly = true }
                 let transport = Relay { usage in events.continuation.yield(.usage(usage)) }
                 let relay = RetryingTransport(transport,onRetry:{ text in
                     events.continuation.yield(.activity(Entry("网络重试",text,kind:.activity)))
@@ -2328,11 +2669,14 @@ final class Session: ObservableObject {
                         workspaceMode: workspaceMode,
                         expectedBinding: expectedBinding,
                         expectedRootFingerprint: rootFingerprint,
-                        enforceBinding: true
+                        enforceBinding: true, userTurnID: id, chatInput: botInput
                     )
                 }
+                if let botInput, let runtime, let decision = try botInput.recordDecision(in:runtime) {
+                    append(Entry("已记录决定",decision.question + "\n" + (decision.resolution ?? "")))
+                }
                 tools.parentMessages = WorkerConfiguration.context(history)
-                tools.features = try TurnTools(
+                tools.features = planning ? nil : try TurnTools(
                     agent: agent,
                     tools: tools,
                     autonomous: count == 4,
@@ -2344,19 +2688,27 @@ final class Session: ObservableObject {
                         return try GitHubAccount.token()
                     }
                 }
-                if let store, runtime?.policy.canDelegate != false, runtime?.policy.canWrite != false {
+                if !planning, let store, runtime?.policy.canDelegate != false, runtime?.policy.canWrite != false {
                     tools.projectActions = projectActions(store:store,origin:conversation,turn:id,
                         folder:executionRoot,agent:agent,runtime:runtime,validateOrigin:validateTurn,review:tools.operationReview)
                 } else if let runtime {
                     tools.projectActions = standaloneBrowserActions(origin:conversation,turn:id,
                         root:executionRoot,runtime:runtime,review:tools.operationReview)
                 }
+                let control = prepared == nil ? nil : chatControl(turn:id,conversation:conversation,journal:journal)
                 let completed = try await agent.turn(prompt,history:history,tools:tools,
-                    workers:count == 4 || runtime?.policy.canDelegate == false ? 0 : count,attachments:files)
+                    workers:count == 4 || runtime?.policy.canDelegate == false ? 0 : count,attachments:files,control:control)
                 events.continuation.finish()
                 await renderer.value
                 try Task.checkCancellation()
-                try journal.checkpoint(completed,id:conversation,finished:true,draft:draft)
+                if prepared != nil { try validateTurn() }
+                var finished = prepared == nil ? nil : try checkedOutbox()
+                finished?.recordWorkflowReply(completed)
+                try finished?.finish()
+                finished = finished?.nextRevision()
+                try journal.checkpoint(completed,id:conversation,finished:true,draft:draft,outbox:finished)
+                if let finished { outbox = finished }
+                completedTurn = true
                 history = completed
                 updateContext()
                 if let token = statusToken {
@@ -2368,8 +2720,12 @@ final class Session: ObservableObject {
                 await renderer.value
                 await shell.stopAll()
                 updateContext()
+                if compactionFeedback.phase == .running {
+                    compactionFeedback = Task.isCancelled ? .cancelled() : .failed(error.localizedDescription)
+                }
                 contextNote = ""
-                if draft.isEmpty { draft = typed; attachments = files }
+                acceptingSteering = false
+                if let botInput, draft.isEmpty { draft = botInput.userText; attachments = files }
                 for i in workers.indices where workers[i].phase == .running {
                     workers[i] = WorkerUpdate(role:workers[i].role,phase:.failed,text:"已停止")
                 }
@@ -2793,7 +3149,9 @@ extension Session {
             var counts = [String:Int]()
             var legacyMap = [String:Int]()
             for bot in bots {
-                let questions = try BotItems.list(botID:bot.id).filter { $0.status == .needsYou }.count
+                let questions = try BotItems.list(botID:bot.id).filter {
+                    $0.status == .needsYou && $0.delivery?.gates.isEmpty != false
+                }.count
                 let decisions = try BotGates.list(botID:bot.id).filter(\.pending).count
                 counts[bot.id] = try BotMailbox.unreadCount(botID:bot.id) + questions + decisions
                 if let db = journal, let buckets = try? BotChats.legacyBuckets(db, botID: bot.id) {
@@ -2917,7 +3275,7 @@ extension Session {
         tab = 0
     }
 
-    private func botConnection(_ bot:BotIdentity) throws -> Connection {
+    func botConnection(_ bot:BotIdentity) throws -> Connection {
         guard bot.enabled, try BotStore.shared.bots().contains(bot) else { throw Failure("Bot 未启用或配置过期") }
         let address = try Connection.resolve(endpoint)
         let selected = bot.model.isEmpty
@@ -2940,10 +3298,11 @@ extension Session {
         return try await readOnlyBotReply(bot: bot, prompt: prompt, root: root, mode: .project)
     }
 
-    private func readOnlyBotReply(bot: BotIdentity, prompt: String, root: URL, mode: Workspace.Mode) async throws -> String {
+    func readOnlyBotReply(bot: BotIdentity, prompt: String, root: URL, mode: Workspace.Mode,
+                          validate: (@MainActor () throws -> Void)? = nil) async throws -> String {
         let config = try botConnection(bot)
         let tools = LocalTools(workspace:try Workspace(root,mode:mode),shell:Shell(root:root,enabled:false,workspaceMode:mode),
-                               review:{ _ in nil },emit:{_ in},readOnly:true)
+                               review:{ _ in nil },emit:{_ in},readOnly:true,validateTarget:validate)
         let docs = try BotDocuments(botID:bot.id).guidance()
         let scopeNote = mode == .botIsolated
             ? "You may only inspect this Bot's isolated workspace."
@@ -3004,13 +3363,14 @@ extension Session {
         guard worker.model == config.model || profile.allowedModels.contains(worker.model)
         else { throw Failure("此模型已不在当前 Bot 的允许列表中") }
         let req = try worker.followUp(message:message)
-        try startBotWork(bot,title:worker.taskName,runID:nil,preferredChatID:worker.originConversationID) { runtime,parent in
+        try startBotWork(bot,title:worker.taskName,runID:nil,preferredChatID:worker.originConversationID,worker:worker) { runtime,parent in
             let history = try await runtime.worker(req,parent:parent)
             return (history.last.map { [$0].reply } ?? "子任务已结束",true)
         }
     }
 
     private func startBotWork(_ bot:BotIdentity,title:String,runID:String?,preferredChatID:String? = nil,
+                              worker:BotWorker? = nil, followUp:BotDelivery.Claim? = nil,
                               operation:@escaping (BotRuntime,LocalTools) async throws -> (String,Bool)) throws {
         let resolution = resolveBotWorkspace(for: bot.id)
         guard let root = resolution.executionRoot, let scopeID = resolution.scopeProjectID else {
@@ -3019,7 +3379,7 @@ extension Session {
         let rootFP = try BotWorkspace.directoryFingerprint(root)
         let expectedBinding = resolution.binding
         let mode = resolution.workspaceMode
-        let config = try botConnection(bot)
+        let config = try followUp == nil ? botConnection(bot) : connection()
         let targetChatID: String?
         if let runID, let binding = try BotRunBinding.owner(of:runID) {
             guard binding.botID == bot.id, binding.project == scopeID,
@@ -3030,8 +3390,19 @@ extension Session {
         } else {
             targetChatID = preferredChatID
         }
-        try openBot(bot, chatID: targetChatID)
+        if let followUp {
+            guard followUp.origin.chat == currentID, currentBot?.id == bot.id, !busy, autoReview,
+                  followUp.origin.project == scopeID, followUp.origin.fingerprint == rootFP,
+                  followUp.origin.endpoint == config.endpoint.absoluteString, followUp.origin.model == config.model else {
+                throw Failure("原任务环境或复核授权已变化")
+            }
+            _ = try followUp.validate(store:.shared)
+        } else { try openBot(bot, chatID: targetChatID) }
         guard let chat = currentID else { throw Failure("请重新打开会话") }
+        if let runID, try BotRunBinding.owner(of:runID) == nil {
+            try BotRunBinding.bindCreated(runID:runID,botID:bot.id,conversation:chat,
+                                          project:scopeID,endpoint:config.endpoint.absoluteString)
+        }
         let isHomeChat = isCurrentBotHomeChat()
         let runtime = try BotRuntime(
             bot: bot,
@@ -3043,7 +3414,7 @@ extension Session {
             workspaceMode: mode,
             expectedBinding: expectedBinding,
             expectedRootFingerprint: rootFP,
-            enforceBinding: true
+            enforceBinding: true, followUp: followUp
         )
         guard runtime.policy.canDelegate else { throw Failure("未允许此 Bot 派发任务") }
         let id = UUID()
@@ -3061,7 +3432,10 @@ extension Session {
             do {
                 snapshot = try await startSnapshot(root,chat,mode:mode)
                 try Task.checkCancellation()
-                item = try BotItems.create(BotItem(botID:bot.id,title:String(title.split(whereSeparator:\.isWhitespace).joined(separator:" ").prefix(72)),status:.working,chatID:chat,runID:runID))
+                if let followUp { item = try followUp.validate(store:.shared) }
+                else if let worker, let origin = runtime.deliveryOrigin {
+                    item = try BotDelivery.startWorker(worker,origin:origin)
+                }
                 let tools = LocalTools(workspace:try Workspace(root,mode:mode),shell:Shell(root:root,author:author,workspaceMode:mode),
                     review:{ await self.respond($0,turn:id,chat:chat) },emit:{ events.continuation.yield($0) },
                     fullAccess:{ @MainActor in
@@ -3075,11 +3449,11 @@ extension Session {
                               self.activeWorkspaceRoot?.standardizedFileURL.resolvingSymlinksInPath().path == expectedPath
                         else { throw Failure("原 Bot 会话或工作目录已变化") }
                     })
-                let (text,completed) = try await operation(runtime,tools)
-                if let item { _ = try BotItems.setStatus(item.id,status:completed ? .done : .needsYou,note:"请检查任务执行结果") }
+                let (text,_) = try await operation(runtime,tools)
+                if let followUp { try BotDelivery.finish(followUp,text:text) }
                 append(Entry("Sauger",text))
             } catch {
-                if let item { _ = try? BotItems.setStatus(item.id,status:.needsYou,note:"运行中断，请核对实际结果") }
+                if let item { try? BotDelivery.stop(item,reason:"运行中断，请核对实际结果。\(error.localizedDescription)") }
                 append(Entry("已停止",error.localizedDescription))
             }
             events.continuation.finish()
@@ -3094,18 +3468,43 @@ extension Session {
         }
     }
 
+    func patrolOrigin(_ bot:BotIdentity) throws -> BotDelivery.Origin {
+        guard resolveBotWorkspace(for:bot.id).isBoundHealthy else { throw Failure("请先绑定授权项目") }
+        return try automationOrigin(bot)
+    }
+
+    func automationOrigin(_ bot:BotIdentity) throws -> BotDelivery.Origin {
+        let live = resolveBotWorkspace(for:bot.id)
+        guard bot.enabled, let project = live.scopeProjectID, let root = live.executionRoot, let db = journal else {
+            throw Failure("请先启用 Bot 并检查工作空间")
+        }
+        let config = try botConnection(bot)
+        let chat: String
+        if currentBot?.id == bot.id, let currentID { chat = currentID }
+        else if let home = try BotChats.home(db,botID:bot.id) { chat = home.id }
+        else { chat = try BotChats.open(db,botID:bot.id).id }
+        return .init(botID:bot.id,chat:chat,project:project,endpoint:config.endpoint.absoluteString,
+                     model:config.model,fingerprint:try BotWorkspace.directoryFingerprint(root))
+    }
+
     func tickBots() async {
         guard !isSecondary, !ticking, !Task.isCancelled else { return }
         ticking = true
         defer { ticking = false }
+        do { try BotDelivery.reconcile() } catch { botIssue = error.localizedDescription; return }
         processDueBotAutoCommits()
         let key = endpoint
         for bot in bots where bot.enabled {
             if Task.isCancelled { return }
             do {
-                _ = try BotSchedules().tick(botID:bot.id)
-                _ = try BotUpkeep().tick(botID:bot.id)
                 let resolution = resolveBotWorkspace(for: bot.id)
+                let workspace = try resolution.executionRoot.map { try Workspace($0,mode:resolution.workspaceMode) }
+                let address = (try? Connection.resolve(key))?.absoluteString
+                _ = try BotSchedules().tick(botID:bot.id,workspace:workspace,project:resolution.scopeProjectID,endpoint:address)
+                if let db = journal, let workspace, let address, let project = resolution.scopeProjectID {
+                    try await deliverLocalSchedules(bot,workspace:workspace,project:project,endpoint:address,db:db)
+                }
+                _ = try BotUpkeep().tick(botID:bot.id)
                 if case .bound(let binding, _) = resolution, !key.isEmpty {
                     _ = try await BotMonitor.tick(botID:bot.id,project:binding.folderID,endpoint:key) {
                         try await MainActor.run { try GitHubAccount.token() }
@@ -3116,6 +3515,34 @@ extension Session {
         guard !Task.isCancelled, !busy, !showBots, !showControls, !shelf, key == endpoint, !key.isEmpty else { return }
         refreshBots()
         do {
+            var active: BotDelivery.Origin?
+            if let bot = currentBot, let chat = currentID, let root = activeWorkspaceRoot, let scope = activeWorkspaceScopeID {
+                active = .init(botID:bot.id,chat:chat,project:scope,endpoint:try Connection.resolve(key).absoluteString,
+                               model:activeModel,fingerprint:try BotWorkspace.directoryFingerprint(root))
+            }
+            for bot in bots where bot.enabled { try BotDelivery.audit(botID:bot.id,active:active) }
+            if recovery == nil, workerChat == nil, splitSession == nil,
+               let pending = try BotItems.all(.shared).first(where:{
+                   $0.handoff == nil && $0.recipientGrant?.claimed == false && $0.status == .working
+               }), let grant = pending.recipientGrant {
+                startRecipientWork(grant)
+                return
+            }
+            if let bot = currentBot, let chat = currentID, recovery == nil, workerChat == nil,
+               splitSession == nil, let root = activeWorkspaceRoot, let origin = active {
+                if let claim = try BotDelivery.claim(origin:origin,workspace:Workspace(root,mode:activeWorkspaceMode),
+                                                      enabled:autoReview && botPolicy.autoApprove) {
+                    do {
+                        try startBotWork(bot,title:"复核待办",runID:claim.runID,preferredChatID:chat,followUp:claim) { runtime,parent in
+                            (try await runtime.reviewDelivery(parent:parent),false)
+                        }
+                    } catch {
+                        try BotDelivery.finish(claim,text:error.localizedDescription)
+                        throw error
+                    }
+                    return
+                }
+            }
             if autoReview, let origin = wakeOrigin, let root = activeWorkspaceRoot, recovery == nil,
                let event = try CoordinatorWake().claim(for:origin,foreground:true,idle:true) {
                 reviewCompletion(event,root:root,mode:activeWorkspaceMode)
@@ -3127,7 +3554,7 @@ extension Session {
                 guard let botScope = resolution.scopeProjectID, let botRoot = resolution.executionRoot else { continue }
                 guard try queue.automatic(botID:bot.id,project:botScope,endpoint:key) else { continue }
                 if let event = try queue.claim(botID:bot.id,project:botScope,endpoint:key) {
-                    processEvent(event,bot:bot,root:botRoot,mode:resolution.workspaceMode)
+                    processEvent(event,bot:bot,root:botRoot,mode:resolution.workspaceMode,automatic:true)
                     break
                 }
             }
@@ -3172,13 +3599,39 @@ extension Session {
         processEvent(claimed,bot:bot,root:botRoot,mode:resolution.workspaceMode)
     }
 
-    private func processEvent(_ event:BotWake.Event,bot:BotIdentity,root:URL,mode:Workspace.Mode) {
+    private func processEvent(_ event:BotWake.Event,bot:BotIdentity,root:URL,mode:Workspace.Mode,automatic:Bool = false) {
         task = Task {
             defer { task = nil; refreshBots() }
             let queue = BotWake()
             var item:BotItem?
             do {
                 guard let db = journal else { throw Failure("会话存储不可用") }
+                if [BotAutomation.localKind,BotAutomation.taskKind].contains(event.kind) {
+                    try await deliverSchedule(event,bot:bot,workspace:Workspace(root,mode:mode),db:db,automatic:automatic)
+                    return
+                }
+                if event.kind == BotItemHandoff.kind {
+                    let review = BotItemHandoff.Review(event:event,bot:bot,workspace:try Workspace(root,mode:mode),
+                                                       automatic:automatic,store:.shared)
+                    let card = try review.validate()
+                    let config = try botConnection(bot)
+                    let reply = try await Agent(connection:config).reviewHandoff(review,guidance:BotDocuments(botID:bot.id).guidance()) {
+                        let target = self.resolveBotWorkspace(for:bot.id)
+                        guard self.endpoint == event.endpoint, target.scopeProjectID == event.project,
+                              target.executionRoot == root, try self.botConnection(bot).model == config.model
+                        else { throw Failure("接手环境已变化") }
+                    }
+                    _ = try review.validate()
+                    let chat = try BotChats.create(db,botID:bot.id,title:"接手 · " + String(card.title.prefix(70)))
+                    try db.write(Entry("你",event.prompt),id:chat)
+                    try db.write(Entry("Sauger",reply),id:chat)
+                    try db.checkpoint([["role":"user","content":event.prompt],["role":"assistant","content":reply]],
+                                      id:chat,finished:true)
+                    let reviewed = try review.finish(chat:chat,reply:reply)
+                    try queue.finish(event,success:true,result:"接手结果已写入原待办 " + card.id)
+                    if let grant = reviewed.recipientGrant { await continueRecipientWork(grant) }
+                    return
+                }
                 let title = "事件 · " + String(event.kind.prefix(40))
                 let chat = try BotChats.create(db,botID:bot.id,title:title)
                 try db.write(Entry("你",event.prompt),id:chat)

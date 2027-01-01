@@ -80,7 +80,7 @@ final class TurnAuthorizationTests: XCTestCase {
         let previous = RuntimePanel.handler
         defer { RuntimePanel.handler = previous }
         var calls = [String]()
-        RuntimePanel.handler = { workspace, command in
+        RuntimePanel.handler = { workspace, command, _ in
             XCTAssertEqual(workspace.root, ws.root)
             calls.append(try XCTUnwrap(command["action"]))
             return "requested"

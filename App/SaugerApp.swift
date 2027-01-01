@@ -60,15 +60,23 @@ struct QuestionSheet: View {
                     Text(item.detail).font(.callout.monospaced()).textSelection(.enabled)
                         .frame(maxWidth:.infinity,alignment:.leading)
                 }
-                ForEach(item.options.indices,id:\.self) { index in
-                    Button(item.options[index]) { app.answer(item.options[index]) }
-                        .buttonStyle(.bordered)
+                if let gate = item.decision {
+                    ScrollView {
+                        VStack(alignment:.leading,spacing:12) { BotDecisionChoices(gate:gate,answer:$answer) }
+                            .frame(maxWidth:.infinity,alignment:.leading)
+                    }
+                } else {
+                    ForEach(item.options.indices,id:\.self) { index in
+                        Button(item.options[index]) { app.answer(item.options[index]) }
+                            .buttonStyle(.bordered)
+                    }
+                    TextField("输入回答",text:$answer,axis:.vertical).textFieldStyle(.roundedBorder)
                 }
-                TextField("输入回答",text:$answer,axis:.vertical).textFieldStyle(.roundedBorder)
                 HStack {
                     Button("跳过",role:.cancel) { app.answer(nil) }
                     Spacer()
                     Button("回复") { app.answer(answer) }
+                        .disabled(item.decision != nil && answer.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty)
                         .buttonStyle(.borderedProminent).foregroundStyle(ink)
                 }.controlSize(.large)
             }.padding().navigationTitle(item.title).navigationBarTitleDisplayMode(.inline)

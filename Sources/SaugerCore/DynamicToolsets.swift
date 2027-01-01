@@ -32,7 +32,7 @@ enum DynamicToolsetID: String, CaseIterable, Hashable, Codable, Sendable {
         case .worktrees: return "discover, create and manage linked worktrees"
         case .mcp: return "discover enabled servers, schemas and resources"
         case .githubCI: return "github_* repo & actions_* CI workflow tools"
-        case .botOps: return "run_*/task_*/dispatch_*/worker_*/bot_*/gate_*"
+        case .botOps: return "item_* 待办与验收/schedule_* 定时与提醒/patrol_* 巡视/build_history 本机构建/bot_memory_* 长期记忆/run_*/task_*/dispatch_*/worker_*/bot_*/gate_*"
         case .iosBuild: return "native_build (build/sign/IPA only), \(Self.runtimeHint)"
         case .subagents: return "spawn_agent/wait_agent/send_message/worker_questions"
         }
@@ -63,7 +63,7 @@ enum DynamicToolsetID: String, CaseIterable, Hashable, Codable, Sendable {
                 "actions_wait", "actions_log", "actions_artifacts", "actions_rerun"
             ]
         case .botOps:
-            return [
+            return BotItemTools.names.union(BotMemoryTools.names).union(BotAutomationTools.names).union([
                 "run_create", "run_list", "run_show", "task_create", "task_list",
                 "task_show", "task_update", "run_execute", "task_retry",
                 "dispatch_list", "dispatch_show",
@@ -72,7 +72,7 @@ enum DynamicToolsetID: String, CaseIterable, Hashable, Codable, Sendable {
                 "worker_release", "worker_abandon",
                 "bot_directory", "bot_inbox", "bot_read_mail", "bot_send", "bot_reply",
                 "gate_create", "gate_list", "gate_resolve"
-            ]
+            ])
         case .iosBuild:
             return ["native_build", AppRuntimeTool.name]
         case .subagents:

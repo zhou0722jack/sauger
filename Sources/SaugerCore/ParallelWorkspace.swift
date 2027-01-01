@@ -31,18 +31,24 @@ final class ParallelWorkspace: Sendable {
         let touchedPaths: [String]
         /// SHA-256 hex digest of each touched path's post-merge UTF-8 bytes, or `nil` if deleted by the subagent.
         let expectedAfterDigests: [String: String?]
+        var unsafeBaseline: Bool? = nil
     }
 
     let root: URL
     private let projectRoot: URL
     private let mode: Workspace.Mode
-    private let identity: String
+    // Project identity must match the host's authorization, including the
+    // filesystem-specific prefix. Replica leases keep their own v1 format.
+    private let projectFingerprint: String
     private let checkout: Checkout?
     private let replicaIdentity: String
     private let id = UUID()
     private let original: [String:String]
     private let modes: [String:Int]
-    private final class RetainFlag: @unchecked Sendable { var retained = false }
+    private final class RetainFlag: @unchecked Sendable {
+        var retained = false
+        var unsafeBaseline = false
+    }
     private let retainFlag = RetainFlag()
     private static let fm = FileManager.default
     private static let gate = NSRecursiveLock()
@@ -52,6 +58,7 @@ final class ParallelWorkspace: Sendable {
     // identical tips and the same branch can move while edits are reviewed.
     private struct Checkout: Equatable, Sendable {
         let metadata: String
+        let fingerprint: String
         let reference: Data
         let tip: String
 
@@ -63,12 +70,13 @@ final class ParallelWorkspace: Sendable {
             guard fm.fileExists(atPath:git.path) else { return nil }
             let location = try GitWorktrees.metadata(root)
             let metadata = try directoryID(location)
+            let fingerprint = try BotWorkspace.gitFingerprint(root)
             let url = location.appendingPathComponent("HEAD")
             guard (try? fm.destinationOfSymbolicLink(atPath:url.path)) == nil else {
                 throw Failure("Git HEAD 无法安全读取")
             }
             guard fm.fileExists(atPath:url.path) else {
-                return Checkout(metadata:metadata,reference:Data(),tip:"")
+                return Checkout(metadata:metadata,fingerprint:fingerprint,reference:Data(),tip:"")
             }
             let attrs = try fm.attributesOfItem(atPath:url.path)
             guard attrs[.type] as? FileAttributeType == .typeRegular,
@@ -87,7 +95,7 @@ final class ParallelWorkspace: Sendable {
             guard !reference.starts(with:"ref:".utf8) else { throw Failure("当前构建无法核对 Git 分支") }
             let tip = ""
             #endif
-            return Checkout(metadata:metadata,reference:reference,tip:tip)
+            return Checkout(metadata:metadata,fingerprint:fingerprint,reference:reference,tip:tip)
         }
     }
 
@@ -175,7 +183,7 @@ final class ParallelWorkspace: Sendable {
 
     init(root projectURL: URL, mode: Workspace.Mode = .project) throws {
         let project = try Workspace(projectURL, mode: mode)
-        let identity = try Self.directoryID(projectURL)
+        let identity = try BotWorkspace.directoryFingerprint(projectURL)
         Self.gate.lock()
         defer { Self.gate.unlock() }
         let base = try Self.storage()
@@ -193,13 +201,13 @@ final class ParallelWorkspace: Sendable {
             var modes = [String:Int]()
             let checkout = try GitOperations.withLock { try Checkout.read(project.root) }
             let image = try Self.scan(project,copyTo:replica,modes:&modes)
-            guard try Self.directoryID(project.root) == identity,
+            guard try BotWorkspace.directoryFingerprint(project.root) == identity,
                   try GitOperations.withLock({ try Checkout.read(project.root) }) == checkout
             else { throw Failure("复制期间项目目录、分支或提交已变化") }
             self.root = replica.root
             self.projectRoot = project.root
             self.mode = mode
-            self.identity = identity
+            self.projectFingerprint = identity
             self.replicaIdentity = owner
             self.checkout = checkout
             self.original = image
@@ -237,18 +245,17 @@ final class ParallelWorkspace: Sendable {
                   text.hasPrefix("ref: refs/heads/") else { return nil }
             return String(text.dropFirst("ref: refs/heads/".count))
         }()
-        let rawGitFP = try? BotWorkspace.gitFingerprint(projectRoot)
-        let gitFP = (rawGitFP == nil || rawGitFP == "none") ? nil : rawGitFP
         return AutoCommitProvenance(
             replicaID: id,
             replicaIdentity: replicaIdentity,
             repoRootPath: projectRoot.standardizedFileURL.resolvingSymlinksInPath().path,
-            repoDirectoryFingerprint: identity,
-            gitMetadataFingerprint: gitFP ?? checkout?.metadata,
+            repoDirectoryFingerprint: projectFingerprint,
+            gitMetadataFingerprint: checkout?.fingerprint,
             baselineBranch: branch,
             baselineHeadOID: checkout?.tip.isEmpty == true ? nil : checkout?.tip,
             touchedPaths: plan.paths,
-            expectedAfterDigests: digests
+            expectedAfterDigests: digests,
+            unsafeBaseline: retainFlag.unsafeBaseline
         )
     }
 
@@ -392,11 +399,11 @@ final class ParallelWorkspace: Sendable {
         return lines.joined(separator:"\n") + "\n\n"
     }
 
-    func merge(_ plan: Plan) throws {
+    func merge(_ plan: Plan, validate: (() throws -> Void)? = nil) throws {
         guard plan.owner == id else { throw Failure("此审阅属于另一子任务") }
         try Self.serialized {
             try checkReplica()
-            guard try Self.directoryID(projectRoot) == identity else { throw Failure("项目目录已替换，无法合并") }
+            guard try BotWorkspace.directoryFingerprint(projectRoot) == projectFingerprint else { throw Failure("项目目录已替换，无法合并") }
             let project = try Workspace(projectRoot, mode: mode)
             guard try Checkout.read(project.root) == checkout else { throw Failure("Git 分支或提交已变化，请重新派发任务") }
             for edit in plan.edits {
@@ -420,8 +427,23 @@ final class ParallelWorkspace: Sendable {
             }
             // Only the immutable, reviewed payload can be applied. A later
             // edit to the private directory cannot change a pending review.
+            #if SAUGER_NATIVE_GIT
+            // A path-only commit would otherwise also publish pre-existing
+            // edits in a file touched by this worker. Preserve the approved
+            // merge, but withhold automatic submission if ownership is unclear.
+            if checkout != nil, !plan.isEmpty {
+                let paths = Set(plan.paths)
+                let before = try? PanelGitStatus.load(project.root)
+                retainFlag.unsafeBaseline = before?.files.contains { paths.contains($0.path) } ?? true
+            }
+            #endif
             do {
-                try project.commit(plan.edits)
+                if let validate {
+                    try BotStore.shared.transaction {
+                        try validate()
+                        try project.commit(plan.edits)
+                    }
+                } else { try project.commit(plan.edits) }
             } catch {
                 #if canImport(Darwin)
                 // Workspace rolls back content using atomic replacement.

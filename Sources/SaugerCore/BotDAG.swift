@@ -61,6 +61,7 @@ enum BotDAG {
     /// ledger while independent work continues. Storage failures abort the run.
     @discardableResult
     static func execute(runID: String, limit: Int = 3, store: BotStore = .shared,
+                        approved: BotRun? = nil, recipient: BotRecipientExecution? = nil, generation: UUID? = nil,
                         worker: @escaping Worker) async throws -> BotRun {
         guard (1...8).contains(limit) else { throw Failure("并发数应为 1 至 8") }
         try Task.checkCancellation()
@@ -68,6 +69,7 @@ enum BotDAG {
         defer { owners.release(runID) }
         let ledger = BotRuns(store:store)
         let initial = try ledger.load(runID)
+        guard approved == nil || approved == initial else { throw Failure("已确认的任务组发生变化，未派发") }
         var dependencies = [String:[String]]()
         for job in initial.jobs {
             guard dependencies.updateValue(job.dependencies,forKey:job.id) == nil else {
@@ -79,7 +81,7 @@ enum BotDAG {
             throw Failure("此任务组有未结束的派发，请先检查其状态")
         }
         // Only work the user saw before starting may run in this invocation.
-        var remaining = Set(initial.jobs.map(\.id))
+        var remaining = recipient?.grant.jobIDs ?? Set(initial.jobs.map(\.id))
         return try await withThrowingTaskGroup(of:Completion.self) { group in
             var count = 0
             while true {
@@ -90,6 +92,16 @@ enum BotDAG {
                         if Task.isCancelled { break }
                         let attempt = try ledger.update(runID) { current -> BotDispatch? in
                             guard current.botID == initial.botID else { throw Failure("任务组所属 Bot 已改变") }
+                            if let recipient {
+                                try recipient.authorize(candidate,in:current,store:store)
+                            } else if let card = try BotItems.all(store).first(where:{ $0.runID == runID }),
+                                      approved != nil || card.botID != current.botID || card.assignedToMe {
+                                guard card.botID == current.botID, !card.assignedToMe, !card.status.closed,
+                                      generation == nil || card.delivery?.generation == generation,
+                                      card.paused != true, card.handoff == nil, card.delivery?.authorized == true,
+                                      card.delivery?.wait == nil, card.delivery?.jobs.contains(candidate.id) == true
+                                else { return nil }
+                            }
                             guard current.ready.contains(candidate) else { return nil }
                             return try current.dispatch(jobID:candidate.id,workerID:UUID().uuidString)
                         }
@@ -118,12 +130,27 @@ enum BotDAG {
                         // recovery must never settle another dispatch.
                         return
                     }
+                    if let recipient {
+                        guard let job = run.jobs.first(where:{ $0.id == attempt.jobID }),
+                              (try? recipient.authorize(job,in:run,store:store)) != nil else {
+                            try run.interrupt(attempt)
+                            return
+                        }
+                    } else if let generation {
+                        guard let card = try BotItems.all(store).first(where:{ $0.runID == runID }),
+                              card.delivery?.generation == generation,
+                              BotWorkerPermit.canSettle(attempt,on:card,success:item.success,store:store) else {
+                            try run.interrupt(attempt)
+                            return
+                        }
+                    }
                     if item.cancelled { try run.cancel(jobID:attempt.jobID) }
                     else {
                         try run.finish(dispatchID:attempt.id,workerID:attempt.workerID,
                                        success:item.success,result:item.result)
                     }
                 }
+                if approved != nil { try BotDelivery.sync(runID,store:store) }
             }
             try Task.checkCancellation()
             return try ledger.load(runID)

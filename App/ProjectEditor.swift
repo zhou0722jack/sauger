@@ -15,6 +15,7 @@ struct ProjectEditor: View {
     }
 
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var session: Session
     @State private var documents: EditorDocuments
     @State private var treeVisible = true
     @State private var prompt: Prompt?
@@ -133,6 +134,8 @@ struct ProjectEditor: View {
                 Divider()
                 HStack {
                     Text(current.path).lineLimit(1).truncationMode(.middle)
+                    BotDeliveryBacklinks(session:session,source:.file(ProjectLayout.projectID(for:documents.root),current.path))
+                        .id(current.path)
                     Spacer()
                     Text(current.changed ? "未保存" : "已保存").foregroundStyle(current.changed ? Color.orange : muted)
                 }.font(.caption).foregroundStyle(muted).padding(.horizontal,12).padding(.vertical,6)

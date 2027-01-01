@@ -34,6 +34,7 @@ struct WorkspaceSource: View {
             WorkspacePanelHeader(title:"源代码控制",subtitle:branch,close:close) {
                 Menu {
                     Button("刷新",systemImage:"arrow.clockwise") { revision += 1 }
+                    Button("差异与批注", systemImage: "text.bubble") { inspectDiff() }.disabled(blocked)
                     if let git, !git.pending.isEmpty {
                         Button("全部暂存",systemImage:"plus") { apply(paths:git.pending.map(\.path)) }.disabled(blocked)
                     }
@@ -74,7 +75,7 @@ struct WorkspaceSource: View {
         }) { item in
             switch item {
             case .diff(let report,let path,let staged):
-                GitDiffView(report:report,initialFile:path,initialStaged:staged)
+                GitDiffView(report:report,initialFile:path,initialStaged:staged,root:root)
             case .file(let path):
                 ProjectEditor(root:root,initialPath:path)
             default:
@@ -219,10 +220,17 @@ struct WorkspaceSource: View {
     private func inspect(_ item:PanelGitStatus.File,staged:Bool) {
         #if SAUGER_NATIVE_GIT
         if item.work == "?" { sheet = .file(item.path); return }
+        inspectDiff(path: item.path, staged: staged)
+        #endif
+    }
+
+    private func inspectDiff(path: String = "", staged: Bool = false) {
+        #if SAUGER_NATIVE_GIT
         Task {
             do {
                 let report = try await RepositoryReport.read(root,includeDiff:true)
-                sheet = .diff(report,item.path,staged)
+                guard root == app.activeBoundProjectURL else { return }
+                sheet = .diff(report,path,staged)
             } catch { issue = error.localizedDescription }
         }
         #endif

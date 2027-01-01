@@ -141,7 +141,7 @@ struct BotWakeView: View {
         } label: {
             VStack(alignment:.leading,spacing:5) {
                 let kinds = ["mail":"消息","schedule":"定时任务","github":"GitHub","gate":"决策",
-                             "worker":"子代理","upkeep":"记忆整理","group":"群聊"]
+                             "worker":"子代理","upkeep":"记忆整理","group":"群聊",BotItemHandoff.kind:"转交待办"]
                 Text("\(kinds[event.kind] ?? event.kind) · \(event.status.title)").font(.subheadline.weight(.medium))
                 Text(verbatim:event.prompt).lineLimit(2).foregroundStyle(.secondary)
                 Text(event.dueAt.formatted() + " · 已执行 \(event.attempt) 次")

@@ -1,6 +1,9 @@
 #if SAUGER_NATIVE_GIT
 import XCTest
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 @testable import SaugerCore
 
 // Real project edits and libgit2 commits. Only the model and remote endpoints

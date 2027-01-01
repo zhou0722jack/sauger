@@ -102,10 +102,12 @@ struct BotPanelSettingsView: View {
     }
 
     private var patrolSchedule: BotSchedule? {
-        if let id = prefs.patrolScheduleID, let found = schedules.first(where: { $0.id == id }) {
-            return found
+        let scope = workspaceResolution?.scopeProjectID
+        let address = (try? Connection.resolve(session.endpoint))?.absoluteString
+        return schedules.first {
+            $0.project == scope && $0.endpoint == address &&
+                ($0.automation?.action == .patrol || ($0.automation == nil && $0.id == prefs.patrolScheduleID))
         }
-        return schedules.first(where: { $0.title.contains("巡视") })
     }
 
     private var patrolSummary: String {
@@ -859,21 +861,8 @@ struct BotPanelSettingsView: View {
                     .padding(.horizontal, 4)
             }
 
-            Button {
-                triggerPatrolNow()
-            } label: {
-                Text("立即在聊天中发起巡视")
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 44)
-                    .background(Color(white: 0.1), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-            }
-            .buttonStyle(.plain)
-            .disabled(session.busy || !currentBot.enabled || workspaceResolution?.isHealthy != true)
-            .accessibilityIdentifier("bot-settings-patrol-now")
-
-            Text("巡视基于本机定时任务（BotSchedules），绑定原工作空间范围并在应用前台且配置 HTTPS 接口时排队触发；更改绑定不会令旧巡视跑到新目录。")
+            BotPatrolSuggestions(bot:currentBot,session:session,onScan:reload)
+            Text("巡视只读取绑定项目的文件信息、变更、待办和本机测试记录，不运行命令。应用回到前台会补查一次，报告留在原会话。")
                 .font(.caption)
                 .foregroundStyle(muted)
                 .padding(.horizontal, 4)
@@ -1245,6 +1234,11 @@ struct BotPanelSettingsView: View {
                 project: scopeID,
                 endpoint: endpoint.absoluteString
             )
+            let origin = try session.patrolOrigin(currentBot)
+            if let previous = schedule.automation, previous.origin.fingerprint != origin.fingerprint {
+                throw Failure("原巡视目录已变化，请先移除旧计划")
+            }
+            schedule.automation = schedule.automation ?? BotAutomation(origin:origin,key:"settings-patrol",action:.patrol)
             schedule.title = "定期巡视"
             schedule.prompt = "巡视当前工作空间与待办事项，检查未处理改动、阻塞项与风险，简明汇报需要注意的内容。"
             schedule.frequency = frequency
@@ -1255,22 +1249,6 @@ struct BotPanelSettingsView: View {
             let saved = try BotSchedules().save(schedule)
             updatePrefs { $0.patrolScheduleID = saved.id }
             schedules = try BotSchedules().list(botID: currentBot.id)
-        } catch {
-            issue = error.localizedDescription
-        }
-    }
-
-    private func triggerPatrolNow() {
-        let live = session.resolveBotWorkspace(for: currentBot.id)
-        guard !session.busy, currentBot.enabled, live.isHealthy else {
-            issue = live.issueMessage ?? "当前工作空间不可用"
-            return
-        }
-        updatePrefs { $0.lastPatrolAt = Date() }
-        do {
-            try session.openBot(currentBot, chatID: nil)
-            session.draft = "请执行一次巡视：检查近期改动、待办事项与阻塞风险，并简要汇报。"
-            onBack()
         } catch {
             issue = error.localizedDescription
         }

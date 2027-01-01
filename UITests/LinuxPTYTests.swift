@@ -29,6 +29,24 @@ final class LinuxPTYTests: XCTestCase {
             }
             key.tap()
         }
+        func verifyLongPressSelectionCopy(_ screen: XCUIElement) {
+            let beforeHeight = screen.frame.height
+            let start = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.35))
+            let end = screen.coordinate(withNormalizedOffset: CGVector(dx: 0.65, dy: 0.35))
+            start.press(forDuration: 0.6, thenDragTo: end)
+            let copyButton = find("linux-copy-selection")
+            XCTAssertTrue(copyButton.isHittable)
+            XCTAssertTrue(find("linux-clear-selection").isHittable)
+            XCTAssertTrue(find("linux-keyboard").isHittable)
+            XCTAssertEqual(screen.frame.height, beforeHeight, accuracy: 1.0)
+            copyButton.tap()
+            let dismissed = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "exists == false"),
+                object: copyButton
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [dismissed], timeout: 5), .completed)
+            XCTAssertEqual(screen.frame.height, beforeHeight, accuracy: 1.0)
+        }
 
         find("sidebar-1").tap()
         find("new-project").tap()
@@ -40,9 +58,14 @@ final class LinuxPTYTests: XCTestCase {
         let project = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", name)).firstMatch
         XCTAssertTrue(project.waitForExistence(timeout: 10))
         find("project-terminal").tap()
-        try XCTSkipUnless(app.buttons["linux-new"].waitForExistence(timeout: 5), "Requires bundled Alpine")
-        find("linux-new").tap()
+        let fallback = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Linux 不可用'")).firstMatch
+        if fallback.waitForExistence(timeout: 1) {
+            XCTAssertTrue(find("terminal-input").isEnabled)
+            throw XCTSkip("Requires bundled Alpine")
+        }
         find("linux-screen").tap()
+        app.typeText("uname -m; cd /tmp; kept=parked\n")
+        output("\ni686")
         app.typeText("echo first")
         output("echo first") // PTY echo before Return
         find("linux-key-left").tap()
@@ -59,6 +82,7 @@ final class LinuxPTYTests: XCTestCase {
         XCTAssertTrue(find("linux-screen").isHittable)
         XCTAssertTrue(find("linux-keyboard").isHittable)
         find("linux-park").tap()
+        XCTAssertTrue(find("terminal-input").isEnabled)
         XCTAssertFalse(app.staticTexts["linux-screen"].exists)
         let restore = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH 'linux-attach-'")).firstMatch
         XCTAssertTrue(restore.waitForExistence(timeout: 10))
@@ -72,6 +96,10 @@ final class LinuxPTYTests: XCTestCase {
         find(firstID).tap()
         output("unique-file")
         XCTAssertFalse((find("linux-screen").value as? String ?? "").contains("second"))
+        find("linux-screen").tap()
+        app.typeText("echo $kept:$PWD\n")
+        output("\nparked:/tmp")
+        verifyLongPressSelectionCopy(find("linux-screen"))
         let screenshot = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         screenshot.name = "Linux PTY after restore"
         screenshot.lifetime = .keepAlways
@@ -84,7 +112,6 @@ final class LinuxPTYTests: XCTestCase {
         find("sidebar-0").tap()
         find("chat-actions").tap()
         find("palette-terminal").tap()
-        find("linux-new").tap()
         let split = find("linux-screen")
         XCTAssertLessThan(split.frame.width, app.windows.firstMatch.frame.width * 0.65)
         split.tap()
@@ -92,6 +119,7 @@ final class LinuxPTYTests: XCTestCase {
         output("\nsplit-only")
         XCTAssertFalse((split.value as? String ?? "").contains("unique-file"))
         XCTAssertTrue(find("linux-keyboard").isHittable)
+        verifyLongPressSelectionCopy(split)
         find("terminal-stop").tap()
         find("terminal-close").tap()
     }

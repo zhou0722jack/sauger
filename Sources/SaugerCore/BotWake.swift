@@ -188,6 +188,14 @@ struct BotWake: Sendable {
                 guard event.botID == botID, event.status == .pending, event.dueAt <= now,
                       id == nil || event.id == id, attempt == nil || event.attempt == attempt,
                       event.matches(project:project,endpoint:endpoint) else { continue }
+                if event.kind == BotItemHandoff.kind {
+                    guard let card = try BotItemHandoff.card(for:event,store:store) else {
+                        state.events[i].status = .cancelled
+                        state.events[i].finished = now
+                        continue
+                    }
+                    guard try BotItemHandoff.ready(card,store:store) else { continue }
+                }
                 if let best = next, event.dueAt >= state.events[best].dueAt { continue }
                 next = i
             }

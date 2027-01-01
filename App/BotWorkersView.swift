@@ -234,6 +234,7 @@ struct WorkerConversation: View {
 
     var body: some View {
         List {
+            BotDeliveryBacklinks(session:session,source:.worker(record.botID,record.id))
             Section {
                 LabeledContent("项目",value:record.project)
                 LabeledContent("模型",value:record.model)

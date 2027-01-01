@@ -7,7 +7,7 @@ import Darwin
 /// The initial image is durable before any tools run. On completion only changed
 /// files remain, with both versions so undo can detect subsequent user edits.
 struct TurnSnapshot: Sendable {
-    struct Change: Codable, Sendable {
+    struct Change: Codable, Sendable, Equatable {
         let path: String
         let before: Data?
         let after: Data?
@@ -23,6 +23,10 @@ struct TurnSnapshot: Sendable {
     private let file: URL
     private static let fm = FileManager.default
     private static let lock = NSLock()
+    // Accessed only under lock. A whole-tree diff cannot assign edits to a
+    // particular conversation if two captures run against the same root.
+    private static var capturing = [String:String]()
+    private static var overlapping = Set<String>()
     private static let mib = 1 << 20
 
     private struct Image: Codable, Equatable {
@@ -36,6 +40,10 @@ struct TurnSnapshot: Sendable {
         let project: String
         let original: [String: Image]?
         let changes: [Change]?
+        var overlapped: Bool? = nil
+        // nil means this predates durable ownership checks. It remains
+        // readable for diff display, but is not evidence for a file restore.
+        var ownershipIntact: Bool? = nil
 
         func save(to url: URL) throws {
             let encoder = PropertyListEncoder()
@@ -105,6 +113,9 @@ struct TurnSnapshot: Sendable {
     private static func prune(in folder: URL) throws {
         var total = 0, counts = [String: Int]()
         for url in try archives(in: folder) {
+            // A concurrent capture still needs its before image to account
+            // for the paths it touched, even when the byte budget is tight.
+            if capturing.keys.contains(where:{ url.lastPathComponent.hasSuffix("-" + $0 + ".snapshot") }) { continue }
             let key = String(url.lastPathComponent.prefix { $0 != "-" })
             let info = try fm.attributesOfItem(atPath: url.path)
             guard info[.type] as? FileAttributeType == .typeRegular,
@@ -115,6 +126,25 @@ struct TurnSnapshot: Sendable {
                 total += bytes.intValue
                 counts[key, default: 0] += 1
             }
+        }
+    }
+
+    /// Before publishing a new diff, permanently revoke older peer snapshots
+    /// that it intersects. The decision lives with the snapshot being guarded,
+    /// even if the newer conversation is pruned, cleared or undone later.
+    /// This also avoids relying on wall-clock order after a clock adjustment.
+    private static func invalidatePeers(of file: URL, project: String, edits: [Change],
+                                        overlapped: Bool) throws {
+        let key = file.lastPathComponent.prefix { $0 != "-" } + "-"
+        let paths = Set(edits.map { $0.path.lowercased() })
+        for url in try archives(in:file.deletingLastPathComponent()) {
+            guard url != file, overlapped || !url.lastPathComponent.hasPrefix(key) else { continue }
+            var peer = try Record.load(url)
+            guard peer.project == project, peer.ownershipIntact == true,
+                  let changes = peer.changes, changes.contains(where:{ paths.contains($0.path.lowercased()) })
+            else { continue }
+            peer.ownershipIntact = false
+            try peer.save(to:url)
         }
     }
 
@@ -136,13 +166,30 @@ struct TurnSnapshot: Sendable {
         guard try projectID(root) == project else { throw Failure("项目目录已被替换") }
         try prune(in: folder)
         try Record(id: id, created: created, project: project, original: original, changes: nil).save(to: file)
+        for (other, key) in capturing where key == project {
+            overlapping.formUnion([other,id])
+        }
+        capturing[id] = project
         return Self(id: id, created: created, changes: [], root: root, mode: mode, file: file)
+    }
+
+    /// A save inside the capture window could otherwise look like a model
+    /// edit. Serialize it with capture and restore, and mark the range unsafe.
+    static func editorSave(root: URL, write: () throws -> Void) rethrows {
+        lock.lock()
+        defer { lock.unlock() }
+        if let project = try? projectID(root) {
+            for (id,key) in capturing where key == project { overlapping.insert(id) }
+        }
+        try write()
     }
 
     @discardableResult
     func finish() throws -> [Change] {
         Self.lock.lock()
         defer { Self.lock.unlock() }
+        Self.capturing[id] = nil
+        let overlapped = Self.overlapping.remove(id) != nil
         let record = try Record.load(file)
         guard record.id == id, let before = record.original, try Self.projectID(root) == record.project
         else { throw Failure("项目已更换或快照已完成") }
@@ -157,7 +204,9 @@ struct TurnSnapshot: Sendable {
         if edits.isEmpty {
             try Self.fm.removeItem(at: file)
         } else {
-            try Record(id: id, created: created, project: record.project, original: nil, changes: edits).save(to: file)
+            try Self.invalidatePeers(of:file,project:record.project,edits:edits,overlapped:overlapped)
+            try Record(id: id, created: created, project: record.project, original: nil, changes: edits,
+                       overlapped:overlapped,ownershipIntact:!overlapped).save(to: file)
             try Self.prune(in: file.deletingLastPathComponent())
         }
         return edits
@@ -202,7 +251,57 @@ struct TurnSnapshot: Sendable {
     func discard() throws {
         Self.lock.lock()
         defer { Self.lock.unlock() }
+        Self.capturing[id] = nil
+        Self.overlapping.remove(id)
         try Self.fm.removeItem(at: file)
+    }
+
+    /// Read an exact chronological suffix. The same lock fences new captures
+    /// between the final validation and the completion of a file rewind.
+    static func withRange<T>(root: URL, conversation: String, ids: [String], directory: URL?,
+                             consume: Bool, _ work: (TurnSnapshot) throws -> T) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        let key = try prefix(conversation), project = try projectID(root)
+        guard !ids.isEmpty, ids.count <= 3, Set(ids).count == ids.count,
+              !capturing.values.contains(project) else { throw Failure("快照不足或项目仍有任务正在执行。") }
+        let all = try archives(in:storage(directory))
+        let files = all.filter { $0.lastPathComponent.hasPrefix(key) }.prefix(ids.count).reversed()
+        guard files.count == ids.count, let latest = files.last else { throw Failure("部分快照已过期。") }
+        var merged = [String:Change]()
+        var start: Date?
+        for (url,id) in zip(files,ids) {
+            let record = try Record.load(url)
+            guard record.project == project, record.id == id, let changes = record.changes,
+                  record.overlapped == false, record.ownershipIntact == true else {
+                throw Failure("快照缺失、已变化或无法排除编辑器及其他会话的改动。")
+            }
+            if start == nil { start = record.created }
+            for change in changes {
+                if let prior = merged[change.path] {
+                    guard prior.after == change.before, prior.afterMode == change.beforeMode else {
+                        throw Failure("轮次之间文件被其他操作改动 · " + change.path)
+                    }
+                    merged[change.path] = Change(path:change.path,before:prior.before,after:change.after,
+                                                beforeMode:prior.beforeMode,afterMode:change.afterMode)
+                } else { merged[change.path] = change }
+            }
+        }
+        guard let start, let last = ids.last else { throw Failure("缺少快照。") }
+        let paths = Set(merged.keys.map { $0.lowercased() })
+        for url in all where !url.lastPathComponent.hasPrefix(key) {
+            let record = try Record.load(url)
+            guard record.project == project, record.created >= start else { continue }
+            guard let changes = record.changes else { throw Failure("项目中有未完成的快照。") }
+            if let path = changes.first(where:{ paths.contains($0.path.lowercased()) })?.path {
+                throw Failure("另一会话也修改过此文件 · " + path)
+            }
+        }
+        let edits = merged.values.filter { $0.before != $0.after || $0.beforeMode != $0.afterMode }
+            .sorted { $0.path < $1.path }
+        let result = try work(Self(id:last,created:start,changes:edits,root:root,mode:.project,file:latest))
+        if consume { for file in files { try? fm.removeItem(at:file) } }
+        return result
     }
 
     static func clear(conversation: String, directory: URL? = nil) throws {

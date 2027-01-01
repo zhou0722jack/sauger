@@ -357,7 +357,6 @@ struct WorkspaceLayout: View {
                         if let simulator = app.splitSimulator {
                             simulator.detail = .operations
                         } else if app.openSplitSimulator() {
-                            app.splitSimulator?.rerunPreview()
                             withAnimation(.easeInOut(duration:0.18)) {
                                 tray = false
                                 tool = nil

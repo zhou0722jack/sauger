@@ -20,6 +20,7 @@ final class WebPreviewTests: XCTestCase {
         let terminal = app.buttons["project-terminal"]
         XCTAssertTrue(terminal.wait(for:\.isEnabled,toEqual:true,timeout:15))
         terminal.tap()
+        if app.buttons["linux-park"].waitForExistence(timeout: 8) { app.buttons["linux-park"].tap() }
         let input = app.textFields["terminal-input"]
         XCTAssertTrue(input.waitForExistence(timeout:10))
         input.tap()

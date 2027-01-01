@@ -11,8 +11,8 @@ final class MergeTests: XCTestCase {
         _ = try RepositoryReport.action(root, "commit", text, author: author)
     }
 
-    private func remoteTip(_ root: URL, _ branch: String) throws {
-        let refs = root.appendingPathComponent(".git/refs")
+    private func remoteTip(in git: URL, from branch: String) throws {
+        let refs = git.appendingPathComponent("refs")
         let origin = refs.appendingPathComponent("remotes/origin")
         try FileManager.default.createDirectory(at: origin, withIntermediateDirectories: true)
         try FileManager.default.copyItem(at: refs.appendingPathComponent("heads/" + branch),
@@ -25,9 +25,10 @@ final class MergeTests: XCTestCase {
         defer { try? fm.removeItem(at: dir) }
         let repo = try await ProjectStore(documents: dir).create("first").url
         try commit(repo, "README.md", "remote")
-        try remoteTip(repo, "main")
-        try fm.removeItem(at: repo.appendingPathComponent(".git/refs/heads/main"))
-        try fm.removeItem(at: repo.appendingPathComponent(".git/index"))
+        let git = try XCTUnwrap(ProjectLayout.descriptor(for: repo).gitDirURL)
+        try remoteTip(in: git, from: "main")
+        try fm.removeItem(at: git.appendingPathComponent("refs/heads/main"))
+        try fm.removeItem(at: git.appendingPathComponent("index"))
         let readme = repo.appendingPathComponent("README.md")
         try "keep".write(to: readme, atomically: true, encoding: .utf8)
         XCTAssertThrowsError(try GitOperations.run(repo, "ff-only", "origin/main"))
@@ -48,7 +49,8 @@ final class MergeTests: XCTestCase {
         _ = try GitOperations.run(repo, "create", "side")
         _ = try GitOperations.run(repo, "switch", "side")
         try commit(repo, "incoming", "from-side")
-        try remoteTip(repo, "side")
+        let git = try XCTUnwrap(ProjectLayout.descriptor(for: repo).gitDirURL)
+        try remoteTip(in: git, from: "side")
         _ = try GitOperations.run(repo, "switch", "main")
         try commit(repo, "local", "from-main")
         XCTAssertThrowsError(try GitOperations.run(repo, "ff-only", "origin/main"))

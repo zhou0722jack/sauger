@@ -1,6 +1,7 @@
 import SwiftUI
 
 enum ChatPaletteAction: String, CaseIterable, Identifiable {
+    case searchHistory
     case newChat
     case terminal
     case simulator
@@ -10,6 +11,7 @@ enum ChatPaletteAction: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
+        case .searchHistory: return "搜索聊天历史"
         case .newChat: return "打开新对话"
         case .terminal: return "打开终端"
         case .simulator: return "模拟器"
@@ -19,6 +21,7 @@ enum ChatPaletteAction: String, CaseIterable, Identifiable {
 
     var symbol: String {
         switch self {
+        case .searchHistory: return "magnifyingglass"
         case .newChat: return "plus.message.fill"
         case .terminal: return "terminal.fill"
         case .simulator: return "apps.iphone"
@@ -28,6 +31,7 @@ enum ChatPaletteAction: String, CaseIterable, Identifiable {
 
     var tint: Color {
         switch self {
+        case .searchHistory: return mint
         case .newChat: return Color(red: 0.16, green: 0.50, blue: 0.96)
         case .terminal: return Color(red: 0.11, green: 0.66, blue: 0.42)
         case .simulator: return Color(red: 0.44, green: 0.34, blue: 0.90)
@@ -37,6 +41,7 @@ enum ChatPaletteAction: String, CaseIterable, Identifiable {
 
     var rowID: String {
         switch self {
+        case .searchHistory: return "palette-search-history"
         case .newChat: return "palette-new-chat"
         case .terminal: return "palette-terminal"
         case .simulator: return "palette-simulator"
@@ -46,6 +51,7 @@ enum ChatPaletteAction: String, CaseIterable, Identifiable {
 
     var shortcutID: String {
         switch self {
+        case .searchHistory: return "palette-shortcut-search-history"
         case .newChat: return "palette-shortcut-new-chat"
         case .terminal: return "palette-shortcut-terminal"
         case .simulator: return "palette-shortcut-simulator"
@@ -55,6 +61,7 @@ enum ChatPaletteAction: String, CaseIterable, Identifiable {
 
     var keywords: [String] {
         switch self {
+        case .searchHistory: return ["搜索", "查找", "历史", "聊天记录", "消息", "引用", "search", "find", "history"]
         case .newChat: return ["新对话", "对话", "聊天", "分屏", "chat", "new", "split"]
         case .terminal: return ["终端", "命令行", "控制台", "shell", "console", "terminal", "cli"]
         case .simulator: return ["模拟器", "预览", "运行", "应用", "swiftui", "uikit", "simulator", "preview", "ios", "ipad", "ipa"]
@@ -74,6 +81,7 @@ struct ChatActionPalette: View {
     static let background = Color.white
     private static let separator = Color.black.opacity(0.08)
 
+    var canSearchHistory: Bool = true
     let canNewChat: Bool
     let canOpenTerminal: Bool
     let canOpenSimulator: Bool
@@ -159,7 +167,7 @@ struct ChatActionPalette: View {
     }
 
     private var shortcutRow: some View {
-        HStack(spacing: 8) {
+        HStack(spacing: 4) {
             ForEach(ChatPaletteAction.allCases) { action in
                 let enabled = isEnabled(action)
                 Button {
@@ -240,6 +248,7 @@ struct ChatActionPalette: View {
 
     private func isEnabled(_ action: ChatPaletteAction) -> Bool {
         switch action {
+        case .searchHistory: return canSearchHistory
         case .newChat: return canNewChat
         case .terminal: return canOpenTerminal
         case .simulator: return canOpenSimulator

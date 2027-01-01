@@ -141,18 +141,32 @@ struct ContextBar: View {
     @EnvironmentObject private var app: Session
     @State private var details = false
     var body: some View {
+        let snapshot = app.currentContextUsageSnapshot()
+        let ringColor: Color = snapshot.level == .critical ? .red : snapshot.level == .approachingLimit ? .orange : .mint
         HStack(spacing:12) {
             Button { details = true } label: {
                 HStack(spacing:8) {
-                    let fraction = min(1,Double(app.estimatedTokens)/Double(app.options.limit))
-                    ZStack {
-                        Circle().stroke(.secondary.opacity(0.3),lineWidth:3)
-                        Circle().trim(from:0,to:fraction)
-                            .stroke(fraction >= Double(app.options.threshold)/100 ? Color.orange : Color.mint,style:StrokeStyle(lineWidth:3,lineCap:.round))
-                            .rotationEffect(.degrees(-90))
-                    }.frame(width:16,height:16)
-                    Text(app.compacting || app.contextNote.hasPrefix("正在压缩") ? "正在压缩…" : "上下文 ≈ \(Int(fraction*100))%")
-                        .monospacedDigit()
+                    if let fraction = snapshot.usedFraction {
+                        ZStack {
+                            Circle().stroke(.secondary.opacity(0.3),lineWidth:3)
+                            Circle().trim(from:0,to:fraction)
+                                .stroke(ringColor,style:StrokeStyle(lineWidth:3,lineCap:.round))
+                                .rotationEffect(.degrees(-90))
+                        }.frame(width:16,height:16)
+                    } else {
+                        Circle()
+                            .strokeBorder(style: StrokeStyle(lineWidth: 2, dash: [2.5, 2.5]))
+                            .foregroundStyle(.secondary.opacity(0.5))
+                            .frame(width:16,height:16)
+                    }
+                    if snapshot.isCompacting {
+                        Text("正在压缩…").monospacedDigit()
+                    } else if let usedPct = snapshot.usedPercent, let remPct = snapshot.remainingPercent {
+                        Text(snapshot.isEstimated ? "上下文估算 · 已用 \(usedPct)% · 剩余 \(remPct)%" : "上下文 · 已用 \(usedPct)% · 剩余 \(remPct)%")
+                            .monospacedDigit()
+                    } else {
+                        Text("上下文用量未知")
+                    }
                     Image(systemName:"chevron.up").font(.caption2)
                 }
             }.accessibilityIdentifier("context-details")
@@ -173,37 +187,65 @@ struct ContextBar: View {
     }
 }
 
-private struct ContextDetails: View {
+struct ContextDetails: View {
     @EnvironmentObject private var app: Session
     @Environment(\.dismiss) private var dismiss
     @State private var triggeringCompact = false
     var body: some View {
+        let snapshot = app.currentContextUsageSnapshot()
         NavigationStack {
             List {
                 Section {
-                    LabeledContent("当前预估",value:"≈ " + app.estimatedTokens.formatted())
-                    LabeledContent("本地上限",value:app.options.limit.formatted())
-                    ProgressView(value:min(1,Double(app.estimatedTokens)/Double(app.options.limit)))
+                    if let used = snapshot.usedTokens, let limit = snapshot.limitTokens,
+                       let usedPct = snapshot.usedPercent, let remPct = snapshot.remainingPercent,
+                       let remaining = snapshot.remainingTokens, let fraction = snapshot.usedFraction {
+                        LabeledContent(snapshot.isEstimated ? "当前已用（估算）" : "当前已用",
+                                       value: (snapshot.isEstimated ? "约 " : "") + used.formatted() + " (\(usedPct)%)")
+                        LabeledContent(snapshot.isEstimated ? "预计剩余（估算）" : "剩余空间",
+                                       value: (snapshot.isEstimated ? "约 " : "") + remaining.formatted() + " (\(remPct)%)")
+                        LabeledContent(snapshot.limitSourceDescription, value: limit.formatted())
+                        ProgressView(value: fraction)
+                            .tint(snapshot.level == .critical ? .red : snapshot.level == .approachingLimit ? .orange : mint)
+                        if let hint = snapshot.approachingLimitHint {
+                            Text(hint).font(.caption).foregroundStyle(snapshot.level == .critical ? Color.red : Color.orange)
+                        }
+                    } else {
+                        LabeledContent("当前用量", value: "未知")
+                        if let limit = snapshot.limitTokens {
+                            LabeledContent(snapshot.limitSourceDescription, value: limit.formatted())
+                        } else {
+                            LabeledContent("上下文上限", value: "未知")
+                        }
+                    }
                     LabeledContent("自动压缩",value:app.options.autoCompact ? "\(app.options.threshold)%" : "已关闭")
                 } header: { Text("上下文 · tokens") }
-                footer: { Text("按当前会话和工具定义估算，不含未发送的草稿。图片和模型分词方式可能影响精度。") }
-                if let usage = app.lastUsage {
-                    Section("上次请求 · 服务端返回") {
+                footer: { Text("估算值按当前会话和工具定义计算，不含未发送草稿，仅作参考；未知状态不虚报用量。图片和模型分词方式可能影响精度。") }
+                Section("上次请求 · 服务端返回") {
+                    if let usage = app.lastUsage {
                         LabeledContent("输入",value:usage.input.formatted())
                         LabeledContent("输出",value:usage.output.formatted())
                         if let reasoning = usage.reasoning {
                             LabeledContent("其中的推理用量",value:reasoning.formatted())
                         }
+                    } else {
+                        Text("服务端未返回本次会话用量，不以本地估算值替代。")
+                            .font(.footnote)
+                            .foregroundStyle(muted)
                     }
                 }
                 Section {
-                    if app.compacting { ProgressView("正在生成摘要…") }
-                    else if !app.contextNote.isEmpty { Text(app.contextNote).font(.footnote) }
+                    if snapshot.isCompacting {
+                        ProgressView(snapshot.compaction.timelineText)
+                    } else if snapshot.compaction.phase != .idle {
+                        Text(snapshot.compaction.timelineText).font(.footnote)
+                    } else if !app.contextNote.isEmpty {
+                        Text(app.contextNote).font(.footnote)
+                    }
                     if app.compacting {
                         Button("取消压缩",role:.destructive) { app.stop() }
                     } else {
                         Button("立即压缩",systemImage:"arrow.down.right.and.arrow.up.left") { triggerCompact() }
-                            .disabled(!app.canCompact || app.busy || app.compacting || triggeringCompact)
+                            .disabled(!snapshot.canCompact || app.busy || app.compacting || triggeringCompact)
                             .accessibilityIdentifier("manual-compact")
                     }
                     Button("调整上下文设置") { dismiss(); app.tab = 3 }.disabled(app.busy)
@@ -229,6 +271,6 @@ private struct ContextDetails: View {
     private func triggerCompact() {
         guard !triggeringCompact, app.canCompact, !app.busy, !app.compacting else { return }
         triggeringCompact = true
-        app.compress()
+        app.triggerSlashCompact()
     }
 }

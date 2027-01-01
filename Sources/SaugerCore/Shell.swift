@@ -123,6 +123,13 @@ actor Shell {
 
     static var linuxAvailable: Bool { LinuxTerminal.available }
 
+    nonisolated func supportsProjectLinux(in workspace: Workspace) -> Bool {
+        enabled && Self.linuxAvailable && workspaceMode == .project && workspace.mode == .project &&
+        project?.standardizedFileURL.resolvingSymlinksInPath().path == workspace.root.path &&
+        !restrictedLinuxAvailable && !workspace.root.pathComponents.contains("BotWorkspaces") &&
+        !workspace.root.pathComponents.contains("SaugerWorkerCopies-v1")
+    }
+
     static func linuxServiceURLs(root: URL) async -> [URL] {
         await LinuxTerminal.shared.services(root: root)
     }
@@ -190,8 +197,15 @@ actor Shell {
                 throw Failure("授权目录已变化，无法启动 Linux")
             }
             let generation = linuxGeneration
-            let id = try await LinuxTerminal.shared.start(root: workspace.root, cwd: cwd,
-                script: script, owner: linuxOwner, user: userTerminal)
+            let id: Int
+            do {
+                id = try await LinuxTerminal.shared.start(root: workspace.root, cwd: cwd,
+                    script: script, owner: linuxOwner, user: userTerminal)
+            } catch is CancellationError { throw CancellationError() }
+            catch {
+                let fallback = userTerminal ? "已返回轻量终端，输入 help 查看命令" : "可用 lite <轻量命令>，例如 lite help"
+                throw Failure("Linux 启动失败：\(error.localizedDescription)。\(fallback)")
+            }
             guard generation == linuxGeneration else {
                 await stopLinux(id)
                 throw CancellationError()

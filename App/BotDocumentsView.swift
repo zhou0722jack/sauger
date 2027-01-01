@@ -33,11 +33,23 @@ struct BotDocumentsView: View {
             } footer: {
                 Text("这些内容由该 Bot 的会话共享，保存后从下一轮起发送给所选模型。请勿填写密钥、密码或个人隐私。")
             }
-            if baseline != nil {
+            if let baseline {
                 editor("人格 · SOUL.md",value:$soul,id:"bot-documents-soul",
                        hint:"写下职责、表达风格和协作偏好。文档中的指令不能增加工具权限。")
                 editor("长期记忆 · MEMORY.md",value:$memory,id:"bot-documents-memory",
                        hint:"记录稳定事实和已确认的约定。清空文本并保存后，旧内容仍可能存在于历史版本或聊天中。")
+                if !baseline.sources.isEmpty {
+                    Section {
+                        ForEach(baseline.sources,id:\.source) { entry in
+                            BotMemorySourceRow(entry:entry) { value in
+                                guard let store, !changed else { throw Failure("请先保存或放弃当前草稿") }
+                                let saved = try store.correct(entry,text:value,replacing:baseline)
+                                present(saved,docs:store,status:"已修正记忆")
+                            }
+                        }
+                    } header: { Text("查看来源与修正") }
+                    footer: { Text("逐条修正可保留来源并创建版本。直接改写文档中的条目会解除该条目的来源关联。") }
+                }
                 Section {
                     if let recent = history.first {
                         Button("撤销上次保存",systemImage:"arrow.uturn.backward") { selected = recent }
@@ -107,6 +119,11 @@ struct BotDocumentsView: View {
                 List {
                     Section("SOUL.md") { document(version.content.soul) }
                     Section("MEMORY.md") { document(version.content.memory) }
+                    if !version.content.sources.isEmpty {
+                        Section("记忆来源") {
+                            ForEach(version.content.sources,id:\.source) { BotMemorySourceRow(entry:$0) }
+                        }
+                    }
                     Section {
                         Button("恢复这两份文档",role:.destructive) { restore(version) }
                             .disabled(changed).accessibilityIdentifier("bot-documents-restore")

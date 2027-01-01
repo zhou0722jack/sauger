@@ -15,7 +15,7 @@ struct Console: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing:8) {
+            VStack(spacing: controller.activeLinux ? 0 : 8) {
                 if let pty = controller.pty {
                     LinuxTerminalView(terminal: pty, focusRequest: controller.focusRequestID)
                 } else {
@@ -24,9 +24,10 @@ struct Console: View {
                 if controller.linuxEnabled { LinuxTerminalBar(controller: controller) }
                 if !controller.activeLinux { lightweightControls }
             }
-            .background(ink)
+            .background(LinuxTerminalTheme.defaultLight.backgroundColor, ignoresSafeAreaEdges: .all)
             .navigationTitle(ProjectLayout.projectID(for: folder))
             .navigationBarTitleDisplayMode(.inline)
+            .toolbarBackground(LinuxTerminalTheme.defaultLight.backgroundColor, for: .navigationBar)
             .toolbar {
                 ToolbarItem(placement:.cancellationAction) { Button("完成") { dismiss() }.accessibilityIdentifier("terminal-close") }
                 ToolbarItem(placement:.primaryAction) {
@@ -37,7 +38,10 @@ struct Console: View {
                     } else { Button("清屏") { controller.clearTranscript() } }
                 }
             }
-        }.onDisappear { controller.shutdown() }
+        }
+        .preferredColorScheme(LinuxTerminalTheme.defaultLight.preferredColorScheme)
+        .onAppear { controller.openDefaultSession() }
+        .onDisappear { controller.shutdown() }
     }
 
     private var transcript: some View {

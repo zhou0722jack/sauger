@@ -21,6 +21,7 @@ final class ZRuntimeTests: XCTestCase {
         // Allow the new project to replace any previous selection.
         XCTAssertTrue(app.buttons.matching(NSPredicate(format:"label CONTAINS 'LocalTools'")).firstMatch.waitForExistence(timeout:10))
         element("project-terminal").tap()
+        if app.buttons["linux-park"].waitForExistence(timeout: 8) { app.buttons["linux-park"].tap() }
         let input = element("terminal-input")
         input.tap()
         input.typeText("echo 'setTimeout(()=>console.log(process.version, 42),20)' > app.cjs")

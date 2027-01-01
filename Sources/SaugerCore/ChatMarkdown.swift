@@ -33,8 +33,13 @@ enum ChatMarkdown {
                         if candidate.hasPrefix(fence) && candidate.allSatisfy({ $0 == char }) { break }
                         i += 1
                     }
-                    result.append(.code(language.map(String.init) ?? "",lines[start..<i].joined(separator:"\n")))
-                    if i < lines.count { i += 1 }
+                    let closed = i < lines.count
+                    let tag = language.map(String.init) ?? ""
+                    // A partial streamed diagram can already be valid data.
+                    // Keep its body as plain code until the matching fence arrives.
+                    let plain = !closed && ChatVisual.format(tag) != nil
+                    result.append(.code(plain ? "" : tag, lines[start..<i].joined(separator:"\n")))
+                    if closed { i += 1 }
                     continue
                 }
             }
@@ -118,7 +123,7 @@ enum ChatMarkdown {
 
     // Keep code literal, including inside a link label. Images are alt text only.
     private static let token = try! NSRegularExpression(
-        pattern:#"\\([\\`*_\[\]])|`([^`\n]+)`|(!?)\[([^\[\]\n]+)\]\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)|\*\*([^*\n]+)\*\*|__([^_\n]+)__"#)
+        pattern:#"\\([\\`*_\[\]])|`([^`\n]+)`|(!?)\[((?:\\[\[\]]|[^\[\]\n])+)\]\(([^()\n]*(?:\([^()\n]*\)[^()\n]*)*)\)|\*\*([^*\n]+)\*\*|__([^_\n]+)__"#)
 
     static func inline(_ source:String) -> [Run] {
         var runs = [Run]()
@@ -152,6 +157,7 @@ enum ChatMarkdown {
 
     enum Destination: Equatable {
         case project(String)
+        case shareFile(FileShareLink.Target)
         case web(URL)
         case blocked
     }
@@ -160,7 +166,11 @@ enum ChatMarkdown {
         guard !raw.isEmpty, raw.utf8.count <= 4096, !raw.contains("\\"),
               raw.rangeOfCharacter(from:.controlCharacters) == nil else { return .blocked }
         if let url = URL(string:raw), let scheme = url.scheme {
-            guard ["https","http"].contains(scheme.lowercased()), url.host?.isEmpty == false,
+            let lower = scheme.lowercased()
+            if lower == FileShareLink.scheme {
+                return FileShareLink.parseURL(raw).map(Destination.shareFile) ?? .blocked
+            }
+            guard ["https","http"].contains(lower), url.host?.isEmpty == false,
                   url.user == nil, url.password == nil else { return .blocked }
             return .web(url)
         }

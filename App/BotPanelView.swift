@@ -140,7 +140,7 @@ struct BotPanelView: View {
            schedules.contains(where: { $0.id == id && $0.enabled }) {
             return true
         }
-        return schedules.contains(where: { $0.title.contains("巡视") && $0.enabled })
+        return schedules.contains(where: { $0.automation?.action == .patrol && $0.enabled })
     }
 
     var body: some View {
@@ -654,7 +654,10 @@ struct BotPanelView: View {
                         VStack(spacing: 0) {
                             ForEach(Array(schedules.enumerated()), id: \.element.id) { idx, entry in
                                 HStack(spacing: 10) {
-                                    Button { scheduleDraft = entry } label: {
+                                    Button {
+                                        if entry.automation?.single == true { issue = "请在 Bot 聊天中修改一次性提醒或事件条件" }
+                                        else { scheduleDraft = entry }
+                                    } label: {
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(verbatim: entry.title)
                                                 .font(.subheadline.weight(.medium))
@@ -681,6 +684,7 @@ struct BotPanelView: View {
                                         }
                                     ))
                                     .labelsHidden()
+                                    .disabled(entry.automation?.fired == true)
                                     .tint(Color(white: 0.1))
                                 }
                                 .padding(.horizontal, 14)
@@ -705,7 +709,7 @@ struct BotPanelView: View {
                                 Text("记忆维护有新建议")
                                     .font(.subheadline.weight(.medium))
                                     .foregroundStyle(Color.primary)
-                                Text("可合并 \(proposal.additions) 条已完成事项，点此审阅后保存。")
+                                Text("建议新增 \(proposal.additions) 条记忆，移除 \(proposal.duplicates) 条重复记录。点此审阅。")
                                     .font(.caption)
                                     .foregroundStyle(muted)
                             }
@@ -1348,7 +1352,11 @@ struct BotPanelView: View {
             issue = resolution.issueMessage ?? "请先在设置中保存 HTTPS 模型接口并确保该 Bot 工作空间可用"
             return
         }
-        scheduleDraft = BotSchedule(botID: bot.id, project: scopeID, endpoint: endpoint.absoluteString)
+        do {
+            var item = BotSchedule(botID:bot.id,project:scopeID,endpoint:endpoint.absoluteString)
+            item.automation = BotAutomation(origin:try session.automationOrigin(bot),key:item.id,action:.task)
+            scheduleDraft = item
+        } catch { issue = error.localizedDescription }
     }
 
     private func switchToChat(_ chatID: String?) {
@@ -1581,7 +1589,6 @@ private struct BotPanelItemQuickSheet: View {
     @ObservedObject var session: Session
     let onOpenChat: () -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var comment = ""
     @State private var issue = ""
 
     var body: some View {
@@ -1596,7 +1603,7 @@ private struct BotPanelItemQuickSheet: View {
                         get: { item.status },
                         set: { next in
                             do {
-                                item = try BotItems.setStatus(item.id, status: next, revision: item.revision)
+                                item = try BotItems.setStatus(item.id, status: next, revision: item.revision, workspace: session.deliveryWorkspace(item))
                                 session.refreshBots()
                             } catch { issue = error.localizedDescription }
                         }
@@ -1621,16 +1628,8 @@ private struct BotPanelItemQuickSheet: View {
                         .disabled(session.busy)
                     }
                 }
-                Section("添加评论") {
-                    TextField("输入评论", text: $comment, axis: .vertical).lineLimit(2...5)
-                    Button("保存评论") {
-                        do {
-                            item = try BotItems.comment(item, text: comment)
-                            comment = ""
-                        } catch { issue = error.localizedDescription }
-                    }
-                    .disabled(comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
+                NavigationLink("验收、决策与完整时间线") { BotItemDetail(session:session,item:item) }
+                BotItemComment(item:$item,issue:$issue)
                 if !issue.isEmpty {
                     SettingsNotice(tone: .warning, text: issue)
                 }

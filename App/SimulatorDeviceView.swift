@@ -72,13 +72,15 @@ private struct SimulatorArtwork: View {
     }
 }
 
-struct SimulatorDeviceView<Content: View>: View {
+struct SimulatorDeviceView<Content: View, Controls: View>: View {
     let device: SimulatorDevice
     let native: Bool
     @ViewBuilder var content: () -> Content
+    @ViewBuilder var controls: (Double) -> Controls
 
     var body: some View {
         GeometryReader { proxy in
+            let layout = SimulatorLayout(device: device, size: proxy.size, bottomInset: proxy.safeAreaInsets.bottom)
             ZStack {
                 SimulatorArtwork(drawing: device.housing, origin: CGPoint(x: device.x, y: device.y))
                     .shadow(color: Color(rgb: "152943").opacity(0.17), radius: 14, y: 13)
@@ -89,17 +91,28 @@ struct SimulatorDeviceView<Content: View>: View {
                         .frame(width: native ? device.width : device.width - 2*device.side,
                                height: native ? device.height : device.height - device.top - device.bottom)
                         .clipped()
+                        .contentShape(Rectangle())
                         .padding(.top, native ? 0 : device.top)
                         .padding(.bottom, native ? 0 : device.bottom)
                     SimulatorArtwork(drawing: device.status)
                 }
                 .frame(width: device.width, height: device.height)
                 .clipShape(RoundedRectangle(cornerRadius: device.corner, style: .circular))
+                .contentShape(RoundedRectangle(cornerRadius: device.corner, style: .circular))
                 .accessibilityIdentifier(device.pad ? "simulator-device-ipad" : "simulator-device-iphone")
             }
             .frame(width: device.canvasWidth, height: device.canvasHeight)
-            .scaleEffect(device.scale(in: proxy.size))
-            .position(x: proxy.size.width/2, y: proxy.size.height/2)
+            .scaleEffect(layout.scale)
+            .position(x: layout.canvas.midX, y: layout.canvas.midY)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: layout.spacing) { controls(layout.diameter) }
+                    .frame(minWidth: proxy.size.width)
+            }
+            .scrollDisabled(layout.row.width <= proxy.size.width)
+            .scrollClipDisabled()
+            .frame(width: proxy.size.width, height: layout.diameter)
+            .position(x: layout.row.midX, y: layout.row.midY)
         }
         .background(Color(rgb: "F3F5F8"))
     }

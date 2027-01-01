@@ -11,6 +11,7 @@ struct LocalInstallPackage: Sendable {
     static func verified(_ record: LocalRunRecord, in workspace: Workspace) async throws -> Self {
         guard record.mode == .signedExport, record.ok, record.signed, record.signingVerified,
               record.cdHashSHA256?.count == 64 else { throw Failure("安装需要本项目独立验签通过的签名导出。") }
+        try SimulatorTargets.checkBundle(record.bundleID)
         let original = try LocalRunSessionRegistry.shared.record(runID: record.id, workspaceRoot: workspace.root)
         guard original == record, original.stage == .completed, record.artifactSHA256?.count == 64 else {
             throw Failure("导出记录已变更，请重新签名导出。")

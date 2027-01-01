@@ -45,6 +45,80 @@ final class IPAContainerTests: XCTestCase {
         return url
     }
 
+    @MainActor func testSimulatorPinsExactProjectExportAndImportedVersion() async throws {
+        let base = try tempRoot()
+        let root = base.appendingPathComponent("Project")
+        let folder = "NativeBuild-\(UUID().uuidString)"
+        let output = root.appendingPathComponent(folder)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let ws = try Workspace(root)
+        let store = IPAContainerStore(base: base.appendingPathComponent("storage"))
+        let id = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: id))
+        defer { defaults.removePersistentDomain(forName: id) }
+        let targets = SimulatorTargets(root: root, fingerprint: id, defaults: defaults)
+        let url = try fixture(output)
+        let digest = NativeZip.digest(try Data(contentsOf: url))
+        let historic = try await store.importPickedFile(url, in: ws)
+        let registry = LocalRunSessionRegistry()
+        let run = registry.create(action: "export_unsigned_ipa", mode: .unsignedExport, stage: .completed,
+            workspaceRoot: ws.root, projectName: "Demo", targetPath: ".", bundleID: historic.bundleID)
+        _ = registry.update(runID: run.id, workspaceRoot: ws.root) {
+            $0.ok = true
+            $0.artifactPath = folder + "/" + url.lastPathComponent
+            $0.artifactSHA256 = digest
+        }
+        XCTAssertTrue(try targets.tests().isEmpty)
+        let turn = UUID()
+        var command = ["action":"ipa_test_upsert", "run_id":run.id, "name":"Demo", "bundle_id":"wrong.app", "sha256":digest]
+        do {
+            _ = try await targets.perform(command, in: ws, turn: turn, grant: nil, store: store, registry: registry) { true }
+            XCTFail("wrong bundle")
+        } catch { XCTAssertTrue(try targets.tests().isEmpty) }
+        command["bundle_id"] = historic.bundleID
+        _ = try await targets.perform(command, in: ws, turn: turn, grant: nil, store: store, registry: registry) { true }
+        let item = try XCTUnwrap(try targets.tests().first)
+        XCTAssertNotEqual(item.ipaID, historic.id)
+        XCTAssertNil(item.exportID)
+        XCTAssertEqual(item.version, "1.0")
+        XCTAssertEqual(item.build, "2")
+        XCTAssertThrowsError(try item.resolve(in: [historic]))
+        let verified = try await store.verifiedTest(item, in: ws)
+        XCTAssertEqual(verified.sha256, digest)
+        let newer = try await store.importPickedFile(fixture(base, binary: image(signatureField: true)), in: ws)
+        XCTAssertNotEqual(newer.sha256, digest)
+        command["run_id"] = nil
+        command["ipa_id"] = newer.id.uuidString
+        let grant = IPAListGrant(turn: turn, digests: [newer.id:newer.sha256])
+        for (current, sha) in [(turn, digest), (UUID(), newer.sha256)] {
+            command["sha256"] = sha
+            do {
+                _ = try await targets.perform(command, in: ws, turn: current, grant: grant, store: store) { true }
+                XCTFail("incorrect digest or turn")
+            } catch { XCTAssertEqual(try targets.tests(), [item]) }
+        }
+        _ = try await targets.perform(command, in: ws, turn: turn, grant: grant, store: store) { true }
+        XCTAssertEqual(try targets.tests().map(\.ipaID), [newer.id])
+        let library = try XCTUnwrap(FileManager.default.contentsOfDirectory(at: base.appendingPathComponent("storage"),
+            includingPropertiesForKeys: nil).first { FileManager.default.fileExists(atPath: $0.appendingPathComponent(newer.id.uuidString).path) })
+        let file = library.appendingPathComponent(newer.id.uuidString).appendingPathComponent("record.json")
+        var metadata = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? Object)
+        metadata["build"] = "999"
+        try JSONSerialization.data(withJSONObject: metadata).write(to: file)
+        let forged = try JSONDecoder().decode(IPAContainer.self, from: Data(contentsOf: file))
+        let forgedTest = try SimulatorTargets.Test(name: "Fake", copy: forged, bundleID: forged.bundleID, sha256: forged.sha256)
+        do {
+            _ = try await store.verifiedTest(forgedTest, in: ws)
+            XCTFail("metadata was trusted over actual IPA")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("IPA 内容")) }
+        try await store.delete(newer.id, in: ws)
+        let copies = try await store.list(in: ws)
+        XCTAssertThrowsError(try targets.tests()[0].resolve(in: copies))
+        _ = try await targets.perform(["action":"ipa_test_remove", "name":"Demo"], in: ws, turn: turn, grant: nil) { true }
+        XCTAssertTrue(try targets.tests().isEmpty)
+        XCTAssertEqual(copies.count, 2)
+    }
+
     func testProjectAliasDigestAndReplacementGuards() async throws {
         let fm = FileManager.default
         let base = try tempRoot()

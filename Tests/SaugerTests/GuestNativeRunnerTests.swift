@@ -331,9 +331,11 @@ private final class MockGuestLaunchBackend: GuestLaunchBackend, @unchecked Senda
     var earlyExit = false
     var bootstrapOutput: String?
     var bootstrapCode: Int32?
-    var windowSequence = [GuestWindowState]()
     private(set) var launchedRequests: [GuestLaunchRequest] = []
-    private(set) var terminatedSessions: [String] = []
+    var beforeLaunchReturns: (@Sendable () async -> Void)?
+    var beforeTermination: (@Sendable (String) -> Void)?
+    private var terminated: [String] = []
+    var terminatedSessions: [String] { lock.withLock { terminated } }
     private(set) var foregroundEvents: [(String, Bool)] = []
     private var activeSessions: Set<String> = []
     private var exitHandler: (@Sendable (String, Int32, String) -> Void)?
@@ -374,6 +376,7 @@ private final class MockGuestLaunchBackend: GuestLaunchBackend, @unchecked Senda
             return (err, res)
         }
         if let err = outcome.0 { throw err }
+        await beforeLaunchReturns?()
         if let bootstrapOutput {
             try Data(bootstrapOutput.utf8).write(to: URL(fileURLWithPath: request.logFilePath))
             if let bootstrapCode {
@@ -403,14 +406,13 @@ private final class MockGuestLaunchBackend: GuestLaunchBackend, @unchecked Senda
     }
 
     func terminate(sessionID: String) {
+        beforeTermination?(sessionID)
         lock.lock()
-        terminatedSessions.append(sessionID)
+        terminated.append(sessionID)
         activeSessions.remove(sessionID)
         lock.unlock()
     }
 
-    var window: GuestWindowState = .interactive
-    @MainActor func windowState(sessionID: String) -> GuestWindowState { windowSequence.isEmpty ? window : windowSequence.removeFirst() }
     func isRunning(sessionID: String) -> Bool {
         lock.lock()
         defer { lock.unlock() }
@@ -423,6 +425,10 @@ private final class CollectedEvents: @unchecked Sendable {
     private var _stages: [GuestLaunchStage] = []
     private var _logs: [String] = []
     private var _exits: [(String, Int32, String)] = []
+    private var _attachments: [String] = []
+
+    func recordAttachment(_ state: String) { lock.withLock { _attachments.append(state) } }
+    var attachments: [String] { lock.withLock { _attachments } }
 
     func record(_ event: GuestRunnerEvent) {
         lock.lock()
@@ -500,10 +506,11 @@ final class GuestNativeRunnerTests: XCTestCase {
         XCTAssertTrue(interruption.contains("-2"))
         XCTAssertFalse(interruption.contains("签名"))
         XCTAssertFalse(interruption.contains("沙盒"))
-        let mounted = GuestLogTailer(fileURL: file)
-        mounted.didMount()
-        _ = mounted.readNewText(final: true)
-        XCTAssertNil(mounted.loadFailure)
+        let running = GuestLogTailer(fileURL: file)
+        running.didFinishStartup()
+        _ = running.readNewText(final: true)
+        XCTAssertNil(running.loadFailure)
+        XCTAssertEqual(running.abnormalExitFailure, .sandbox)
     }
 
     func testGuestSandboxTokensAreReadWriteAndJitlessMmapHasNoAnonymousFallback() throws {
@@ -620,7 +627,7 @@ final class GuestNativeRunnerTests: XCTestCase {
         let logURL = URL(fileURLWithPath: outcome.session.logFilePath)
         let handle = try FileHandle(forWritingTo: logURL)
         try handle.seekToEnd()
-        try handle.write(contentsOf: Data("Guest UI ready!\nAuthorization: Bearer topsecret999\n".utf8))
+        try handle.write(contentsOf: Data("Guest UI ready!\ndlopen(optional) failed: code signature invalid\nAuthorization: Bearer topsecret999\n".utf8))
         try handle.synchronize()
         try handle.close()
 
@@ -654,6 +661,7 @@ final class GuestNativeRunnerTests: XCTestCase {
         }
         XCTAssertTrue(sawExit)
         XCTAssertEqual(events.exits.first?.1, 42)
+        XCTAssertEqual(events.exits.first?.2, "simulated crash")
         let activeAfterExit = await runner.activeSession
         XCTAssertNil(activeAfterExit)
 
@@ -661,24 +669,33 @@ final class GuestNativeRunnerTests: XCTestCase {
         mockBackend.nextResult = GuestLaunchResult(
             ok: true, sessionID: "sess-loop-2", pid: 5151, sceneActivated: true, iosBranch: "ios27_plus", error: nil
         )
-        mockBackend.windowSequence = [.detached, .inactive, .blocked, .interactive]
-        let relaunch = try await runner.launchContainer(outcome.container, in: workspace, now: now)
-        for state in [GuestWindowState.detached, .inactive, .blocked, .interactive] {
-            XCTAssertTrue(events.joinedLogs.contains(state.rawValue))
+        // No UI observer acknowledges embedding. A live session must outlast the old 8 s timeout.
+        let observer = NotificationCenter.default.addObserver(forName: .guestSceneAttachment, object: nil, queue: nil) { note in
+            guard (note.object as? GuestActiveSession)?.sessionID == "sess-loop-2",
+                  let state = note.userInfo?["state"] as? String else { return }
+            events.recordAttachment(state)
         }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let relaunch = try await runner.launchContainer(outcome.container, in: workspace, now: now)
         XCTAssertEqual(relaunch.session.pid, 5151)
         XCTAssertNil(relaunch.prepared.patchReport, "Expected prepared container with matching Team ID to be reused")
+        await runner.setForeground(false)
+        try await Task.sleep(for: .milliseconds(8250))
+        await runner.setForeground(true)
+        let stillActive = await runner.activeSession
+        XCTAssertEqual(stillActive, relaunch.session)
+        XCTAssertEqual(events.stages.last, .running)
+        XCTAssertEqual(events.attachments, ["attach"])
+        XCTAssertEqual(mockBackend.foregroundEvents.suffix(2).map { $0.0 }, ["sess-loop-2", "sess-loop-2"])
+        XCTAssertEqual(mockBackend.foregroundEvents.suffix(2).map { $0.1 }, [false, true])
+        XCTAssertFalse(mockBackend.terminatedSessions.contains("sess-loop-2"))
+        XCTAssertFalse(events.joinedLogs.contains("[窗口]"))
+        XCTAssertFalse(events.joinedLogs.contains("场景触控路径受阻"))
         await runner.stopActiveSession()
+        XCTAssertEqual(events.attachments, ["attach", "stopped"])
         XCTAssertTrue(mockBackend.terminatedSessions.contains("sess-loop-2"))
         let stageAfterStop = await runner.stage
         XCTAssertEqual(stageAfterStop, .idle)
-        mockBackend.window = .blocked
-        do {
-            _ = try await runner.launchContainer(outcome.container, in: workspace, now: now)
-            XCTFail("live PID and active presenter without hit testing cannot launch")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains(GuestWindowState.blocked.rawValue))
-        }
         mockBackend.earlyExit = true
         do {
             _ = try await runner.launchContainer(outcome.container, in: workspace, now: now)
@@ -696,7 +713,6 @@ final class GuestNativeRunnerTests: XCTestCase {
         let second = try await store.importPickedFile(try workspace.url(try XCTUnwrap(outcome.artifactPath)), in: workspace)
         XCTAssertNotEqual(outcome.container.id, second.id)
         mockBackend.earlyExit = false
-        mockBackend.window = .interactive
         mockBackend.bootstrapOutput = "[SaugerLiveProcess] dlopen(/private/var/mobile/App/Secret UUID/DemoApp) failed: file system sandbox blocked mmap()"
         for (index, selected) in [outcome.container,second].enumerated() {
             mockBackend.bootstrapCode = index == 0 ? -2 : nil
@@ -731,6 +747,112 @@ final class GuestNativeRunnerTests: XCTestCase {
     }
 
     // MARK: 2. Prerequisite & Failure Blocking (Never Falsely Report launched_native_binary = true)
+
+    private func makeDelayedLaunch(now: Date, events: CollectedEvents) throws
+        -> (Workspace, MockGuestLaunchBackend, LocalAppRuntimeService) {
+        let dir = try makeTempDir("delayed-loader")
+        let project = dir.appendingPathComponent("Project", isDirectory: true)
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        let workspace = try Workspace(project)
+        let registry = LocalRunSessionRegistry()
+        let backend = MockGuestLaunchBackend(probeReport: RunnerTestFixture.makeReadyProbe(hostTeamID: "TEAM_DELAY"))
+        let service = LocalAppRuntimeService(
+            certificateManager: try makeCertManager(teamID: "TEAM_DELAY", keyTag: "delayed", now: now),
+            profileStore: ProvisioningProfileStore(directory: dir.appendingPathComponent("profiles")),
+            projectSigningStore: ProjectSigningStore(directory: dir.appendingPathComponent("signing")),
+            runRegistry: registry,
+            sdkManager: NativeSDKManager(documentsDirectory: dir.appendingPathComponent("docs")),
+            nativeExecutor: { _, ws in
+                events.recordAttachment("compile")
+                let path = "NativeBuild-\(UUID().uuidString)/Delayed.ipa"
+                let sha = try RunnerTestFixture.makeUnsignedIPA(at: ws.url(path), appName: "Delayed")
+                return "exit_code=0\nartifact=\(path) bytes=8192 SHA256=\(sha)"
+            },
+            guestLaunchBackend: backend,
+            containerStore: IPAContainerStore(base: dir.appendingPathComponent("Containers"))
+        )
+        return (workspace, backend, service)
+    }
+
+    func testStopWaitsForLateGuestLaunchAndJoinsRepeatedRequests() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let (workspace, backend, service) = try makeDelayedLaunch(now: now, events: CollectedEvents())
+        let registry = service.runRegistry
+        let (suspended, signal) = AsyncStream.makeStream(of: CheckedContinuation<Void, Never>.self)
+        let (cancelled, cancellation) = AsyncStream.makeStream(of: Void.self)
+        backend.beforeLaunchReturns = {
+            // Model the native bridge, which can return a valid session after cancellation.
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { signal.yield($0) }
+            } onCancel: { cancellation.yield(()) }
+        }
+        let launch = Task {
+            defer { signal.finish(); cancellation.finish() }
+            return try await service.runLocalNativePipeline(
+                workspace: workspace, path: ".", compileStage: "live_process", sdk: "iphoneos", now: now
+            )
+        }
+        var bridge = suspended.makeAsyncIterator()
+        guard let resume = await bridge.next() else { return XCTFail("Bridge was never reached") }
+        let id = try XCTUnwrap(registry.latestRecord(workspaceRoot: workspace.root)?.id)
+        let stop = Task { try await registry.stopAndWait(runID: id, workspaceRoot: workspace.root) }
+        var requested = cancelled.makeAsyncIterator()
+        _ = await requested.next()
+        XCTAssertTrue(try registry.stop(runID: id, workspaceRoot: workspace.root).stage.isActive)
+        XCTAssertTrue(try registry.record(runID: id, workspaceRoot: workspace.root).stage.isActive)
+        XCTAssertTrue(backend.terminatedSessions.isEmpty)
+        resume.resume()
+        let stopped = try await stop.value
+        XCTAssertEqual(stopped.stage, .stopped)
+        XCTAssertEqual(backend.terminatedSessions, ["sess-mock-1"])
+        let outcome = try await launch.value
+        XCTAssertEqual(outcome.stage, .stopped)
+        XCTAssertFalse(outcome.launched)
+        XCTAssertEqual(outcome.logs.components(separatedBy: "[已停止]").count, 2)
+    }
+
+    func testDelayedLoaderFailureAfterAttachmentIsDiagnosedOnBackendExit() async throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let events = CollectedEvents()
+        let (workspace, backend, service) = try makeDelayedLaunch(now: now, events: events)
+        let registry = service.runRegistry
+        let observer = NotificationCenter.default.addObserver(forName: .guestSceneAttachment, object: nil, queue: nil) { note in
+            guard note.userInfo?["root"] as? String == workspace.root.path,
+                  let state = note.userInfo?["state"] as? String else { return }
+            events.recordAttachment(state)
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        let run = try await service.runLocalNativePipeline(
+            workspace: workspace, path: ".", compileStage: "live_process", sdk: "iphoneos",
+            onLaunchCreated: { _ in events.recordAttachment("registered") }, now: now
+        )
+        XCTAssertTrue(run.launched, run.error ?? "")
+        XCTAssertEqual(events.attachments, ["registered", "compile", "attach"])
+        let request = try XCTUnwrap(backend.launchedRequests.first)
+        let file = URL(fileURLWithPath: request.logFilePath)
+        let denial = "[SaugerLiveProcess] dlopen(/private/var/mobile/Secret UUID/App) failed: file system sandbox blocked mmap()\n"
+        try Data(denial.utf8).write(to: file)
+        func status() throws -> LocalRunRecord { try registry.record(runID: run.id, workspaceRoot: workspace.root) }
+        for _ in 0..<80 {
+            if try status().logs.contains("dlopen(") { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(try status().logs.contains("dlopen("))
+        XCTAssertTrue(try status().launched, "Output alone must not stop the session")
+        XCTAssertTrue(backend.terminatedSessions.isEmpty)
+        backend.simulateExit(sessionID: try XCTUnwrap(run.guestSessionID), code: -2, reason: "扩展中断")
+        for _ in 0..<80 {
+            if events.attachments.last == "exited" { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        let exited = try status()
+        XCTAssertEqual(events.attachments.last, "exited")
+        XCTAssertEqual(exited.stage, .failed)
+        XCTAssertFalse(exited.launchedNativeBinary)
+        XCTAssertTrue(exited.error?.contains("扩展加载拒绝") == true, exited.error ?? "")
+        XCTAssertTrue(exited.error?.contains("-2") == true)
+        XCTAssertFalse(exited.logs.contains("Secret UUID"))
+    }
 
     func testPrerequisiteFailuresBlockBeforeCompilingAndNeverClaimLaunched() async throws {
         let now = Date(timeIntervalSince1970: 1_800_000_000)
@@ -1020,6 +1142,11 @@ final class GuestNativeRunnerTests: XCTestCase {
             XCTFail("Expected cross-workspace run_stop rejection")
         } catch {}
 
+        mockBackend.beforeTermination = { sid in
+            XCTAssertEqual(sid, "sess-ws-only")
+            let current = try? registry.record(runID: runID, workspaceRoot: workspace.root)
+            XCTAssertEqual(current?.launched, true, "A stop cannot be published before termination")
+        }
         let stopJSON = try await AppRuntimeTool.run(
             ["action": "run_stop", "run_id": runID],
             workspace: workspace,
@@ -1031,7 +1158,8 @@ final class GuestNativeRunnerTests: XCTestCase {
         let stopObj = try object(stopJSON)
         XCTAssertEqual(stopObj["stage"] as? String, "stopped")
         XCTAssertEqual(stopObj["launched_native_binary"] as? Bool, false)
-        XCTAssertTrue(mockBackend.terminatedSessions.contains("sess-ws-only"))
+        XCTAssertEqual(mockBackend.terminatedSessions, ["sess-ws-only"])
+        mockBackend.beforeTermination = nil
 
         // Auto must use the enabled container too, never the disabled-build link fallback.
         let autoJSON = try await AppRuntimeTool.run(
@@ -1045,8 +1173,13 @@ final class GuestNativeRunnerTests: XCTestCase {
         XCTAssertEqual(auto["scene_activated"] as? Bool, true)
         XCTAssertEqual(auto["installed"] as? Bool, false)
         XCTAssertEqual(mockBackend.launchedRequests.count, 2)
+        // The mock reuses the backend ID. Retrying the old run must leave its successor live.
+        try await registry.stopAndWait(runID: runID, workspaceRoot: workspace.root)
+        XCTAssertTrue(mockBackend.isRunning(sessionID: "sess-ws-only"))
+        XCTAssertEqual(mockBackend.terminatedSessions, ["sess-ws-only"])
         _ = try await AppRuntimeTool.run(
             ["action": "run_stop", "run_id": try XCTUnwrap(auto["run_id"] as? String)],
             workspace: workspace, shellEnabled: true, approve: { _, _ in }, deps: deps, now: now)
+        XCTAssertEqual(mockBackend.terminatedSessions, ["sess-ws-only", "sess-ws-only"])
     }
 }

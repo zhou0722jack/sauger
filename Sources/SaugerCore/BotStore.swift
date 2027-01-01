@@ -74,6 +74,8 @@ final class BotStore: @unchecked Sendable {
             try BotWake(store:self).remove(botID:id)
             try BotMailbox.erase(botID:id,store:self)
             try BotConnectors.clear(botID:id,store:self)
+            try remove("local-builds-" + id)
+            try remove("patrol-" + id)
             for prefix in ["upkeep.","github-monitor.","workers-","schedules-","policy-","policy-v2-","prefs-","binding-","legacy-migrated-"] {
                 try remove(prefix + id)
             }

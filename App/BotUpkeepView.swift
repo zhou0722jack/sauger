@@ -37,6 +37,10 @@ struct BotUpkeepView: View {
             }
             if let data = overview {
                 schedule(data)
+                Section {
+                    NavigationLink("查看来源、修正与恢复历史") { BotDocumentsView(bot:bot) }
+                        .accessibilityIdentifier("bot-upkeep-documents")
+                }
                 if let proposal = data.proposal { review(proposal) }
                 if data.canUndo {
                     Section {
@@ -54,7 +58,13 @@ struct BotUpkeepView: View {
                 Button("收起键盘") { editing = false }
             }
         }
-        .onAppear { reload() }
+        .onAppear { act { try read(preserveDraft:true) } }
+        .onChange(of:bot.id) { _,_ in
+            overview = nil
+            confirmation = nil
+            draft = ""
+            reload()
+        }
         .alert(item:$confirmation) { action in
             Alert(title:Text(action.rawValue + "？"), message:Text(action.detail),
                   primaryButton:.default(Text("确认")) { perform(action) },
@@ -74,6 +84,18 @@ struct BotUpkeepView: View {
                     Text(choice.title).tag(choice)
                 }
             }.disabled(session.busy).accessibilityIdentifier("bot-upkeep-frequency")
+            if data.frequency != .off {
+                Toggle("自动保存明确要求记住的答复",isOn:Binding(get:{ data.automatic },set:{ enabled in
+                    act {
+                        try upkeep.setAutomatic(enabled,botID:bot.id)
+                        try read(preserveDraft:true)
+                    }
+                })).disabled(session.busy).accessibilityIdentifier("bot-upkeep-automatic")
+                if data.automatic {
+                    Text("开启后，定期检查只追加新答复中以“记住偏好：”“记住项目约定：”或“记住任务结论：”开头的单行内容。下轮会话可发送给所选模型。立即检查仍需审阅。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+            }
             if let checked = data.checked {
                 LabeledContent("上次检查",value:checked.formatted(date:.abbreviated,time:.shortened))
             }
@@ -92,13 +114,18 @@ struct BotUpkeepView: View {
         } header: {
             Text(bot.name)
         } footer: {
-            Text("启用后按本机时间凌晨 3 点检查，应用回到前台时最多补查一次。仅在本机去重并分类已完成任务的标题。每次最多取 8 条，不调用模型。只有你确认后才会更新长期记忆。")
+            Text("在任务决策中自由答复，例如“偏好：回复用中文”“项目约定：使用四格缩进”“任务结论：导出采用 UTF-8”。结论等任务完成后收录。定期检查按本机时间凌晨 3 点运行，回到前台时最多补查一次。每次最多 8 条，全程本机整理。")
         }
     }
 
     private func review(_ proposal: BotUpkeep.Proposal) -> some View {
         Section {
-            Text("建议移除 \(proposal.duplicates) 条重复记录，加入 \(proposal.additions) 个任务标题。")
+            Text("建议移除 \(proposal.duplicates) 条重复记录，加入 \(proposal.additions) 条记忆。")
+            if !proposal.sources.isEmpty {
+                DisclosureGroup("查看建议来源") {
+                    ForEach(proposal.sources,id:\.source) { BotMemorySourceRow(entry:$0) }
+                }
+            }
             if proposal.skipped > 0 {
                 Text("有 \(proposal.skipped) 条因空间不足或 Markdown 代码块未闭合而跳过。").foregroundStyle(.orange)
             }
@@ -119,7 +146,7 @@ struct BotUpkeepView: View {
         } header: {
             Text("审阅完整记忆")
         } footer: {
-            Text("自动过滤可能遗漏敏感内容。请删除密钥、私人信息及不可信指令后再保存。可以在「人格与记忆」查看历史版本。")
+            Text("待办标题仅供审阅。请删除无长期价值、敏感或不可信的内容。直接改写条目后将视为手写内容，要保留来源可先保存再逐条修正。")
         }
     }
 

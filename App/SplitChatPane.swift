@@ -106,7 +106,7 @@ struct SplitChatPane: View {
                     }
                     .font(.system(size: 14.5))
                     HStack(spacing: 4) {
-                        Text("分屏")
+                        Text(session.outbox?.sideQuestion == true ? "只读旁支" : "分屏")
                             .fontWeight(.medium)
                             .foregroundStyle(mint)
                         Text("·")
@@ -132,14 +132,18 @@ struct SplitChatPane: View {
                     }
                     .accessibilityLabel("停止分屏任务")
                     .accessibilityIdentifier("stop-split-chat")
+                } else {
+                    SplitChatSearchButton(history: session.chatHistory, disabled: session.currentID == nil) {
+                        session.toggleChatSearch()
+                    }
                 }
                 Button(action: close) {
-                    Image(systemName: "xmark")
+                    Image(systemName: session.outbox?.sideQuestion == true ? "arrow.uturn.left" : "xmark")
                         .font(.system(size: 15, weight: .semibold))
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
-                .accessibilityLabel("关闭分屏会话")
+                .accessibilityLabel(session.outbox?.sideQuestion == true ? "返回主聊天" : "关闭分屏会话")
                 .accessibilityIdentifier("close-split-chat")
             }
         }
@@ -151,6 +155,9 @@ struct SplitChatPane: View {
 
     private var menuButton: some View {
         Menu {
+            Button("搜索聊天历史", systemImage: "magnifyingglass") { session.openChatSearch() }
+                .disabled(session.currentID == nil)
+                .accessibilityIdentifier("split-chat-menu-search")
             Button("会话设置", systemImage: "slider.horizontal.3") { session.showControls = true }
                 .accessibilityIdentifier("split-chat-controls")
             Button("协作与变更", systemImage: "sidebar.right") { inspector = true }
@@ -174,5 +181,27 @@ struct SplitChatPane: View {
         }
         .accessibilityLabel("分屏会话操作")
         .accessibilityIdentifier("split-chat-actions")
+    }
+}
+
+private struct SplitChatSearchButton: View {
+    @ObservedObject var history: ChatHistoryController
+    let disabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 14.5, weight: .semibold))
+                .foregroundStyle(history.isSearchPresented ? mint : Color.primary)
+                .frame(minWidth: 34, minHeight: 34)
+                .background(history.isSearchPresented ? Color(white: 0.915) : .clear, in: RoundedRectangle(cornerRadius: 10))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .disabled(disabled)
+        .opacity(disabled ? 0.35 : 1)
+        .accessibilityLabel(history.isSearchPresented ? "关闭分屏历史搜索" : "搜索分屏聊天历史")
+        .accessibilityIdentifier("split-chat-search")
     }
 }

@@ -34,6 +34,7 @@ final class SplitTerminalController: ObservableObject, Identifiable {
     private var task: Task<Void, Never>?
     private var stopTask: Task<Void, Never>?
     private var closed = false
+    private var opened = false
 
     var isRunning: Bool {
         runningCommand || sessionID != nil || stopping
@@ -84,11 +85,21 @@ final class SplitTerminalController: ObservableObject, Identifiable {
                 self.transcript += "受限 Alpine 可用。linux uname -m 或 linux check 文件名。只读单文件，禁网，不保留环境。\n"
             }
         } else {
-            self.transcript = "Sauger · 本地终端 · \(scopeTitle)\n输入 help 查看命令。每条新命令从当前工作目录开始。\n"
+            self.transcript = "Sauger · 轻量终端 · \(scopeTitle)\n输入 help 查看命令。项目 Git 在这里执行。\n"
             if Shell.linuxAvailable {
-                self.transcript += "输入 linux 进入 Alpine，或用 linux 命令 单次运行。/workspace 实时读写当前项目，支持联网。软件包与本项目模型共用，请勿保存凭据。\n"
+                self.transcript += "可恢复已挂起的会话或新建 Linux。/workspace 实时读写当前项目，支持联网。软件包与本项目模型共用，请勿保存凭据。\n"
+            } else {
+                self.transcript += "Linux 不可用：此构建缺少 iSH 或 Alpine，已使用轻量终端。\n"
             }
         }
+    }
+
+    // A view may appear repeatedly while the same controller is alive. Keep
+    // the user's current PTY or explicit switch back to the lightweight shell.
+    func openDefaultSession() {
+        guard !opened, !closed else { return }
+        opened = true
+        if linuxEnabled { run(override: "linux", display: "启动 Alpine Linux…") }
     }
 
     func requestFocus() {
@@ -153,7 +164,7 @@ final class SplitTerminalController: ObservableObject, Identifiable {
             if singleCommand {
                 self.appendTranscript(terminal.screen.plainText + "\n")
             }
-            self.appendTranscript("[Linux #\(id) · \(status)]\n")
+            self.appendTranscript("[Linux #\(id) · \(status) · 已返回轻量终端]\n")
         }
         sessionID = id
         pty = terminal
@@ -344,7 +355,8 @@ struct SplitTerminalPane: View {
                 paneSize = next
             }
         }
-        .onAppear {
+        .onChange(of: controller.id, initial: true) { _, _ in
+            controller.openDefaultSession()
             scheduleInputFocus()
         }
         .onChange(of: controller.focusRequestID) { _, _ in
@@ -629,13 +641,14 @@ struct LinuxTerminalBar: View {
                         Button("交还模型") { returnID = id; confirmReturn = true }
                             .accessibilityIdentifier("linux-return")
                     } else {
-                        Button("挂起会话") {
+                        Button("切换轻量终端 · Git") {
                             Task {
                                 guard controller.sessionID == id, controller.pty?.model == false else { return }
                                 await controller.switchLinux(to: nil)
                             }
                         }
                             .accessibilityIdentifier("linux-park")
+                            .accessibilityHint("挂起当前 Linux 会话，可稍后恢复。在轻量终端执行项目 Git 命令。")
                     }
                 } else if !controller.isRunning {
                     Button("新建 Linux", systemImage: "plus") { controller.run(override: "linux") }

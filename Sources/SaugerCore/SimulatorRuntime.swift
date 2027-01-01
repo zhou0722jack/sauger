@@ -588,7 +588,8 @@ private enum SimProgramParser {
         var controllers = [String: SimUIKitControllerDecl]()
         var totalBytes = 0
 
-        for relPath in swiftFiles.prefix(8) {
+        let files = [entry.entryFile] + swiftFiles.filter { $0 != entry.entryFile }
+        for relPath in files.prefix(8) {
             try Task.checkCancellation()
             let content = try workspace.read(relPath)
             totalBytes += content.utf8.count
@@ -610,10 +611,11 @@ private enum SimProgramParser {
         let localized = loadLocalizedStrings(workspace: workspace, folder: entry.folderPath)
         let resourceImages = scanResourceImages(workspace: workspace, folder: entry.folderPath)
 
-        // Choose entry target cleanly based on selected entry kind and root type name.
+        // Never substitute an unrelated declaration for a removed or invalid named page.
+        let entryFile = (entry.entryFile as NSString).lastPathComponent
         if entry.kind == .uikitApp {
-            let target = entry.rootTypeName.flatMap { controllers[$0] } ?? controllers.values.first
-            guard let target else {
+            let target = entry.rootTypeName.flatMap { controllers[$0] }
+            guard let target, target.file == entryFile else {
                 diagnostics.append(SimulatorDiagnostic(
                     severity: .error,
                     file: (entry.entryFile as NSString).lastPathComponent,
@@ -645,8 +647,8 @@ private enum SimProgramParser {
             )
         }
 
-        let selectedApp = entry.rootTypeName.flatMap { name in apps.first { $0.name == name } } ?? apps.first
-        let selectedView = entry.rootTypeName.flatMap { views[$0] } ?? views["ContentView"] ?? views.values.first
+        let selectedApp = entry.kind == .swiftUIApp ? apps.first { $0.name == entry.rootTypeName && $0.file == entryFile } : nil
+        let selectedView = entry.kind == .swiftUIView ? views.values.first { $0.name == entry.rootTypeName && $0.file == entryFile } : nil
 
         if selectedApp == nil && selectedView == nil {
             diagnostics.append(SimulatorDiagnostic(

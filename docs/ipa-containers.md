@@ -1,6 +1,8 @@
 # 模拟器中的 IPA 副本
 
-在当前项目的聊天菜单选择「模拟器」。右侧只显示一台设备，打开时尝试运行当前入口支持的 SwiftUI 或 UIKit 交互预览。再次从聊天菜单选择「模拟器」会打开项目操作面板。这里可以选机型和入口、切换横竖屏、缩放、停止、重跑、查看日志、打开签名设置或关闭分屏。分屏尺寸变化和旋转保留会话。
+在当前项目的聊天菜单选择「模拟器」。单台设备默认按适配尺寸的 85% 显示，短窗口会为按钮保留空间。底部从左到右可切换 iPhone 与 iPad、旋转、选择交互预览页面、选择 IPA 测试包、安装已验签的 IPA。切换机型、旋转和调整分屏尺寸会保留会话。再次从聊天菜单选择「模拟器」可进入项目操作面板，调整缩放、查看日志、停止运行或关闭分屏。
+
+「交互预览」和「IPA 测试」分别按名称显示助手为当前项目登记的内容。打开模拟器不会自动运行扫描到的页面。请直接告诉助手要展示的页面或测试包。助手通过 app_runtime 的 preview_list、preview_upsert、preview_remove 和 ipa_test_list、ipa_test_upsert、ipa_test_remove 分别维护清单。同名更新会替换目标，移除清单项会保留源文件和 IPA 副本。选择时复核页面文件与类型，或校验 IPA 副本 ID、包标识、版本、构建号与完整 SHA-256。目标失效时请让助手更新清单。
 
 - 选择「编译并原生运行」会编译、链接、打包并尝试在 LiveProcess 中运行当前项目源码。需要可用的运行环境和签名身份。
 - 「签名与导出」提供[签名预检、导出和本机安装](local-install.md)，也可独立导出未签名包。
@@ -22,9 +24,9 @@
 
 Apple 的[运行时安全说明](https://support.apple.com/guide/security/security-of-runtime-process-sec15bfe098e/web)解释了沙盒和权限限制。[扩展数据共享说明](https://developer.apple.com/library/archive/documentation/General/Conceptual/ExtensibilityPG/ExtensionScenarios.html)介绍的共享容器用于授权数据访问，不授予执行导入代码的权限。遇到上述拒绝，请勿通过移动文件、反复重签或修改沙盒权限来尝试解决。
 
-- 要直接操作自己的计数器，在项目操作面板选中相应源码入口并运行交互预览。它支持部分 SwiftUI 和 UIKit 控件。机型或方向切换保留会话。`panel_status` 中 `mode=interactive_preview` 表示源码预览，`launched_native_binary` 为假。
+- 要直接操作自己的计数器，请让助手登记对应页面，再点「交互预览」按名称选择。它支持部分 SwiftUI 和 UIKit 控件。机型或方向切换保留会话。`panel_status` 中 `mode=interactive_preview` 表示源码预览，`launched_native_binary` 为假。
 - 要以原生 App 验证，在 Xcode 中使用适用于该设备的开发签名安装运行，或对自己的工程按[签名和安装流程](local-install.md)导出并验签，再通过受支持的安装渠道在设备上独立启动。最终安装结果由系统决定。
-- 用 `panel_status` 核对当前 `run_id`、`mode` 和 `ipa_id`。再用 `run_status`、`run_logs` 读取同一运行记录。宿主预检、原包复核、扩展启动、扩展加载、进程提前退出、场景激活、窗口未挂载、前台失活和触控受阻分别诊断。出现明确加载拒绝时优先保留该原因，附上已收到的退出码。没有加载诊断时不会从退出码推测拒绝原因。
+- 用 `panel_status` 核对当前 `run_id`、`mode` 和 `ipa_id`。再用 `run_status`、`run_logs` 读取同一运行记录。宿主预检、原包复核、扩展启动、扩展加载、进程提前退出、场景激活分别诊断。`panel_status` 的 `window_mounted` 返回 `null`，表示宿主不检测窗口挂载状态。出现明确加载拒绝时优先保留该原因，附上已收到的退出码。没有加载诊断时不会从退出码推测拒绝原因。
 - 复用运行缓存前会检查原包摘要、私有准备记录、签名证书指纹、Team ID 和独立验签结果。旧版缺少私有记录或缓存变化时会重新准备，并保留该副本的应用数据。可见记录和缓存状态都不保证已成功运行。运行失败时不会自动切换到其他同名 IPA 或以源码预览替代。
 
 ## 原生启动边界与上游对照
@@ -33,10 +35,12 @@ Apple 的[运行时安全说明](https://support.apple.com/guide/security/securi
 
 0.11.4 上述两个 Swift 文件标注 AGPL-3.0-or-later。核对主分支快照 `828af864` 时，[应用管理](https://github.com/emexlab/Nyxian/blob/828af864d553c8235ce00b79f447da2b61a918e2/Nyxian/UI/Settings/ApplicationManagement.swift)和[构建器](https://github.com/emexlab/Nyxian/blob/828af864d553c8235ce00b79f447da2b61a918e2/Nyxian/LindChain/IDEBuilder/NXBuilder.swift)均标注 [EPSL 1.2](https://github.com/emexlab/Nyxian/blob/828af864d553c8235ce00b79f447da2b61a918e2/LICENSES/EPSLv1.2.txt)，其再分发条款要求预先取得书面许可。这里仅参考用户流程，独立实现管理界面和存储，复用 Sauger 自有的 ZIP、Mach-O、构建记录与能力报告。未复制 Nyxian 管理或执行代码，未增加上游二进制依赖。
 
-Apple 的[代码签名要求](https://support.apple.com/guide/security/app-code-signing-process-sec7c917bf14/web)和[运行时安全模型](https://support.apple.com/guide/security/security-of-runtime-process-sec15bfe098e/web)分别约束可执行代码和进程权限。正常开发签名本身没有提供沙盒内安装、托管或启动独立 App 的接口。[MarketplaceKit 分发流程](https://developer.apple.com/support/alternative-app-marketplace-in-the-eu/)涉及专门授权、分发服务器和公证，也不适用于此离线场景。带 LiveProcess 的构建会尝试在扩展中运行。真机宿主和扩展要满足签名、团队与能力检查。首次运行从摘要复核后的快照解包，在独立运行目录转换 Mach-O、递归重签、独立验签及执行内核库验证。系统拒绝时请检查对应步骤。仅在扩展 PID 有效、原生场景激活、进程仍在运行且前台分屏窗口可命中交互视图时，工具才会报告原生运行中。此检查不能验证每个控件的实际业务行为。
+Apple 的[代码签名要求](https://support.apple.com/guide/security/app-code-signing-process-sec7c917bf14/web)和[运行时安全模型](https://support.apple.com/guide/security/security-of-runtime-process-sec15bfe098e/web)分别约束可执行代码和进程权限。正常开发签名本身没有提供沙盒内安装、托管或启动独立 App 的接口。[MarketplaceKit 分发流程](https://developer.apple.com/support/alternative-app-marketplace-in-the-eu/)涉及专门授权、分发服务器和公证，也不适用于此离线场景。带 LiveProcess 的构建会尝试在扩展中运行。真机宿主和扩展要满足签名、团队与能力检查。首次运行从摘要复核后的快照解包，在独立运行目录转换 Mach-O、递归重签、独立验签及执行内核库验证。系统拒绝时请检查对应步骤。宿主在扩展启动成功、会话和 PID 有效、原生场景已激活、进程存活且未收到加载失败信息时报告原生运行中。窗口是否可见、是否在前台及触控能否命中均不参与判定。实际交互需在设备上验证。
 
 iOS 的系统目录可能有不同拼写。打开项目产物时先解析工作区根目录并比较目录设备号和 inode，然后使用 openat 逐级拒绝项目中的符号链接。读取前后都核对普通文件、单链接、大小及文件身份，独占创建暂存文件，再复核 SHA-256。打开失败时仅显示来源、阶段和数字错误码。
 
 ## 本地回归
 
 运行 `swift test --filter IPAContainerTests`。可将 `SAUGER_CONTAINER_FIXTURE` 指向自己在隔离目录中制作的未签名 UIKit 样例 IPA，含主程序和 Info.plist 两项，应用标识为 `local.sauger.sample`，最低 iOS 17.0。此样例仅用于解析，不会运行。真机手动检查时，分别从文件选择器和项目产物导入，重新导出并核对摘要，在两个项目间切换，确认导入后没有自动启动，再点按删除单个副本，检查原文件与其他副本保持不变。
+
+在 iPad 上分别从「编译并原生运行」和 IPA 副本「运行」启动计数器。出现画面后连续点按至少 12 秒，检查跨过第 8 秒后计数仍变化。调整分屏大小、旋转屏幕，再切至后台并返回，确认同一会话仍可操作，日志没有窗口或触控失败提示。点「停止」确认画面退出，再重跑并让测试应用自行退出，核对退出码及运行状态。

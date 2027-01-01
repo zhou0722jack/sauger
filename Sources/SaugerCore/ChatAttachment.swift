@@ -1,13 +1,30 @@
 import Foundation
 
-/// Transient user-selected data. Only names are retained in chat checkpoints.
+/// Only names are retained in chat history. The local outbox holds unsent files.
 struct ChatAttachment: Identifiable, Sendable {
-    enum Kind: Sendable { case text, image, pdf }
+    /// Captured before opening the picker, including time spent downloading
+    /// iCloud files. A consumed draft in the same chat has a different UUID.
+    struct ImportTarget: Equatable, Sendable {
+        let scope: String
+        let conversation: String?
+        let draftID: UUID
+
+        func append(_ imported: [ChatAttachment], to existing: [ChatAttachment],
+                    current: ImportTarget) throws -> [ChatAttachment] {
+            guard conversation != nil, self == current else {
+                throw Failure("原草稿已发送或切换，未添加附件，请重新选择。")
+            }
+            let files = existing + imported
+            try ChatAttachment.validate(files)
+            return files
+        }
+    }
+    enum Kind: String, Sendable { case text, image, pdf }
 
     static let maxCount = 4
     static let maxSize = 4 * 1024 * 1024
     static let totalLimit = 8 * 1024 * 1024
-    let id = UUID()
+    let id: UUID
     let name: String
     let kind: Kind
     let data: Data
@@ -28,11 +45,12 @@ struct ChatAttachment: Identifiable, Sendable {
 
     // The iOS picker decodes and re-encodes selected images, and validates PDF
     // pages with Core Graphics before reaching this portable transport layer.
-    init(name: String, data: Data, kind: Kind, pages: Int = 0) throws {
+    init(name: String, data: Data, kind: Kind, pages: Int = 0, id: UUID = UUID()) throws {
         try Self.checkName(name)
         guard !data.isEmpty, data.count <= Self.maxSize else {
             throw Failure("附件不能为空，每个附件最多 4 MiB")
         }
+        self.id = id
         self.name = name
         self.data = data
         self.kind = kind
@@ -68,9 +86,10 @@ struct ChatAttachment: Identifiable, Sendable {
 
     /// Responses is stateless. Attach the original data again for each tool round
     /// without copying it into the journal, summary requests or worker prompts.
-    static func requestItems(_ input: [Object], prompt: String, files: [Self]) throws -> [Object] {
+    static func requestItems(_ input: [Object], prompt: String, files: [Self], at position: Int? = nil) throws -> [Object] {
         guard !files.isEmpty else { return input }
-        guard let index = input.lastIndex(where:{ $0["role"] as? String == "user" }),
+        guard let index = position ?? input.lastIndex(where:{ $0["role"] as? String == "user" }),
+              input.indices.contains(index), input[index]["role"] as? String == "user",
               input[index]["content"] as? String == display(prompt,files)
         else { throw Failure("当前消息已被压缩，请重新添加附件") }
         var items = input

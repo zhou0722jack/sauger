@@ -90,6 +90,9 @@ struct ChatHeader: View {
             .accessibilityLabel(app.workerChat == nil ? "协作与变更 · " + app.currentTitle : "返回来源聊天")
 
             HStack(spacing: 0) {
+                ChatHeaderSearchButton(history: app.chatHistory, disabled: app.currentID == nil) {
+                    app.toggleChatSearch()
+                }
                 actions
                 if app.currentBot != nil {
                     Button(action:toggleBotPanel) {
@@ -165,6 +168,7 @@ struct ChatHeader: View {
         .accessibilityLabel("会话操作").accessibilityIdentifier("chat-actions")
         .popover(isPresented:$showPalette,attachmentAnchor:.rect(.bounds),arrowEdge:.top) {
             ChatActionPalette(
+                canSearchHistory:app.currentID != nil,
                 canNewChat:canOpenSplitChat,
                 canOpenTerminal:canOpenTerminal,
                 canOpenSimulator:canOpenSimulator,
@@ -202,6 +206,9 @@ struct ChatHeader: View {
         pendingPalette = nil
         paletteTask = nil
         switch next.action {
+        case .searchHistory:
+            guard app.currentID != nil else { return }
+            app.openChatSearch()
         case .newChat:
             guard canOpenSplitChat else { return }
             app.openSplitChat()
@@ -235,6 +242,7 @@ struct Chat: View {
     var bottomPadding: CGFloat = 8
     @State private var showingReports = false
     @State private var paneWidth: CGFloat = 0
+    @State private var hasStagedQuotes = false
     @StateObject private var voice = DictationInput()
     @Environment(\.scenePhase) private var phase
     @FocusState private var typing: Bool
@@ -252,10 +260,20 @@ struct Chat: View {
             }
         }
         .onChange(of: app.workerChat?.route) { _,_ in voice.stop(); typing = false }
+        .onAppear {
+            hasStagedQuotes = app.chatHistory.hasStagedQuotes
+            app.syncChatHistoryContext()
+        }
+        .onReceive(app.chatHistory.$stagedQuotes) { quotes in
+            hasStagedQuotes = !quotes.isEmpty
+        }
+        .onReceive(app.chatHistory.$composerFocusNonce.dropFirst()) { _ in
+            typing = true
+        }
     }
 
     private func workerConversation(_ worker: ConversationSubagent) -> some View {
-        let workerSendDisabled = app.busy || worker.isRunning || app.workerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let workerSendDisabled = app.busy || worker.isRunning || (!hasStagedQuotes && app.workerDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Button {
@@ -269,31 +287,47 @@ struct Chat: View {
                 .accessibilityIdentifier("worker-back")
                 Spacer()
                 Text(verbatim: worker.model).foregroundStyle(muted).lineLimit(1)
-            }.font(.caption).padding(.horizontal, 16)
-            ConversationFeed()
-            HStack(alignment: .bottom, spacing: 6) {
-                TextField("随心输入", text: $app.workerDraft, axis: .vertical)
-                    .lineLimit(1...6).font(.system(size: 14.5)).focused($typing)
-                    .padding(.vertical, 9).accessibilityIdentifier("chat-input")
-                if app.sendingToWorker == worker.route {
-                    Button { app.stop() } label: {
-                        Image(systemName: "stop.circle.fill")
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .accessibilityLabel("停止")
-                } else {
-                    Button { app.sendToWorker() } label: {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .frame(width: 44, height: 44)
-                            .contentShape(Rectangle())
-                    }
-                    .disabled(workerSendDisabled)
-                    .opacity(workerSendDisabled ? 0.35 : 1)
-                    .accessibilityLabel("发送").accessibilityIdentifier("worker-send")
+                Button {
+                    app.toggleChatSearch()
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 14, weight: .semibold))
+                        .frame(width: 40, height: 40)
+                        .contentShape(Rectangle())
                 }
-            }.font(.title).buttonStyle(.plain)
-            .padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 4)
+                .buttonStyle(.plain)
+                .accessibilityLabel("搜索子代理聊天历史")
+                .accessibilityIdentifier("worker-chat-search")
+            }.font(.caption).padding(.horizontal, 16)
+            ChatHistorySearchBar(history: app.chatHistory, compact: compact)
+            ChatQuoteJumpBanner(history: app.chatHistory, compact: compact)
+            ConversationFeed()
+            VStack(alignment: .leading, spacing: 2) {
+                ChatQuoteComposerStrip(history: app.chatHistory, compact: compact)
+                HStack(alignment: .bottom, spacing: 6) {
+                    TextField("随心输入", text: $app.workerDraft, axis: .vertical)
+                        .lineLimit(1...6).font(.system(size: 14.5)).focused($typing)
+                        .padding(.vertical, 9).accessibilityIdentifier("chat-input")
+                    if app.sendingToWorker == worker.route {
+                        Button { app.stop() } label: {
+                            Image(systemName: "stop.circle.fill")
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("停止")
+                    } else {
+                        Button { app.sendToWorker() } label: {
+                            Image(systemName: "arrow.up.circle.fill")
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .disabled(workerSendDisabled)
+                        .opacity(workerSendDisabled ? 0.35 : 1)
+                        .accessibilityLabel("发送").accessibilityIdentifier("worker-send")
+                    }
+                }.font(.title).buttonStyle(.plain)
+                .padding(.leading, 14).padding(.trailing, 4).padding(.vertical, 4)
+            }
             .overlay(RoundedRectangle(cornerRadius: 24).stroke(Color.black.opacity(0.12)))
             .padding(.horizontal, 15).padding(.top, 9).padding(.bottom, bottomPadding)
         }
@@ -301,7 +335,11 @@ struct Chat: View {
 
     private var parentConversation: some View {
         VStack(spacing:0) {
-            if let recovery = app.recovery, !app.busy {
+            ChatHistorySearchBar(history: app.chatHistory, compact: compact)
+            ChatQuoteJumpBanner(history: app.chatHistory, compact: compact)
+            if let recovery = app.recovery, !app.busy, let box = app.outbox, box.active != nil {
+                ChatResumePanel(box:box,recovery:recovery).id(box.conversation)
+            } else if let recovery = app.recovery, !app.busy {
                 VStack(alignment:.leading,spacing:6) {
                     Text(recovery.reason.title + " · 已保存 \(recovery.checkpoints) 组工具结果").font(.subheadline.bold())
                     Text(recovery.prompt).font(.caption).lineLimit(2)
@@ -385,6 +423,31 @@ struct Chat: View {
                     }.padding(.horizontal)
                 }.frame(height:40)
             }
+            if let box = app.outbox {
+                ChatQueueStrip(box:box).id(box.conversation)
+                if box.goal != nil || box.plan != nil {
+                    ChatWorkflowStrip(box:box).id(box.conversation)
+                }
+            }
+            if let slashQuery = ChatSlashMenuQuery.parse(app.draft) {
+                ChatSlashMenuView(
+                    query: slashQuery.query,
+                    compact: compact,
+                    onSelectCommand: { command in
+                        typing = app.selectSlashMenuCommand(command)
+                    },
+                    onSelectSkill: { skill in
+                        if app.selectSlashMenuSkill(skill) {
+                            typing = true
+                        }
+                    }
+                )
+            }
+            if let notice = app.slashCommandNotice {
+                ChatSlashNoticeBanner(notice: notice, compact: compact) {
+                    app.slashCommandNotice = nil
+                }
+            }
             composer
         }
         .background {
@@ -407,6 +470,11 @@ struct Chat: View {
             if item != nil { app.showControls = false; showingReports = false; voice.stop() }
         }
         .onChange(of:voice.problem) { _,issue in if let issue { app.error = issue } }
+        .onChange(of:app.draft) { old,new in
+            if old != new && !new.isEmpty && app.slashCommandNotice != nil {
+                app.slashCommandNotice = nil
+            }
+        }
     }
 
     private var welcome: some View {
@@ -530,12 +598,47 @@ struct Chat: View {
     }
 
     private var composer: some View {
-        let empty = app.attachments.isEmpty && app.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+        let empty = app.selectedBuiltInSkills.isEmpty && app.selectedChatSkills.isEmpty && app.attachments.isEmpty && !hasStagedQuotes && app.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
         return VStack(alignment:.leading,spacing:2) {
+            if app.outbox?.sideQuestion == true {
+                Label("只读旁支 · 追问不会写回主聊天",systemImage:"text.bubble")
+                    .font(.caption).foregroundStyle(muted).padding(.horizontal,8)
+            }
+            ChatContextUsageStrip(compact: compact)
+            if !app.selectedBuiltInSkills.isEmpty || !app.selectedChatSkills.isEmpty {
+                ScrollView(.horizontal,showsIndicators:false) {
+                    HStack(spacing:6) {
+                        ForEach(app.selectedBuiltInSkills,id:\.self) { skillID in
+                            let skill = ChatSlashMenuCatalog.skill(forID: skillID)
+                            Button {
+                                app.removeSelectedBuiltInSkill(skillID)
+                            } label: {
+                                HStack(spacing:4) {
+                                    Image(systemName: skill?.symbol ?? "sparkles")
+                                        .font(.caption2)
+                                    Text(verbatim: (skill?.title ?? skillID) + " ×")
+                                }
+                                .font(.caption)
+                                .foregroundStyle(mint)
+                                .padding(.horizontal,8).padding(.vertical,4)
+                                .background(mint.opacity(0.10),in:Capsule())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("移除内置技能 \(skill?.title ?? skillID)")
+                            .accessibilityIdentifier("selected-builtin-skill-\(skillID)")
+                        }
+                        ForEach(app.selectedChatSkills,id:\.self) { skill in
+                            Button("$" + skill + " ×") { app.selectedChatSkills.removeAll { $0 == skill } }
+                                .font(.caption).buttonStyle(.bordered)
+                        }
+                    }
+                }.padding(.horizontal,8).padding(.top,2)
+            }
             if !app.attachments.isEmpty {
-                AttachedFiles(attachments:$app.attachments).disabled(app.busy)
+                AttachedFiles(attachments:$app.attachments).disabled(app.busy && app.outbox == nil)
                     .padding(.horizontal,7).padding(.top,5)
             }
+            ChatQuoteComposerStrip(history: app.chatHistory, compact: compact)
             TextField("随心输入",text:$app.draft,axis:.vertical)
                 .focused($typing).lineLimit(1...6).font(.system(size:14.5))
                 .autocorrectionDisabled().textInputAutocapitalization(.never)
@@ -550,6 +653,7 @@ struct Chat: View {
                     HStack(spacing:3) {
                         AttachmentPicker(attachments:$app.attachments,settings:{ app.showControls = true })
                             .id(app.currentID)
+                            .disabled(app.outbox?.sideQuestion == true)
                         Spacer(minLength:2)
                         voiceButton(compact:true)
                         sendButton(empty:empty,compact:true)
@@ -559,6 +663,7 @@ struct Chat: View {
                 HStack(spacing:3) {
                     AttachmentPicker(attachments:$app.attachments,settings:{ app.showControls = true })
                         .id(app.currentID)
+                        .disabled(app.outbox?.sideQuestion == true)
                     ComposerModels()
                         .frame(maxWidth:300,alignment:.leading)
                         .layoutPriority(-1)
@@ -597,22 +702,50 @@ struct Chat: View {
     }
 
     private func sendButton(empty: Bool, compact: Bool) -> some View {
-        Button {
-            voice.stop()
-            if app.busy { app.stop() }
-            else if app.currentBot == nil && app.folder == nil { app.tab = 1 }
-            else { typing = false; app.send() }
-        } label: {
-            Image(systemName:app.busy ? "stop.fill" : "arrow.up")
-                .font(.system(size:app.busy ? 12 : (compact ? 16 : 17),weight:.semibold))
-                .foregroundStyle(app.busy ? Color.black : empty ? muted : Color.white)
-                .frame(width:compact ? 32 : 34,height:compact ? 32 : 34)
-                .background(app.busy || empty ? surface : Color(white:0.09),in:Circle())
-                .frame(width:compact ? 42 : 44,height:44)
+        let ordinary = app.outbox != nil
+        let localCommand: Bool = {
+            if case .command = ChatSlashCommandParser.parseSubmission(app.draft) { return true }
+            return false
+        }()
+        let queued = ordinary && !localCommand && (app.busy || app.outbox?.active != nil || app.outbox?.waiting.isEmpty == false)
+        let stop = app.busy && !ordinary
+        return HStack(spacing:0) {
+            if ordinary && app.busy {
+                Button { voice.stop(); app.stop() } label: {
+                    Image(systemName:"stop.fill").font(.caption).frame(width:44,height:44)
+                }.accessibilityLabel("停止")
+                if app.acceptingSteering && !empty && !localCommand {
+                    Button {
+                        voice.stop(); typing = false
+                        app.submitComposerInput(delivery:.steer)
+                    } label: {
+                        Text("插话").font(.footnote.bold()).foregroundStyle(Color.accentColor)
+                            .frame(minWidth:40,minHeight:44)
+                    }.accessibilityIdentifier("chat-steer")
+                }
+            }
+            Button {
+                voice.stop()
+                if stop { app.stop() }
+                else if app.currentBot == nil && app.folder == nil { app.tab = 1 }
+                else { typing = false; app.send() }
+            } label: {
+                Group {
+                    if queued { Text("排队").font(.footnote.bold()) }
+                    else {
+                        Image(systemName:stop ? "stop.fill" : "arrow.up")
+                            .font(.system(size:stop ? 12 : (compact ? 16 : 17),weight:.semibold))
+                    }
+                }
+                .foregroundStyle(stop ? Color.black : empty ? muted : Color.white)
+                .frame(width:queued ? 46 : (compact ? 32 : 34),height:compact ? 32 : 34)
+                .background(stop || empty ? surface : Color(white:0.09),in:Capsule())
+                .frame(width:queued ? 50 : (compact ? 42 : 44),height:44)
                 .contentShape(Rectangle())
-        }.accessibilityLabel(app.busy ? "停止" : "发送")
-            .disabled(!app.busy && empty)
-            .keyboardShortcut(typing ? KeyboardShortcut(.return,modifiers:.command) : nil)
+            }.accessibilityLabel(stop ? "停止" : queued ? "加入队列" : "发送")
+                .disabled(!stop && empty)
+                .keyboardShortcut(typing && !stop ? KeyboardShortcut(.return,modifiers:.command) : nil)
+        }
     }
 }
 
@@ -658,6 +791,15 @@ private struct ConversationControls: View {
                     }
                 }
                 Section("会话操作") {
+                    if let bot = app.currentBot, let chat = app.currentID {
+                        BotDeliveryBacklinks(session:app,source:.chat(bot.id,chat))
+                    }
+                    Button("搜索当前聊天历史", systemImage: "magnifyingglass") {
+                        dismiss()
+                        app.openChatSearch()
+                    }
+                    .disabled(app.currentID == nil)
+                    .accessibilityIdentifier("controls-search-history")
                     Toggle("任务完成后自动复核（额外调用模型）",isOn:Binding(
                         get:{ app.autoReview },set:{ app.setAutoReview($0) }))
                         .disabled(app.busy || app.currentID == nil)
@@ -735,5 +877,28 @@ struct TeamMenu: View {
                 Image(systemName:"chevron.down").font(.caption2)
             }.foregroundStyle(app.workerCount == 0 ? muted : mint)
         }.disabled(app.busy)
+    }
+}
+
+private struct ChatHeaderSearchButton: View {
+    @ObservedObject var history: ChatHistoryController
+    let disabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(history.isSearchPresented ? mint : Color.primary)
+                .frame(minWidth: 35, minHeight: 35)
+                .background(history.isSearchPresented ? Color(white: 0.915) : .clear, in: RoundedRectangle(cornerRadius: 11))
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
+        }
+        .disabled(disabled)
+        .opacity(disabled ? 0.35 : 1)
+        .accessibilityLabel(history.isSearchPresented ? "关闭聊天历史搜索" : "搜索聊天历史")
+        .accessibilityIdentifier("chat-search-toggle")
+        .keyboardShortcut("f", modifiers: .command)
     }
 }

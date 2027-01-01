@@ -9,7 +9,7 @@ struct SimulatorDevice: Equatable, Sendable {
     let corner: Double
     let zoom: Double
 
-    init(pad: Bool, landscape: Bool, custom: SimulatorCustomDevicePreset? = nil, zoom: Int = 100) {
+    init(pad: Bool, landscape: Bool, custom: SimulatorCustomDevicePreset? = nil, zoom: Int = 85) {
         self.pad = custom?.isPadFamily ?? pad
         let a = custom?.widthPt ?? (pad ? 834 : 402)
         let b = custom?.heightPt ?? (pad ? 1194 : 874)
@@ -29,6 +29,27 @@ struct SimulatorDevice: Equatable, Sendable {
     var canvasHeight: Double { height + 2*y }
     func scale(in size: CGSize) -> Double {
         max(0, min(size.width / canvasWidth, size.height / canvasHeight) * zoom)
+    }
+}
+
+/// Reserve the controls only once. At normal heights the 15% margin already fits them.
+struct SimulatorLayout {
+    let diameter: Double
+    let spacing: Double
+    let row: CGRect
+    let canvas: CGRect
+    let scale: Double
+
+    init(device: SimulatorDevice, size: CGSize, bottomInset: Double) {
+        let w = max(0, size.width), h = max(0, size.height - bottomInset)
+        diameter = min(52, max(44, (w - 48) / 5))
+        spacing = min(18, max(4, (w - diameter * 5 - 16) / 4))
+        let width = diameter * 5 + spacing * 4
+        row = CGRect(x: (w - width) / 2, y: max(0, h - diameter - 14), width: width, height: diameter)
+        let available = max(0, row.minY - 8)
+        scale = min(device.scale(in: CGSize(width: w, height: h)), available / device.canvasHeight)
+        let cw = scale * device.canvasWidth, ch = scale * device.canvasHeight
+        canvas = CGRect(x: (w - cw) / 2, y: (available - ch) / 2, width: cw, height: ch)
     }
 }
 // A small shared vector display list. Coordinates are points relative to the screen.

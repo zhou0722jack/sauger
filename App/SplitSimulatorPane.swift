@@ -23,6 +23,9 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
     let ownerBotID: String?
 
     enum Detail: String, Identifiable {
+        case pages = "交互预览"
+        case tests = "IPA 测试"
+        case install = "安装 IPA"
         case operations = "项目运行"
         case library = "项目 IPA 副本"
         case signing = "签名与导出"
@@ -32,12 +35,13 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
     }
     @Published var detail: Detail?
     @Published private(set) var exportResult: LocalRunRecord?
-    @Published private(set) var mountedSessionID: String?
     @Published var deviceID = "iphone"
     @Published var selectedCustomDevice: SimulatorCustomDevicePreset?
     @Published private(set) var customDevicePresets: [SimulatorCustomDevicePreset] = []
     @Published var landscapeViewport = false
-    @Published var zoom = 100
+    @Published var zoom = 85
+    @Published private(set) var targetRevision = 0
+    var targets: SimulatorTargets { SimulatorTargets(root: root, fingerprint: directoryFingerprint) }
     var device: SimulatorDevice {
         SimulatorDevice(pad: deviceID == "ipad", landscape: landscapeViewport, custom: selectedCustomDevice, zoom: zoom)
     }
@@ -46,7 +50,6 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         let isCurrent: @MainActor () -> Bool
     }
     var pendingRequest: PanelRequest?
-    private var listedCopies: IPAListGrant?
 
     var workspaceIsCurrent: Bool {
         !closed && (try? BotWorkspace.directoryFingerprint(root)) == directoryFingerprint
@@ -118,7 +121,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
     }
 
     var selectedEntry: SimulatorEntry? {
-        entries.first { $0.id == selectedEntryID } ?? entries.first
+        entries.first { $0.id == selectedEntryID }
     }
 
     var rightPaneState: SplitRightPaneState {
@@ -175,13 +178,15 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         scanEntries()
     }
 
-    func handleRuntime(_ command: [String: String], workspace: Workspace, turn: UUID,
+    func handleRuntime(_ command: [String: String], workspace: Workspace, caller: SimulatorCallScope,
                        isCurrent: @escaping @MainActor () -> Bool) async throws -> String {
         try Task.checkCancellation()
         guard isCurrent() else { throw Failure("原会话已变化，未执行模拟器请求。") }
         guard !closed, workspace.mode == .project, workspaceMode == workspace.mode, workspace.root.path == canonicalRootPath,
               try BotWorkspace.directoryFingerprint(root) == directoryFingerprint else { throw Failure("前台项目不匹配。") }
         let action = command["action"] ?? ""
+        let listedCopies = caller.listing(in: id)
+        let turn = caller.turn
         let runID = command["run_id"] ?? ""
         func status() -> Object {
             var result: Object = [
@@ -189,8 +194,9 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                 "orientation": landscapeViewport ? "landscape" : "portrait",
                 "zoom": zoom, "width_pt": device.width, "height_pt": device.height,
                 "entry_id": selectedEntryID, "preview_running": isPreviewRunning,
+                "install_mode": targets.installMode == .local ? "local" : "remote",
                 "guest_stage": guestStage.displayTitle, "native_automation": false,
-                "window_mounted": mountedSessionID != nil && mountedSessionID == activeGuestSession?.sessionID
+                "window_mounted": NSNull() // The host no longer probes the window.
             ]
             result["mode"] = isPreviewRunning ? "interactive_preview" : (nativeID == nil ? "idle" : "native_run")
             result["launched_native_binary"] = false
@@ -200,8 +206,8 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                     result["stage"] = record.stage.rawValue
                     result["log_bytes"] = record.logs.utf8.count
                     result["launched_native_binary"] = record.launchedNativeBinary && record.sceneActivated &&
-                        (record.guestPID ?? 0) > 0 && record.guestSessionID == mountedSessionID &&
-                        mountedSessionID.map { LiveProcessBridgeBackend.shared.isRunning(sessionID: $0) } == true
+                        (record.guestPID ?? 0) > 0 && record.guestSessionID == activeGuestSession?.sessionID &&
+                        activeGuestSession.map { LiveProcessBridgeBackend.shared.isRunning(sessionID: $0.sessionID) } == true
                     if record.action == "ipa_run_request" { result["ipa_id"] = record.targetPath }
                     if let error = record.error { result["error"] = GuestDiagnostic.clean(error, workspace: root) }
                 }
@@ -223,6 +229,15 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                                              sdk: command["sdk"] == "" ? nil : command["sdk"])
             return try json(result.toObject())
         case "panel_open", "panel_status": break
+        case "preview_list", "preview_upsert", "preview_remove", "ipa_test_list", "ipa_test_upsert", "ipa_test_remove", "install_mode":
+            if action == "install_mode", detail != nil || LocalIPAInstaller.shared.active {
+                throw Failure("请先关闭当前面板或结束正在进行的安装。")
+            }
+            let response = try await targets.perform(command, in: workspace, turn: turn, grant: listedCopies) {
+                isCurrent() && self.workspaceIsCurrent
+            }
+            if !action.hasSuffix("_list") { targetRevision += 1 }
+            return response
         case "device_list":
             var devices: [Object] = [["id":"iphone", "width_pt":402, "height_pt":874],
                                      ["id":"ipad", "width_pt":1194, "height_pt":834]]
@@ -248,8 +263,11 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                 throw Failure("预览会话不匹配。")
             }
             scanTask?.cancel()
-            entries = try SimulatorScanner.scan(workspace: workspace)
-            let id = command["entry_id"] ?? selectedEntry?.id
+            let found = try await SimulatorScanner.pages(in: workspace)
+            try Task.checkCancellation()
+            guard isCurrent(), workspaceIsCurrent, !isBuilding else { throw Failure("当前项目或会话已变化。") }
+            entries = found
+            let id = command["entry_id"] ?? selectedEntryID
             guard let entry = entries.first(where: { $0.id == id }), action != "entry_select" || command["entry_id"] != nil else {
                 throw Failure("未找到项目入口，请刷新 capabilities。")
             }
@@ -263,18 +281,22 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
             let copies = try await IPAContainerStore.shared.list(in: workspace)
             try Task.checkCancellation()
             guard isCurrent(), workspaceIsCurrent else { throw Failure("项目或会话已变化。") }
-            listedCopies = IPAListGrant(turn:turn,digests:Dictionary(uniqueKeysWithValues: copies.map { ($0.id, $0.sha256) }))
+            caller.listed(Dictionary(uniqueKeysWithValues: copies.map { ($0.id, $0.sha256) }), in: id)
             return try json(["copies": copies.map { ["ipa_id": $0.id.uuidString, "name": GuestDiagnostic.clean($0.name),
-                "bundle_id": $0.bundleID, "sha256": $0.sha256] }])
+                "bundle_id": $0.bundleID, "version": $0.version, "build": $0.build, "sha256": $0.sha256] }])
         case "ipa_run_request":
             guard let id = UUID(uuidString: command["ipa_id"] ?? ""), listedCopies?.turn == turn,
                   let item = try await IPAContainerStore.shared.list(in:workspace).first(where: { $0.id == id }),
                   listedCopies?.matches(turn:turn,id:id,digest:item.sha256) == true,
                   isCurrent(), workspaceIsCurrent, detail == nil, !isBuilding, LiveProcessProbe.isCompiledIn else {
-                throw Failure("请先在本轮调用 ipa_list，并核对当前项目副本、窗口和 LiveProcess。")
+                throw Failure("请先在本轮调用 ipa_list，核对当前项目副本和 LiveProcess，并确认没有打开的面板或进行中的构建。")
             }
             try Task.checkCancellation()
-            if activeGuestSession?.containerID != id { launchIPAContainer(item) }
+            let target = try SimulatorTargets.Test(name: "IPA", copy: item, bundleID: item.bundleID, sha256: item.sha256)
+            let checked = try await IPAContainerStore.shared.verifiedTest(target, in: workspace)
+            try Task.checkCancellation()
+            guard isCurrent(), workspaceIsCurrent, detail == nil, !isBuilding else { throw Failure("当前项目或会话已变化。") }
+            if activeGuestSession?.containerID != id || selectedArchiveDigest != checked.sha256 { launchIPAContainer(checked) }
             return try json(status())
         case "ipa_manage", "import_request": return try present(.library)
         case "signing_config": return try present(.signing)
@@ -432,7 +454,6 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                    !LiveProcessBridgeBackend.shared.isRunning(sessionID: active.sessionID) {
                     // Keep the session identity until the exit callback delivers
                     // its actual code and redacted loader diagnostics.
-                    self.mountedSessionID = nil
                     self.guestStage = .failed("进程已结束，等待退出诊断。")
                 }
                 if let latest {
@@ -471,7 +492,6 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
             if activeGuestSession?.sessionID == sid {
                 activeGuestSession = nil
             }
-            mountedSessionID = nil
             guestLastExitCode = exitCode
             guestStage = .exited(code: exitCode)
             if exitCode == 0 {
@@ -529,7 +549,6 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         localPipelineBusy = true
         guestStage = .compiling
         guestLastExitCode = nil
-        mountedSessionID = nil
         selectedArchiveDigest = nil
         guestLogs = ""
         errorBanner = nil
@@ -549,14 +568,17 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         guestLogs = result.logs
         errorBanner = result.error
         if result.stage == .failed { guestStage = .failed(result.error ?? "原生运行失败") }
-        if result.launched, let sid = result.guestSessionID, sid == mountedSessionID,
-           sid == activeGuestSession?.sessionID { guestStage = .running }
+        if result.launched, let sid = result.guestSessionID, sid == activeGuestSession?.sessionID {
+            guestStage = .running
+        }
         return result
     }
 
     /// Entry A: Launches any imported IPA container in LiveProcess (auto-preparing if needed).
     func launchIPAContainer(_ record: IPAContainer) {
         guard !closed, !isBuilding else { return }
+        do { try SimulatorTargets.checkBundle(record.bundleID) }
+        catch { errorBanner = error.localizedDescription; return }
         errorBanner = nil
         statusBanner = nil
 
@@ -569,7 +591,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
             errorBanner = "项目已变化，请重新打开模拟器。"
             return
         }
-        if let nativeID, let run = try? registry.record(runID: nativeID, workspaceRoot: root), run.launched || run.stage.isActive { _ = try? registry.stop(runID: nativeID, workspaceRoot: root) }
+        let previousID = nativeID
         let run = registry.create(action: "ipa_run_request", mode: .nativeRun, stage: .preparing,
             workspaceRoot: root, projectName: ProjectLayout.projectID(for: root), targetPath: record.id.uuidString,
             bundleID: record.bundleID, initialLog: "准备运行项目 IPA 副本 \(record.id.uuidString) · SHA-256 \(record.sha256.prefix(12))")
@@ -579,7 +601,6 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         detail = nil
         stopPreview(silent: true)
         guestLastExitCode = nil
-        mountedSessionID = nil
         guestStage = .preparingRuntime
         guestLogs = ""
         selectedArchiveDigest = record.sha256
@@ -587,11 +608,10 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
 
         let rootURL = root
         let mode = workspaceMode
-        let previous = guestRunner
         let runner = GuestNativeRunner()
         guestRunner = runner
         guestLaunchTask?.cancel()
-        guestLaunchTask = Task { @MainActor [weak self] in
+        guestLaunchTask = registry.startGuestLaunch(runID: run.id, workspaceRoot: root, runner: runner, task: Task { @MainActor [weak self] in
             defer {
                 if self?.nativeID == run.id {
                     self?.guestLaunchTask = nil
@@ -601,7 +621,10 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
             do {
                 let workspace = try Workspace(rootURL, mode: mode)
                 let registry = LocalRunSessionRegistry.shared
-                await previous.stopActiveSession(quiet: true)
+                if let previousID, let old = try? registry.record(runID: previousID, workspaceRoot: rootURL),
+                   old.launched || old.stage.isActive {
+                    try await registry.stopAndWait(runID: previousID, workspaceRoot: rootURL)
+                }
                 try Task.checkCancellation()
                 guard self?.nativeID == run.id, self?.closed == false else { throw CancellationError() }
                 await runner.setEventSink { [weak self] event in
@@ -632,7 +655,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                 }
                 let outcome = try await runner.launchContainer(record, in: workspace)
                 guard !Task.isCancelled, let self, !self.closed, self.nativeID == run.id,
-                      outcome.session.containerID == record.id, self.mountedSessionID == outcome.session.sessionID,
+                      outcome.session.containerID == record.id,
                       self.activeGuestSession?.sessionID == outcome.session.sessionID else {
                     await runner.stopActiveSession(quiet: true)
                     throw CancellationError()
@@ -666,7 +689,6 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                 guard let self, !self.closed, self.nativeID == run.id else { return }
                 let reason = GuestDiagnostic.clean(error.localizedDescription, workspace: rootURL)
                 self.activeGuestSession = nil
-                self.mountedSessionID = nil
                 self.guestStage = .failed(reason)
                 self.errorBanner = reason
                 self.activeLocalRun = self.registry.update(runID: run.id, workspaceRoot: rootURL) { rec in
@@ -681,14 +703,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                 }
                 self.guestLogs = self.activeLocalRun?.logs ?? reason
             }
-        }
-        registry.registerCancelHandler(runID: run.id, workspaceRoot: root) { [weak self] in
-            Task { @MainActor [weak self] in
-                guard self?.nativeID == run.id else { return }
-                self?.guestLaunchTask?.cancel()
-                await runner.stopActiveSession(quiet: true)
-            }
-        }
+        })
     }
 
     func rerunNativeApp() {
@@ -723,13 +738,21 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
     }
 
     func stopNativeApp(silent: Bool = false) async {
+        let stoppingID = nativeID
         guestLaunchTask?.cancel()
         guestLaunchTask = nil
-        if let nativeID, let run = try? registry.record(runID: nativeID, workspaceRoot: root), run.launched || run.stage.isActive { _ = try? registry.stop(runID: nativeID, workspaceRoot: root) }
+        if let stoppingID, let run = try? registry.record(runID: stoppingID, workspaceRoot: root),
+           run.launched || run.stage.isActive {
+            do {
+                let stopped = try await registry.stopAndWait(runID: stoppingID, workspaceRoot: root)
+                if activeLocalRun?.id == stoppingID { activeLocalRun = stopped }
+            } catch {
+                if nativeID == stoppingID { errorBanner = error.localizedDescription }
+                return
+            }
+        }
+        guard nativeID == stoppingID else { return }
         nativeID = nil
-        mountedSessionID = nil
-        if let sid = activeGuestSession?.sessionID { LiveProcessBridgeBackend.shared.terminate(sessionID: sid) }
-        await guestRunner.stopActiveSession(quiet: silent)
         activeGuestSession = nil
         guestStage = .idle
         if !silent {
@@ -738,7 +761,9 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
     }
 
     func stopNativeAppAction() {
+        let stoppingID = nativeID
         Task { @MainActor [weak self] in
+            guard self?.nativeID == stoppingID else { return }
             await self?.stopNativeApp(silent: false)
         }
     }
@@ -855,6 +880,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         guestLaunchTask?.cancel()
         if activeGuestSession != nil || isNativeLaunching {
             stopNativeAppAction()
+            return
         }
         if let run = activeLocalRun {
             if let stopped = try? LocalRunSessionRegistry.shared.stop(runID: run.id, workspaceRoot: root) {
@@ -884,7 +910,7 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                         throw Failure("目标目录已变化或被替换，请关闭并重新打开模拟器。")
                     }
                     let workspace = try Workspace(rootURL, mode: mode)
-                    return try SimulatorScanner.scan(workspace: workspace)
+                    return try SimulatorScanner.scan(workspace: workspace, includePages: true)
                 }.value
                 guard !Task.isCancelled, let self, !self.closed else { return }
                 self.entries = found
@@ -921,17 +947,11 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
             detail = nil
             stopPreview(silent: true)
             activeGuestSession = session
-            mountedSessionID = nil
             guestStage = .activatingScene
-            statusBanner = "正在连接原生交互界面…"
-        case "mounted" where activeGuestSession?.sessionID == session.sessionID:
-            mountedSessionID = session.sessionID
-            // Only mark running after the runner's final liveness and loader check.
             statusBanner = nil
         case "stopped", "exited", "failed":
             guard activeGuestSession?.sessionID == session.sessionID else { return }
             activeGuestSession = nil
-            mountedSessionID = nil
             statusBanner = nil
             let state = event.userInfo?["state"] as? String
             if state == "stopped" {
@@ -949,7 +969,6 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                 }
             }
             // A launch failure's actual cause is delivered by the runner.
-            // Never replace a loader denial or early exit with a window error.
         default: break
         }
     }
@@ -961,8 +980,51 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         refreshCapabilities()
         if isPreviewRunning {
             stopPreview(silent: true)
-            statusBanner = "已切换入口，请点击「运行」启动交互预览。"
+            statusBanner = "已切换入口，请在「交互预览」中选择页面。"
         }
+    }
+
+    func choosePage(_ page: SimulatorTargets.Page) async throws {
+        guard detail == .pages, workspaceIsCurrent, !isBuilding else { throw Failure("请确认当前项目并等待构建结束。") }
+        let workspace = try Workspace(root, mode: workspaceMode)
+        let found = try await SimulatorScanner.pages(in: workspace)
+        try Task.checkCancellation()
+        guard detail == .pages, workspaceIsCurrent, !isBuilding, try targets.pages().contains(page) else {
+            throw Failure("项目或页面已变化，请重新选择。")
+        }
+        let entry = try page.resolve(in: found)
+        if activeGuestSession != nil { await stopNativeApp(silent: true) }
+        try Task.checkCancellation()
+        guard detail == .pages, workspaceIsCurrent, !isBuilding, try targets.pages().contains(page) else {
+            throw Failure("项目或页面已变化，请重新选择。")
+        }
+        scanTask?.cancel()
+        entries = found
+        selectEntry(entry.id)
+        runPreview()
+        guard isPreviewRunning else { throw Failure(errorBanner ?? "无法预览所选页面。") }
+        detail = nil
+    }
+
+    func chooseTest(_ test: SimulatorTargets.Test) async throws {
+        guard detail == .tests, workspaceIsCurrent, !isBuilding else { throw Failure("请确认当前项目并等待构建结束。") }
+        guard LiveProcessProbe.isCompiledIn else { throw Failure("当前构建未启用 LiveProcess，不能测试 IPA。") }
+        let workspace = try Workspace(root, mode: workspaceMode)
+        let copy = try await IPAContainerStore.shared.verifiedTest(test, in: workspace)
+        try Task.checkCancellation()
+        guard detail == .tests, workspaceIsCurrent, !isBuilding, try targets.tests().contains(test) else {
+            throw Failure("项目或测试清单已变化，请重新选择。")
+        }
+        launchIPAContainer(copy)
+    }
+
+    func selectInstallRecord(_ record: LocalRunRecord) throws {
+        try SimulatorTargets.checkBundle(record.bundleID)
+        guard workspaceIsCurrent, record.mode == .signedExport, record.ok, record.signed, record.signingVerified,
+              record.stage == .completed, try registry.record(runID: record.id, workspaceRoot: root) == record else {
+            throw Failure("签名导出已失效，请重新构建并验签。")
+        }
+        exportResult = record
     }
 
     // MARK: - Interactive Preview Lifecycle (Run / Stop / Rerun)
@@ -979,7 +1041,6 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
             return
         }
         nativeID = nil
-        mountedSessionID = nil
         guestStage = .idle
         guard let entry = selectedEntry else {
             errorBanner = "当前工作区未发现可预览的 SwiftUI 或 UIKit 项目。你可以先创建 SwiftUI/UIKit 文件，然后点刷新扫描。"
@@ -1064,47 +1125,6 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         if !silent {
             statusBanner = "交互预览已停止。"
             appendLog("[模拟器] 交互预览已停止")
-        }
-    }
-
-    func rerunPreview() {
-        stopPreview(silent: true)
-        scanEntriesAndRun()
-    }
-
-    private func scanEntriesAndRun() {
-        guard !closed else { return }
-        let rootURL = root
-        let mode = workspaceMode
-        let expectedFP = directoryFingerprint
-        let preferredID = selectedEntryID
-        scanning = true
-        scanTask?.cancel()
-        scanTask = Task { @MainActor [weak self] in
-            defer { self?.scanning = false }
-            do {
-                let found = try await Task.detached(priority: .userInitiated) {
-                    let liveFP = try BotWorkspace.directoryFingerprint(rootURL)
-                    guard liveFP == expectedFP else {
-                        throw Failure("目录已变化或被替换，未执行代码。")
-                    }
-                    let workspace = try Workspace(rootURL, mode: mode)
-                    return try SimulatorScanner.scan(workspace: workspace)
-                }.value
-                guard !Task.isCancelled, let self, !self.closed else { return }
-                self.entries = found
-                if found.contains(where: { $0.id == preferredID }) {
-                    self.selectedEntryID = preferredID
-                } else if let first = found.first {
-                    self.selectedEntryID = first.id
-                }
-                self.runPreview()
-            } catch is CancellationError {
-                return
-            } catch {
-                guard let self, !self.closed else { return }
-                self.errorBanner = error.localizedDescription
-            }
         }
     }
 
@@ -1314,8 +1334,25 @@ struct SplitSimulatorPane: View {
                     .accessibilityIdentifier("simulator-native-guest-host")
             } else if controller.isPreviewRunning {
                 ProjectPreviewHost(controller: controller)
+            } else if controller.isNativeLaunching {
+                ProgressView(controller.guestStage.displayTitle)
+            } else if let error = controller.errorBanner {
+                Text(GuestDiagnostic.clean(error)).foregroundStyle(.red).padding()
+            }
+        } controls: { diameter in
+            SimulatorControls(controller: controller, diameter: diameter)
+        }
+        #if DEBUG && targetEnvironment(simulator)
+        // XCUITest supplies a named page in lieu of a model turn. Never run it on open.
+        .task {
+            if let entry = ProcessInfo.processInfo.environment["SAUGER_TEST_PREVIEW_ENTRY"],
+               let workspace = try? Workspace(controller.root, mode: controller.workspaceMode) {
+                _ = try? await controller.handleRuntime(
+                    ["action":"preview_upsert", "name":"Counter", "entry_id":entry],
+                    workspace: workspace, caller: SimulatorCallScope(), isCurrent: { controller.workspaceIsCurrent })
             }
         }
+        #endif
         .sheet(item: $controller.detail, onDismiss: {
             controller.pendingRequest = nil
             controller.refreshCapabilities()
@@ -1323,6 +1360,9 @@ struct SplitSimulatorPane: View {
             NavigationStack {
                 Group {
                     switch detail {
+                    case .pages, .tests: SimulatorTargetList(controller: controller, detail: detail)
+                    case .install:
+                        ScrollView { IPAExportActions(controller: controller, installOnly: true).padding() }
                     case .logs: logsTab
                     case .environment: environmentTab
                     case .library: IPAContainerPane(controller: controller)
@@ -1372,8 +1412,7 @@ struct SplitSimulatorPane: View {
                     ForEach(controller.entries) { Text($0.displayName).tag($0.id) }
                 }
                 Button("刷新入口") { controller.scanEntries() }
-                Button("运行交互预览") { controller.detail = nil; controller.runPreview() }
-                    .disabled(controller.isBuilding || controller.selectedEntry == nil)
+                Button("交互预览") { controller.detail = .pages }
                 Button("编译并原生运行") { controller.compileAndRunNativeApp() }.disabled(controller.isBuilding)
                 if controller.isNativeAppRunning {
                     Button("重新运行") { controller.detail = nil; controller.rerunNativeApp() }
@@ -2394,6 +2433,7 @@ private struct SimulatorUIKitCanvas: UIViewControllerRepresentable {
         let contentStack = UIStackView()
         let titleLabel = UILabel()
         var currentController: SplitSimulatorController?
+        private var currentScene: SimUIKitScene?
         private var buttonActions = [ObjectIdentifier: String]()
         private var textBindings = [ObjectIdentifier: String]()
         private var switchBindings = [ObjectIdentifier: String]()
@@ -2428,6 +2468,9 @@ private struct SimulatorUIKitCanvas: UIViewControllerRepresentable {
         }
 
         func apply(scene: SimUIKitScene, controller: SplitSimulatorController) {
+            // Geometry changes should only relayout existing controls, preserving focus and scroll.
+            guard currentController !== controller || currentScene != scene else { return }
+            currentScene = scene
             currentController = controller
             view.backgroundColor = uiColor(scene.backgroundColor)
             buttonActions.removeAll()

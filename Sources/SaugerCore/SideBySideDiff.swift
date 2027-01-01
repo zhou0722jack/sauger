@@ -24,6 +24,7 @@ struct SideBySideDiff {
         let id: Int
         let stage: Stage
         var path: String
+        var snapshotID: String?
         var metadata = [String]()
         var binary = false
         var rows = [Row]()

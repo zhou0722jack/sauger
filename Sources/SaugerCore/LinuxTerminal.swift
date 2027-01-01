@@ -281,6 +281,9 @@ actor LinuxTerminal {
             try Task.checkCancellation()
             guard job.valid else { finish(id); throw Failure("工作目录已替换，会话已停止") }
             if !chars.isEmpty { try write(id, owner: owner, chars: chars) }
+            // ash can still be registered in poll(2) for the input just sent.
+            // Let the guest consume it before treating a wait as a new prompt.
+            var justWrote = !chars.isEmpty
             var bytes = [UInt8](repeating: 0, count: 65536)
             while true {
                 try Task.checkCancellation()
@@ -289,6 +292,8 @@ actor LinuxTerminal {
                 }
                 var status: Int32 = 0, waiting: Int32 = 0, truncated: Int32 = 0
                 let count = sg_linux_read(job.handle, &bytes, 65536, &status, &waiting, &truncated)
+                if justWrote && count == 0 { waiting = 0 }
+                justWrote = false
                 if count > 0 || waiting != 0 || truncated != 0 || status >= 0 || .now >= deadline {
                     let text = ProgramIO.decodeTerminal(bytes.prefix(Int(count)), remainder: &job.remainder,
                                                         final: status >= 0 || truncated != 0, raw: job.model != owner)

@@ -50,6 +50,9 @@ struct BotWorkerAutoCommit: Codable, Equatable, Sendable {
     var retentionReason: String?
     var cancelledAt: Date?
     var ownerProcess: String?
+    // Prevent a deleted card from turning a delayed commit into a legacy,
+    // unscoped worker commit.
+    var deliveryItemID: String?
 
     var isCountdownActive: Bool {
         state == .scheduled && deadline != nil
@@ -207,6 +210,15 @@ struct NativeSubagentGitCommitter: SubagentGitCommitter {
 
     func commitPaths(root: URL, paths: [String], message: String, author: GitAuthor) throws -> SubagentGitCommitOutcome {
         #if SAUGER_NATIVE_GIT
+        // A user may have staged a different version during the countdown.
+        // Refreshing that index entry would silently discard their selection.
+        let status = try PanelGitStatus.load(root)
+        let targets = Set(paths)
+        guard paths.allSatisfy({ $0.rangeOfCharacter(from:.controlCharacters) == nil }),
+              targets.isSubset(of:Set(status.pending.map(\.path))),
+              !status.files.contains(where:{ targets.contains($0.path) && $0.index != " " && $0.index != "?" }) else {
+            throw Failure("目标路径已暂存、被忽略或状态不明确，请手动核对")
+        }
         let cleanMsg = message
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
@@ -333,6 +345,10 @@ final class BotSubagentAutoCommitManager: @unchecked Sendable {
                 at: completedAt
             )
         }
+        if provenance.unsafeBaseline == true {
+            return .retained(attempt:attempt, reason:"合并前目标文件已有改动或无法核对，已保留现场，未自动提交",
+                             provenance:provenance,at:completedAt)
+        }
         return .scheduled(
             attempt: attempt,
             provenance: provenance,
@@ -351,8 +367,13 @@ final class BotSubagentAutoCommitManager: @unchecked Sendable {
         for worker in list {
             guard let ac = worker.autoCommit, ac.state == .processing, ac.ownerProcess != processID else { continue }
             let scoped = BotWorkers(botID: botID, project: worker.project, endpoint: worker.endpoint, store: store)
-            if let sha = ac.commitSHA, !sha.isEmpty,
-               let rootPath = ac.repoRootPath,
+            if let sha = ac.commitSHA, BotDeliveryCommit.validSHA(sha),
+               worker.status == .completed, worker.attempt == ac.attempt, worker.writable,
+               let rootPath = ac.repoRootPath, let fp = ac.repoDirectoryFingerprint,
+               worker.rootFingerprint == nil || worker.rootFingerprint == fp,
+               let git = ac.gitMetadataFingerprint, git != "none",
+               (try? directoryFingerprinter(URL(fileURLWithPath:rootPath))) == fp,
+               (try? gitFingerprinter(URL(fileURLWithPath:rootPath))) == git,
                (try? committer.verifyCommitReachable(root: URL(fileURLWithPath: rootPath), sha: sha)) == true {
                 var cleanedAt: Date? = ac.cleanedAt
                 if cleanedAt == nil, let rid = ac.replicaID, let rIdentity = ac.replicaIdentity {
@@ -473,7 +494,7 @@ final class BotSubagentAutoCommitManager: @unchecked Sendable {
             report.retained[activeWorker.id] = ac.retentionReason ?? "状态已变更"
             return
         }
-        guard ac.state == .processing else { return }
+        guard ac.state == .processing, ac.ownerProcess == processID else { return }
 
         func retain(_ reason: String) {
             _ = try? scoped.updateAutoCommit(workerID: activeWorker.id, expectedAttempt: expectedAttempt) { record, _ in
@@ -486,20 +507,28 @@ final class BotSubagentAutoCommitManager: @unchecked Sendable {
         }
 
         // Guardrail 1: Must not be in use / busy
+        do { try BotWorkerPermit.validateCommit(activeWorker,store:store) }
+        catch { retain(error.localizedDescription); return }
         if botBusy || isWorkerInUse(botID, activeWorker.id) || activeWorker.status != .completed {
             retain("当前 Bot 或子代理正在使用中，已保留现场，未自动提交或清理")
             return
         }
 
         // Guardrail 2: Must not have pending review gates
-        let pendingGates = (try? BotGates.list(botID: botID, store: store).filter(\.pending)) ?? []
+        guard let pendingGates = try? BotGates.list(botID: botID, store: store).filter(\.pending) else {
+            retain("无法核对待审核决策，已保留现场")
+            return
+        }
         if !pendingGates.isEmpty {
             retain("存在 \(pendingGates.count) 项待审核决策，已保留现场，未自动提交或清理")
             return
         }
 
         // Guardrail 3: Must not have unfinished subtasks / active DAG dispatches
-        let activeRuns = (try? BotRuns(store: store).list(botID: botID)) ?? []
+        guard let activeRuns = try? BotRuns(store: store).list(botID: botID) else {
+            retain("无法核对任务组，已保留现场")
+            return
+        }
         let hasUnfinishedSubtasks = activeRuns.contains { run in
             let matchesWorker = run.dispatches.contains { $0.workerID == activeWorker.id }
             guard matchesWorker else { return false }
@@ -518,7 +547,8 @@ final class BotSubagentAutoCommitManager: @unchecked Sendable {
             return
         }
         let repoRoot = URL(fileURLWithPath: rootPath, isDirectory: true)
-        guard let liveDirFP = try? directoryFingerprinter(repoRoot), liveDirFP == expectedDirFP else {
+        guard activeWorker.writable, activeWorker.rootFingerprint == nil || activeWorker.rootFingerprint == expectedDirFP,
+              let liveDirFP = try? directoryFingerprinter(repoRoot), liveDirFP == expectedDirFP else {
             retain("原项目目录已不存在或被替换，已保留现场，未自动提交或清理")
             return
         }
@@ -543,11 +573,16 @@ final class BotSubagentAutoCommitManager: @unchecked Sendable {
             retain("仓库存在未解决冲突或正在合并/变基（状态：\(gitStatus.state)），已保留现场")
             return
         }
-        if let expectedBranch = ac.baselineBranch, !expectedBranch.isEmpty, gitStatus.branch != expectedBranch {
+        guard let expectedBranch = ac.baselineBranch, !expectedBranch.isEmpty,
+              let expectedHead = ac.baselineHeadOID, !expectedHead.isEmpty else {
+            retain("分支或基线提交不明确，已保留现场")
+            return
+        }
+        if gitStatus.branch != expectedBranch {
             retain("仓库当前分支已从「\(expectedBranch)」变为「\(gitStatus.branch ?? "分离 HEAD")」，已保留现场")
             return
         }
-        if let expectedHead = ac.baselineHeadOID, !expectedHead.isEmpty, gitStatus.headOID != expectedHead {
+        if gitStatus.headOID != expectedHead {
             retain("仓库 HEAD 提交已发生外部变更，已保留现场以防覆盖或冲突")
             return
         }
@@ -574,35 +609,27 @@ final class BotSubagentAutoCommitManager: @unchecked Sendable {
             retain("无法校验目标工作区：\(error.localizedDescription)，已保留现场")
             return
         }
-        for path in ac.touchedPaths {
-            guard ac.expectedAfterDigests.keys.contains(path) else {
-                retain("文件「\(path)」缺少基线摘要，来源不明，已保留现场")
-                return
-            }
-            let expectedDigest = ac.expectedAfterDigests[path] ?? nil
-            do {
+        func verifyPaths() throws {
+            for path in ac.touchedPaths {
+                guard let expectedDigest = ac.expectedAfterDigests[path] else {
+                    throw Failure("文件「\(path)」缺少基线摘要，来源不明，已保留现场")
+                }
                 let fileURL = try workspace.url(path)
                 let exists = FileManager.default.fileExists(atPath: fileURL.path)
                 if let expectedDigest {
                     guard exists else {
-                        retain("文件「\(path)」在子代理完成后已被移除，存在冲突，已保留现场")
-                        return
+                        throw Failure("文件「\(path)」在子代理完成后已被移除，存在冲突，已保留现场")
                     }
                     let currentText = try workspace.read(path)
                     let currentDigest = NativeZip.digest(Data(currentText.utf8))
                     guard currentDigest == expectedDigest else {
-                        retain("文件「\(path)」在子代理完成后已被其他修改改动，存在冲突，已保留现场")
-                        return
+                        throw Failure("文件「\(path)」在子代理完成后已被其他修改改动，存在冲突，已保留现场")
                     }
                 } else {
                     guard !exists else {
-                        retain("子代理删除的文件「\(path)」已重新出现，存在冲突，已保留现场")
-                        return
+                        throw Failure("子代理删除的文件「\(path)」已重新出现，存在冲突，已保留现场")
                     }
                 }
-            } catch {
-                retain("校验文件「\(path)」失败：\(error.localizedDescription)，已保留现场")
-                return
             }
         }
 
@@ -621,7 +648,16 @@ final class BotSubagentAutoCommitManager: @unchecked Sendable {
         let outcome: SubagentGitCommitOutcome
         do {
             outcome = try GitOperations.withLock {
-                try committer.commitPaths(root: repoRoot, paths: ac.touchedPaths, message: commitMessage, author: effectiveAuthor)
+                try store.transaction {
+                    guard try directoryFingerprinter(repoRoot) == expectedDirFP,
+                          try gitFingerprinter(repoRoot) == expectedGitFP,
+                          try committer.inspectRepository(root:repoRoot) == gitStatus else {
+                        throw Failure("提交前目录或仓库基线发生变化")
+                    }
+                    try verifyPaths()
+                    try BotWorkerPermit.validateCommit(activeWorker,store:store)
+                    return try committer.commitPaths(root: repoRoot, paths: ac.touchedPaths, message: commitMessage, author: effectiveAuthor)
+                }
             }
         } catch {
             retain("自动本地提交失败：\(error.localizedDescription)，已保留现场与临时副本")
@@ -648,14 +684,15 @@ final class BotSubagentAutoCommitManager: @unchecked Sendable {
             } catch {
                 reachable = false
             }
-            guard reachable else {
+            guard reachable, BotDeliveryCommit.validSHA(sha) else {
                 retain("本地提交（\(sha.prefix(8))）未能通过可达性验证，已保留现场与临时副本")
                 return
             }
 
             // Persist committed SHA FIRST to make crash recovery idempotent, then clean ONLY exclusive temp replica.
             let committedNow = clock()
-            _ = try? scoped.updateAutoCommit(workerID: activeWorker.id, expectedAttempt: expectedAttempt) { record, _ in
+            let saved = try? scoped.updateAutoCommit(workerID: activeWorker.id, expectedAttempt: expectedAttempt) { record, _ in
+                guard record.autoCommit == ac else { return false }
                 record.autoCommit?.state = .committed
                 record.autoCommit?.commitSHA = sha
                 record.autoCommit?.committedPaths = ac.touchedPaths
@@ -665,7 +702,11 @@ final class BotSubagentAutoCommitManager: @unchecked Sendable {
                 return true
             }
 
-            let cleanedAt = releaseExclusiveReplicaIfNeeded(ac) ?? clock()
+            guard saved?.autoCommit?.state == .committed, saved?.autoCommit?.commitSHA == sha else {
+                report.retained[activeWorker.id] = "提交已生成但无法保存完整记录，已保留现场，请核对 \(sha)"
+                return
+            }
+            let cleanedAt = releaseExclusiveReplicaIfNeeded(ac)
             _ = try? scoped.updateAutoCommit(workerID: activeWorker.id, expectedAttempt: expectedAttempt) { record, _ in
                 record.autoCommit?.cleanedAt = cleanedAt
                 return true

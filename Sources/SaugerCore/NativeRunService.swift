@@ -222,12 +222,15 @@ struct LocalRunRecord: Codable, Identifiable, Equatable, Sendable {
 final class LocalRunSessionRegistry: @unchecked Sendable {
     static let shared = LocalRunSessionRegistry()
     static let maxRetainedRuns = 64
+    static let didEvict = Notification.Name("SaugerLocalRunDidEvict")
     static let maxLogChars = 32_768
 
     private struct Entry {
         let ownerRoot: String
         var record: LocalRunRecord
         var cancelHandler: (() -> Void)?
+        var stopGuest: (@Sendable () async -> Void)?
+        var stopping: Task<Void, Never>?
     }
 
     private let lock = NSLock()
@@ -291,11 +294,17 @@ final class LocalRunSessionRegistry: @unchecked Sendable {
         lock.lock()
         entries[id] = Entry(ownerRoot: owner, record: record, cancelHandler: nil)
         order.append(id)
+        var evicted = false
         while order.count > Self.maxRetainedRuns {
-            guard let index = order.firstIndex(where: { entries[$0]?.record.stage.isActive == false && entries[$0]?.cancelHandler == nil }) else { break }
+            guard let index = order.firstIndex(where: {
+                guard let entry = entries[$0] else { return false }
+                return !entry.record.stage.isActive && entry.cancelHandler == nil && entry.stopGuest == nil && entry.stopping == nil
+            }) else { break }
             entries.removeValue(forKey: order.remove(at: index))
+            evicted = true
         }
         lock.unlock()
+        if evicted { NotificationCenter.default.post(name: Self.didEvict, object: self) }
         return record
     }
 
@@ -307,6 +316,28 @@ final class LocalRunSessionRegistry: @unchecked Sendable {
             entries[runID] = item
         }
         lock.unlock()
+    }
+
+    // Start and register together so even a stop from onLaunchCreated owns this exact task.
+    func startGuestLaunch<Value: Sendable, E: Error>(
+        runID: String, workspaceRoot: URL, runner: GuestNativeRunner,
+        task start: @autoclosure () -> Task<Value, E>
+    ) -> Task<Value, E>? {
+        let owner = Self.canonicalKey(workspaceRoot)
+        return lock.withLock {
+            guard var entry = entries[runID], entry.ownerRoot == owner, entry.record.stage.isActive,
+                  entry.stopGuest == nil, entry.stopping == nil else { return nil }
+            let task = start()
+            entry.stopGuest = {
+                task.cancel()
+                // The bridge can still return a session after cancellation. Let the
+                // launch finish disposing it before stopping any already active session.
+                _ = await task.result
+                await runner.stopActiveSession(quiet: true)
+            }
+            entries[runID] = entry
+            return task
+        }
     }
 
     @discardableResult
@@ -328,6 +359,7 @@ final class LocalRunSessionRegistry: @unchecked Sendable {
         item.record.updatedAt = now
         if !item.record.stage.isActive && !item.record.launched && !(item.record.mode == .interactivePreview && item.record.ok && item.record.stage == .completed) {
             item.cancelHandler = nil
+            item.stopGuest = nil
         }
         entries[runID] = item
         return item.record
@@ -353,6 +385,21 @@ final class LocalRunSessionRegistry: @unchecked Sendable {
             throw Failure("该本机运行任务（\(runID)）不属于当前工作区或不存在，已拒绝跨工作区访问。")
         }
         return entry.record
+    }
+
+    /// A persisted test copy may outlive its signed export. This snapshot only
+    /// controls the UI. Submission still rechecks the record and the actual IPA.
+    func signedExports(workspaceRoot: URL) -> [String: LocalRunRecord] {
+        let owner = Self.canonicalKey(workspaceRoot)
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.compactMapValues { item in
+            let record = item.record
+            guard item.ownerRoot == owner, record.mode == .signedExport, record.stage == .completed,
+                  record.ok, record.signed, record.signingVerified, record.artifactPath != nil,
+                  record.cdHashSHA256?.count == 64, record.artifactSHA256?.count == 64 else { return nil }
+            return record
+        }
     }
 
     /// The simulator can compare a selected IPA against the originating build
@@ -394,19 +441,56 @@ final class LocalRunSessionRegistry: @unchecked Sendable {
         return (String(decoding: utf8[start..<end], as: UTF8.self), end, total)
     }
 
+    /// Synchronous UI callers can request cancellation. For a guest the snapshot
+    /// remains live until termination completes. Use stopAndWait before relaunch.
     @discardableResult
     func stop(runID: String, workspaceRoot: URL, now: Date = Date()) throws -> LocalRunRecord {
         try Self.validateRunID(runID)
         let owner = Self.canonicalKey(workspaceRoot)
         let cancel: (() -> Void)?
-        let updated: LocalRunRecord
         lock.lock()
         guard var item = entries[runID], item.ownerRoot == owner else {
             lock.unlock()
             throw Failure("该本机运行任务（\(runID)）不属于当前工作区或不存在，已拒绝跨工作区停止。")
         }
+        if item.stopping != nil || item.record.stage == .stopped {
+            lock.unlock()
+            return item.record
+        }
+        if let stopGuest = item.stopGuest {
+            item.stopGuest = nil
+            item.stopping = Task {
+                await stopGuest()
+                lock.withLock {
+                    guard var current = entries[runID], current.ownerRoot == owner else { return }
+                    current.stopping = nil
+                    Self.markStopped(&current, now: now)
+                    entries[runID] = current
+                }
+            }
+            entries[runID] = item
+            lock.unlock()
+            return item.record
+        }
         cancel = item.cancelHandler
         item.cancelHandler = nil
+        Self.markStopped(&item, now: now)
+        entries[runID] = item
+        lock.unlock()
+        cancel?()
+        return item.record
+    }
+
+    @discardableResult
+    func stopAndWait(runID: String, workspaceRoot: URL, now: Date = Date()) async throws -> LocalRunRecord {
+        let snapshot = try stop(runID: runID, workspaceRoot: workspaceRoot, now: now)
+        if snapshot.stage == .stopped { return snapshot }
+        let pending = lock.withLock { entries[runID]?.stopping }
+        await pending?.value
+        return try record(runID: runID, workspaceRoot: workspaceRoot)
+    }
+
+    private static func markStopped(_ item: inout Entry, now: Date) {
         item.record.stage = .stopped
         item.record.ok = false
         item.record.launched = false
@@ -417,11 +501,6 @@ final class LocalRunSessionRegistry: @unchecked Sendable {
             item.record.logs += "\n"
         }
         item.record.logs += "[已停止] 本机任务已按请求终止。"
-        entries[runID] = item
-        updated = item.record
-        lock.unlock()
-        cancel?()
-        return updated
     }
 }
 
@@ -487,15 +566,20 @@ struct LocalAppRuntimeService: Sendable {
         )
     }
 
-    func inspectCapabilities(workspace: Workspace, folder: String, now: Date = Date()) -> Object {
+    func inspectCapabilities(workspace: Workspace, folder: String, offset: Int = 0, limit: Int = 32, now: Date = Date()) -> Object {
         let cap = SimulatorCapabilityReport.inspect(
             sdkManager: sdkManager,
             certificateManager: certificateManager,
             now: now
         )
         let profiles = profileStore.list()
-        let preflight = signingPreflight(workspace: workspace, folder: folder, now: now)
-        let entries = (try? SimulatorScanner.scan(workspace: workspace)) ?? []
+        let preflight = signingPreflight(workspace: workspace, folder: Self.folderFor(folder, in: workspace), now: now)
+        let entries = ((try? SimulatorScanner.scan(workspace: workspace, includePages: true)) ?? []).filter {
+            folder == "." || $0.entryFile == folder || $0.entryFile.hasPrefix(folder + "/")
+        }
+        let start = min(entries.count, max(0, offset))
+        let page = entries.dropFirst(start).prefix(min(32, max(1, limit)))
+        let next = start + page.count
         let projectName = ProjectLayout.projectID(for: workspace.root)
         let latest = runRegistry.latestRecord(workspaceRoot: workspace.root)
 
@@ -508,12 +592,14 @@ struct LocalAppRuntimeService: Sendable {
             "file_requests_require_user": true,
             "remote_backend_used": false,
             "uploads_source_code": false,
-            "entries": entries.prefix(32).map { entry -> Object in
+            "entry_count": entries.count, "offset": start, "next_offset": next, "has_more": next < entries.count,
+            "entries": page.map { entry -> Object in
                 [
                     "id": entry.id,
                     "display_name": entry.displayName,
                     "folder_path": entry.folderPath,
                     "entry_file": entry.entryFile,
+                    "root_type": entry.rootTypeName ?? "",
                     "kind": entry.kind.rawValue,
                     "supports_interactive_preview": entry.supportsInteractivePreview,
                     "source_file_count": entry.sourceFiles.count
@@ -591,9 +677,12 @@ struct LocalAppRuntimeService: Sendable {
         return response
     }
 
-    func validatePreview(workspace: Workspace, path: String) throws -> Object {
-        let entries = try SimulatorScanner.scan(workspace: workspace)
-        let matched = entries.first { $0.folderPath == path || $0.entryFile == path } ?? entries.first
+    func validatePreview(workspace: Workspace, path: String, entryID: String? = nil) throws -> Object {
+        let entries = try SimulatorScanner.scan(workspace: workspace, includePages: entryID != nil)
+        let matched = entries.first { entry in
+            if let entryID { return entry.id == entryID }
+            return entry.folderPath == path || entry.entryFile == path
+        }
         guard let entry = matched else {
             return [
                 "action": "preview_validate",
@@ -1084,27 +1173,32 @@ struct LocalAppRuntimeService: Sendable {
             }
         }
 
-        let workerTask = Task<GuestLaunchOutcome, Error> {
-            try await runner.compilePackageAndLaunch(
+        guard let workerTask = registry.startGuestLaunch(runID: runID, workspaceRoot: wsRoot, runner: runner, task: Task<GuestLaunchOutcome, Error> {
+            // The pane must know this run ID before the runner posts its one attachment request.
+            try Task.checkCancellation()
+            await onLaunchCreated?(created)
+            try Task.checkCancellation()
+            guard try registry.record(runID: runID, workspaceRoot: wsRoot).stage != .stopped else {
+                throw CancellationError()
+            }
+            return try await runner.compilePackageAndLaunch(
                 workspace: workspace,
                 targetPath: path,
                 sdk: resolvedSDK,
                 now: now
             )
-        }
-        runRegistry.registerCancelHandler(runID: runID, workspaceRoot: wsRoot) {
-            workerTask.cancel()
-            Task { await runner.stopActiveSession(quiet: true) }
+        }) else {
+            return try registry.record(runID: runID, workspaceRoot: wsRoot)
         }
 
-        await onLaunchCreated?(created)
         do {
             let outcome = try await withTaskCancellationHandler {
                 try await workerTask.value
             } onCancel: {
                 workerTask.cancel()
-                Task { await runner.stopActiveSession(quiet: true) }
             }
+            try Task.checkCancellation()
+            if workerTask.isCancelled { throw CancellationError() }
             let session = outcome.session
             let genuinelyLaunched = session.pid > 0 && session.sceneActivated
             let updated = runRegistry.update(runID: runID, workspaceRoot: wsRoot) { rec in
@@ -1133,8 +1227,7 @@ struct LocalAppRuntimeService: Sendable {
             // until stop or backend exit, even after the launch task has returned.
             return updated ?? created
         } catch is CancellationError {
-            await runner.stopActiveSession(quiet: true)
-            return markStopped(runID: runID, workspaceRoot: wsRoot, note: "[已停止] LiveProcess 原生运行任务已取消。", fallback: created)
+            return try await registry.stopAndWait(runID: runID, workspaceRoot: wsRoot)
         } catch {
             await runner.stopActiveSession(quiet: true)
             return markFailed(runID: runID, workspaceRoot: wsRoot, error: error, fallback: created)
@@ -1255,10 +1348,10 @@ struct LocalAppRuntimeService: Sendable {
 /// Only the foreground workspace can consume panel commands. No UI means no
 /// deferred command, file access, synthetic success or cross-workspace fallback.
 @MainActor enum RuntimePanel {
-    static var handler: ((Workspace, [String: String]) async throws -> String)?
-    static func perform(_ workspace: Workspace, _ command: [String: String]) async throws -> String {
+    static var handler: ((Workspace, [String: String], SimulatorCallScope) async throws -> String)?
+    static func perform(_ workspace: Workspace, _ command: [String: String], scope: SimulatorCallScope) async throws -> String {
         guard workspace.mode == .project, let handler else { throw Failure("当前项目没有可用的前台模拟器宿主。") }
-        return try await handler(workspace, command)
+        return try await handler(workspace, command, scope)
     }
 }
 
@@ -1271,7 +1364,8 @@ enum AppRuntimeTool {
         "panel_open", "panel_close", "panel_status", "device_list", "device_set", "entry_select",
         "preview_run", "preview_stop", "preview_rerun", "preview_inspect", "preview_screenshot",
         "preview_tap", "preview_input", "preview_swipe", "preview_wait", "signing_config",
-        "ipa_list", "ipa_manage", "ipa_run_request", "import_request", "save_request", "share_request", "install_request"
+        "ipa_list", "ipa_manage", "ipa_run_request", "import_request", "save_request", "share_request", "install_request",
+        "preview_list", "preview_upsert", "preview_remove", "ipa_test_list", "ipa_test_upsert", "ipa_test_remove", "install_mode"
     ]
     static let mutatingActions: Set<String> = panelActions.union([
         "native_compile", "export_unsigned_ipa", "export_signed_ipa", "native_run", "run_stop"
@@ -1281,13 +1375,14 @@ enum AppRuntimeTool {
     static let runStages = ["auto", "live_process", "sign_package", "link", "typecheck", "preflight_only"]
 
     static let workflow = """
-    Use Sauger's built-in simulator. First call app_runtime(action=capabilities, path=relative project folder). Check entries and modes.native_run.live_process_enabled, live_process_preflight_passed and live_process_summary when present.
+    Use Sauger's built-in simulator. First call app_runtime(action=capabilities, path=relative project folder). For page discovery scope path to a folder or Swift file and pass next_offset as offset while has_more (up to 32 entries per call). Check entries and modes.native_run.live_process_enabled, live_process_preflight_passed and live_process_summary when present.
     For current workspace source only, request action=native_run with stage=auto (default) or stage=live_process. Both attempt a LiveProcess container when enabled, subject to runtime checks. When disabled, live_process errors and auto only links or packages and verifies a signed IPA if project auto-sign is ready. Expect blocked_by_platform or failed, never a launch. Other stages only check or build.
     Inspect stage, ok, error and blockers. Report a container launch only with launched=true, launched_native_binary=true, scene_activated=true and guest_pid > 0. installed stays false. Use run_status(run_id), run_logs(run_id, offset) and next_offset. Stop only an authorized run via run_stop(run_id).
     For export use export_unsigned_ipa or, when explicitly requested, signing_check then export_signed_ipa. Check signed, signing_verified, artifact_path and artifact_sha256. Pass the exported artifact_path as path to verify_signed_ipa and check verified.
     preview_validate checks compatibility only. Use panel_open, panel_status, device_list, device_set(device=iphone|ipad|custom id, orientation=portrait|landscape, zoom=25..100 percent of fit), entry_select(entry_id from capabilities), preview_run, preview_rerun, preview_stop, panel_close. The pane shows a single device. Rotation and resizing keep state. For native rerun stop the old run then repeat native_run.
     For a running supported preview only, use its run_id with preview_inspect, preview_tap(target=action ID), preview_input(target=binding ID, text=non-secret), preview_swipe(direction=up|down), preview_wait(text=expected visible model text, timeout_ms<=5000), preview_screenshot (workspace PNG). No native touch injection, inspection or screenshot. Do not send secrets. Use run_logs with offset and limit in bytes.
-    signing_config requests project settings and local certificate setup. import_request requests the system picker. ipa_manage opens the workspace library. ipa_list returns authorized project metadata. Use ipa_run_request only with an exact ipa_id from that list. Never pass external IPA paths to native_run. save_request, share_request and install_request take a successful export run_id. Only verified signed exports can request installation. Leave file selection, secrets, system prompts and trust settings to the user. A request never proves import, launch, saving, sharing or installation.
+    Maintain the two named lists in this project proactively. Inspect preview_list and ipa_test_list. For each page to show use preview_upsert(name, entry_id from capabilities with the intended root_type). Use preview_run(entry_id) to show it now. After each requested test build use ipa_test_upsert(name, run_id, bundle_id, sha256=artifact_sha256) from that exact successful export. For an existing imported copy use ipa_test_upsert(name, ipa_id, bundle_id, sha256) from this turn's ipa_list, checking version and build. Reuse the name to update. Remove obsolete entries via preview_remove(name) or ipa_test_remove(name). Never guess a target, select Sauger, use a historical copy by name, or ask users to search the library. Default zoom is 85% of fit.
+    signing_config requests project settings and local certificate setup. import_request requests the system picker. ipa_manage opens the workspace library. Use ipa_run_request only with an exact ipa_id from this turn's ipa_list. Never pass external IPA paths to native_run. save_request, share_request and install_request take a successful export run_id. Only verified signed exports can request installation. The default remote HTTPS manifest receives only name, bundle ID, build and a temporary loopback URL on user install. IPA and credentials stay local. Only on explicit request use action=install_mode with install_mode=local or remote for this project. Leave file selection, secrets, system prompts and trust settings to the user. A request never proves import, launch, saving, sharing or installation.
     """
 
     static func guidance(for specs: [Object]) -> String {
@@ -1316,9 +1411,10 @@ enum AppRuntimeTool {
                 "run_id": "string",
                 "offset": "integer", "limit": "integer", "device": "string", "orientation": "string",
                 "zoom": "integer", "entry_id": "string", "target": "string", "text": "string",
-                "direction": "string", "timeout_ms": "integer", "ipa_id": "string"
+                "direction": "string", "timeout_ms": "integer", "ipa_id": "string",
+                "name": "string", "bundle_id": "string", "sha256": "string", "install_mode": "string"
             ],
-            optional: ["path", "stage", "sdk", "run_id", "offset", "limit", "device", "orientation", "zoom", "entry_id", "target", "text", "direction", "timeout_ms", "ipa_id"]
+            optional: ["path", "stage", "sdk", "run_id", "offset", "limit", "device", "orientation", "zoom", "entry_id", "target", "text", "direction", "timeout_ms", "ipa_id", "name", "bundle_id", "sha256", "install_mode"]
         )
     }
 
@@ -1355,6 +1451,7 @@ enum AppRuntimeTool {
         workspace: Workspace,
         shellEnabled: Bool,
         approve: (String, String) async throws -> Void,
+        simulatorScope: SimulatorCallScope = SimulatorCallScope(),
         deps: Dependencies = .live(),
         now: Date = Date()
     ) async throws -> String {
@@ -1380,23 +1477,25 @@ enum AppRuntimeTool {
         if panelActions.contains(action) {
             let fingerprint = try BotWorkspace.directoryFingerprint(workspace.root)
             let command = args.mapValues { String(describing: $0) }
-            let scope = action.hasPrefix("ipa_") ? "仅操作当前项目 IPA 库。列表会将名称、标识、摘要和副本 ID 提供给模型，运行需指定副本。" :
+            let scope = action == "install_mode" ? "切换当前项目安装方式为 \(command["install_mode"] ?? "")。远程清单只接收应用名称、标识、构建版本和本机临时地址。此操作不会启动安装。" :
+                action.hasPrefix("ipa_") ? "仅操作当前项目 IPA 库和测试清单。列表提供名称、标识、版本、摘要和副本 ID，登记导出时会在本机保留对应副本。" :
                 action == "preview_screenshot" ? "仅截取当前预览内容，在项目内新建 PNG，可能包含敏感界面信息。" :
                 "仅操作当前项目。预览界面和诊断结果可能返回模型，导入、分享、安装及签名设置须在设备上继续。"
             try await approve("模拟器 · \(projectName) · \(action)", scope + "\n" + (command["target"] ?? command["ipa_id"] ?? command["run_id"] ?? ""))
             guard try BotWorkspace.directoryFingerprint(workspace.root) == fingerprint else { throw Failure("授权后项目目录已变化。") }
-            return try await RuntimePanel.perform(workspace, command)
+            return try await RuntimePanel.perform(workspace, command, scope: simulatorScope)
         }
         switch action {
         case "capabilities":
-            return try json(service.inspectCapabilities(workspace: workspace, folder: path, now: now))
+            return try json(service.inspectCapabilities(workspace: workspace, folder: path,
+                offset: args["offset"] as? Int ?? 0, limit: args["limit"] as? Int ?? 32, now: now))
 
         case "signing_check":
             let report = service.signingPreflight(workspace: workspace, folder: path, now: now)
             return try json(report.toRedactedObject())
 
         case "preview_validate":
-            return try json(try service.validatePreview(workspace: workspace, path: path))
+            return try json(try service.validatePreview(workspace: workspace, path: path, entryID: args["entry_id"] as? String))
 
         case "verify_signed_ipa":
             let report = try service.verifySignedIPA(workspace: workspace, ipaRelativePath: path, now: now)
@@ -1460,7 +1559,7 @@ enum AppRuntimeTool {
             #if os(iOS) && SAUGER_LIVE_PROCESS
             if (stage == "auto" || stage == "live_process"), service.guestLaunchBackend is LiveProcessBridgeBackend {
                 guard !path.lowercased().hasSuffix(".ipa") else { throw Failure("源码运行不接受 IPA 文件。") }
-                return try await RuntimePanel.perform(workspace, ["action": "native_run", "path": path, "stage": stage, "sdk": sdk ?? ""])
+                return try await RuntimePanel.perform(workspace, ["action": "native_run", "path": path, "stage": stage, "sdk": sdk ?? ""], scope: simulatorScope)
             }
             #endif
             let rec = try await service.runLocalNativePipeline(workspace: workspace, path: path, compileStage: stage, sdk: sdk, now: now)
@@ -1515,7 +1614,7 @@ enum AppRuntimeTool {
             let runID = (args["run_id"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard !runID.isEmpty else { throw Failure("run_stop 需要指定 run_id。") }
             try await approve("停止本机任务", "停止当前工作区的本机运行/构建/签名任务 run_id=\(runID)。")
-            let stopped = try service.runRegistry.stop(runID: runID, workspaceRoot: workspace.root, now: now)
+            let stopped = try await service.runRegistry.stopAndWait(runID: runID, workspaceRoot: workspace.root, now: now)
             var obj = stopped.toObject()
             obj["action"] = "run_stop"
             return try json(obj)

@@ -31,8 +31,20 @@ struct BotSchedule: Identifiable, Equatable, Codable, Sendable {
     var zoneID = TimeZone.current.identifier
     var expression = ""
     var enabled = true
+    /// Absent on schedules created before conversation delivery.
+    var automation: BotAutomation?
     fileprivate(set) var nextFire: Date?
+    /// First unconsumed occurrence of a paused recurring rule. Keep nextFire
+    /// nil while disabled and let the normal tick coalesce missed periods.
+    fileprivate var pausedFire: Date?
     fileprivate(set) var revision = 0
+
+    fileprivate func sameRecurrence(as previous: Self) -> Bool {
+        automation?.single != true && previous.automation?.single != true &&
+        frequency == previous.frequency && zoneID == previous.zoneID &&
+        hour == previous.hour && minute == previous.minute && weekday == previous.weekday &&
+        expression == previous.expression
+    }
 
     init(botID: String, project: String, endpoint: String) {
         id = UUID().uuidString
@@ -42,6 +54,15 @@ struct BotSchedule: Identifiable, Equatable, Codable, Sendable {
     }
 
     var detail: String {
+        if let automation {
+            if let event = automation.event { return "等待 · " + event }
+            if let date = automation.once, let zone = TimeZone(identifier:zoneID) {
+                let formatter = DateFormatter()
+                formatter.timeZone = zone
+                formatter.dateFormat = "yyyy-MM-dd HH:mm"
+                return "一次 · " + formatter.string(from:date)
+            }
+        }
         switch frequency {
         case .cron, .rrule: return expression
         case .hourly: return String(format:"每小时 %02d 分",minute)
@@ -204,15 +225,31 @@ struct BotSchedules: Sendable {
     @discardableResult
     func save(_ value:BotSchedule,now:Date = Date()) throws -> BotSchedule {
         var item = try value.validated()
-        let next = try item.next(after:now)
+        let next: Date?
+        if var route = item.automation {
+            try route.validate(item)
+            route.generation = UUID().uuidString
+            route.fired = false
+            item.automation = route
+            next = try route.event != nil ? nil : route.once ?? item.next(after:now)
+        } else { next = try item.next(after:now) }
         return try store.transaction {
             guard try store.bots().contains(where:{ $0.id == item.botID }) else { throw Failure("Bot 已移除") }
             var rows = try list(botID:item.botID)
             item.nextFire = item.enabled ? next : nil
+            item.pausedFire = nil
             if let i = rows.firstIndex(where:{ $0.id == item.id }) {
                 let previous = rows[i]
                 guard previous.revision == item.revision, previous.project == item.project,
                       previous.endpoint == item.endpoint else { throw Failure("任务已变化，请刷新后重试") }
+                if item.automation?.single != true {
+                    if item.enabled, !previous.enabled, item.sameRecurrence(as:previous) {
+                        item.nextFire = previous.pausedFire ?? next
+                    } else if !item.enabled, previous.enabled || previous.pausedFire != nil {
+                        item.pausedFire = item.sameRecurrence(as:previous) ? previous.nextFire ?? previous.pausedFire : next
+                    }
+                }
+                if previous.automation != nil { try retire(previous) }
                 item.revision += 1
                 rows[i] = item
             } else {
@@ -229,15 +266,25 @@ struct BotSchedules: Sendable {
         try store.transaction {
             var rows = try list(botID:value.botID)
             guard let i = rows.firstIndex(of:value) else { throw Failure("任务已变化，请刷新后重试") }
+            if value.automation != nil { try retire(value) }
             rows.remove(at:i)
             try store.save(rows,for:"schedules-" + value.botID)
+        }
+    }
+
+    private func retire(_ item: BotSchedule) throws {
+        let wake = BotWake(store:store)
+        for event in try wake.list(botID:item.botID) where event.key.hasPrefix(item.keyPrefix) &&
+            [.pending,.failed,.interrupted].contains(event.status) {
+            try wake.cancel(id:event.id,botID:item.botID)
         }
     }
 
     /// Queue one occurrence per overdue rule. Persist the cursor AFTER enqueue:
     /// a retry after a crash uses the same deterministic event key.
     @discardableResult
-    func tick(botID:String, now:Date = Date()) throws -> Int {
+    func tick(botID:String, now:Date = Date(), workspace:Workspace? = nil,
+              project:String? = nil, endpoint:String? = nil) throws -> Int {
         try store.transaction {
             var rows = try list(botID:botID)
             guard !rows.isEmpty, try store.bots().contains(where:{ $0.id == botID && $0.enabled }) else { return 0 }
@@ -245,11 +292,36 @@ struct BotSchedules: Sendable {
             var count = 0
             for i in rows.indices {
                 let item = rows[i]
-                guard item.enabled, item.botID == botID, let fire = item.nextFire, fire <= now else { continue }
-                let next = try item.next(after:now)
-                let key = item.keyPrefix + String(Int64(fire.timeIntervalSince1970))
-                try wake.enqueue(botID:botID,key:key,kind:"schedule",prompt:item.prompt,at:fire,
+                guard item.enabled, item.botID == botID else { continue }
+                let fire: Date
+                let key: String
+                let kind: String
+                if let route = item.automation {
+                    guard project == item.project, endpoint == item.endpoint, let workspace,
+                          try route.matches(item,workspace:workspace,store:store) else { continue }
+                    if route.event != nil {
+                        guard try route.ready(workspace:workspace,store:store) else { continue }
+                        fire = now
+                    } else {
+                        guard let due = item.nextFire, due <= now else { continue }
+                        fire = due
+                    }
+                    kind = route.kind
+                    key = item.keyPrefix + route.generation + ":" + (route.event == nil ? String(Int64(fire.timeIntervalSince1970)) : "event")
+                } else {
+                    guard let due = item.nextFire, due <= now else { continue }
+                    fire = due
+                    key = item.keyPrefix + String(Int64(fire.timeIntervalSince1970))
+                    kind = "schedule"
+                }
+                let single = item.automation?.single == true
+                let next = try single ? nil : item.next(after:now)
+                try wake.enqueue(botID:botID,key:key,kind:kind,prompt:item.prompt,at:fire,
                                  project:item.project,endpoint:item.endpoint)
+                if single {
+                    rows[i].enabled = false
+                    rows[i].automation?.fired = true
+                }
                 rows[i].nextFire = next
                 rows[i].revision += 1
                 count += 1

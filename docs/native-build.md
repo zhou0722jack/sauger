@@ -12,7 +12,8 @@
 {"action":"capabilities","path":"."}
 {"action":"panel_open"}
 {"action":"device_list"}
-{"action":"device_set","device":"iphone","orientation":"portrait","zoom":100}
+{"action":"device_set","device":"iphone","orientation":"portrait","zoom":85}
+{"action":"preview_upsert","name":"计数器","entry_id":"入口 ID"}
 {"action":"entry_select","entry_id":"入口 ID"}
 {"action":"preview_run"}
 {"action":"preview_inspect","run_id":"预览 ID"}
@@ -30,9 +31,11 @@
 
 `preview_validate` 只校验兼容性。交互预览运行支持的项目子集，`preview_inspect` 返回模型文本、可用按钮 ID 和可编辑的非密码字段 ID。点击通过动作 ID 调用，滑动限预览内可上下滚动的视图，等待匹配模型文本，最长 5 秒。截图仅把预览内容保存为项目内新 PNG。不要输入机密。模型检查无法证明屏幕上每一项均可见。LiveProcess 只接受用户真实触控，不支持这些自动化操作。
 
-`native_run` 只接受当前项目源码。先检查 `capabilities`，再请求阶段 `auto` 或 `live_process`。检查 `ok`、`stage`、`launched`、`launched_native_binary`、`scene_activated` 和正数 `guest_pid`。`run_status` 和 `run_logs` 使用同一项目的 `run_id`。日志经过脱敏，`offset`、`limit` 按 UTF-8 字节计，按 `next_offset` 读取至 `has_more` 为假。启动前即开始采集，检查窗口挂载、前台状态、触控路径和进程退出码。`run_stop` 停止指定会话。重跑源码时重新请求 `native_run`。未启用 LiveProcess 时 `auto` 只能链接或签名打包，显式 `live_process` 返回错误。
+`native_run` 只接受当前项目源码。先检查 `capabilities`，再请求阶段 `auto` 或 `live_process`。检查 `ok`、`stage`、`launched`、`launched_native_binary`、`scene_activated` 和正数 `guest_pid`。`run_status` 和 `run_logs` 使用同一项目的 `run_id`。日志经过脱敏，`offset`、`limit` 按 UTF-8 字节计，按 `next_offset` 读取至 `has_more` 为假。启动前即开始采集扩展日志，记录加载失败和进程退出码。宿主请求嵌入原生场景后，不会因窗口状态或触控命中情况终止进程。`run_stop` 停止指定会话。重跑源码时重新请求 `native_run`。未启用 LiveProcess 时 `auto` 只能链接或签名打包，显式 `live_process` 返回错误。
 
-`signing_config` 请求打开项目签名设置。`signing_check` 预检，`native_compile` 编译，`export_unsigned_ipa` 或 `export_signed_ipa` 导出，`verify_signed_ipa` 按产物相对路径独立验签。用导出记录的 `run_id` 请求 `save_request`、`share_request` 或 `install_request`。安装需要已验签的开发签名包和[本机 HTTPS 首次设置](local-install.md)。
+`signing_config` 请求打开项目签名设置。`signing_check` 预检，`native_compile` 编译，`export_unsigned_ipa` 或 `export_signed_ipa` 导出，`verify_signed_ipa` 按产物相对路径独立验签。用导出记录的 `run_id` 请求 `save_request`、`share_request` 或 `install_request`。安装需要已验签的签名包，默认请求[远程 HTTPS 清单](local-install.md)。
+
+要展示测试包，使用 `ipa_test_upsert`，提供名称 `name`、本次导出的 `run_id`、`bundle_id` 和 `sha256`（完整的 `artifact_sha256`）。同名更新保留列表位置。已有副本用本轮 `ipa_list` 的 `ipa_id` 替代 `run_id`。
 
 `import_request` 请求系统选择器，`ipa_manage` 打开[项目副本](ipa-containers.md)。导入只保存副本。用本轮 `ipa_list` 列出的 `ipa_id` 请求 `ipa_run_request`，核对返回的运行阶段和 `run_id`。`requested` 只表示请求面板，不能据此判断已导入、保存、分享、安装或启动。原生容器运行不会安装到桌面。
 

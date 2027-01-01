@@ -1,7 +1,6 @@
 import Foundation
 #if SAUGER_LIVE_PROCESS && os(iOS)
 import DeviceShell
-import UIKit
 #endif
 
 // MARK: - Guest Launch Stage & Preflight Models
@@ -72,7 +71,7 @@ struct GuestRuntimePreflight: Equatable, Sendable {
     var summary: String {
         if allPassed {
             let team = hostTeamID ?? "未知"
-            return "宿主预检通过（Team ID \(team)）。扩展加载、场景挂载和触控仍待验证。"
+            return "宿主预检通过（Team ID \(team)）。扩展加载和场景激活仍待验证。"
         }
         return blockingReasons.joined(separator: "；")
     }
@@ -188,13 +187,6 @@ enum GuestRunnerEvent: Equatable, Sendable {
 
 // MARK: - GuestLaunchBackend Protocol & LiveProcessBridgeBackend
 
-enum GuestWindowState: String, Sendable {
-    case detached = "窗口未挂载"
-    case inactive = "窗口未处于前台活动状态"
-    case blocked = "场景触控路径受阻"
-    case interactive = "窗口挂载且触控命中原生场景"
-}
-
 private final class GuestExitReceipt: @unchecked Sendable {
     private let lock = NSLock()
     private var exits = [String: (Int32, String)]()
@@ -210,8 +202,6 @@ private final class GuestExitReceipt: @unchecked Sendable {
 }
 
 protocol GuestLaunchBackend: Sendable {
-    @MainActor func windowState(sessionID: String) -> GuestWindowState
-
     func probeRuntime(now: Date) -> LiveProcessProbeReport
     func launch(
         request: GuestLaunchRequest,
@@ -357,30 +347,6 @@ final class LiveProcessBridgeBackend: GuestLaunchBackend, @unchecked Sendable {
         #endif
     }
 
-    @MainActor
-    func windowState(sessionID: String) -> GuestWindowState {
-        #if SAUGER_LIVE_PROCESS && os(iOS)
-        guard let ptr = Self.copySceneViewControllerOpaque(sessionID: sessionID) else { return .detached }
-        let host = Unmanaged<UIViewController>.fromOpaque(ptr).takeRetainedValue()
-        guard host.parent != nil, let container = host.viewIfLoaded, let window = container.window,
-              let content = host.children.first?.viewIfLoaded, content.window === window,
-              content.isDescendant(of: container), !content.bounds.isEmpty else { return .detached }
-        guard window.windowScene?.activationState == .foregroundActive, !window.isHidden else { return .inactive }
-        guard content.isUserInteractionEnabled, !content.isHidden else { return .blocked }
-        // Probe the actual embedded scene, never a placeholder or the outer host.
-        // A keyboard or a floating control can obscure the center.
-        for (x, y) in [(0.5,0.5), (0.25,0.3), (0.75,0.3), (0.5,0.7)] {
-            let point = CGPoint(x: content.bounds.width*x, y: content.bounds.height*y)
-            let p = content.convert(point, to: window)
-            if window.bounds.contains(p), let target = window.hitTest(p, with: nil),
-               target === content || target.isDescendant(of: content) { return .interactive }
-        }
-        return .blocked
-        #else
-        return .detached
-        #endif
-    }
-
     /// Returns a +1 retained opaque pointer to `SGGuestSceneHostViewController` (as `UIViewController`)
     /// on iOS `-LiveProcess` builds. Caller must balance with `Unmanaged<UIViewController>.fromOpaque(ptr).takeRetainedValue()`.
     static func copySceneViewControllerOpaque(sessionID: String) -> UnsafeMutableRawPointer? {
@@ -415,6 +381,18 @@ enum GuestDiagnostic {
             if text.contains("[saugerliveprocess] launch error: chdir(") { return .dataAccess }
             if text.contains("[saugerliveprocess] sgbootstrapguestexecutable: failed to locate") { return .entry }
             return nil
+        }
+
+        // Scene activation can precede the extension's final bootstrap messages.
+        // After launch, only consider the extension's own diagnostic formats on actual exit.
+        static func delayedBootstrapFailure(_ line: String) -> Self? {
+            guard line.hasPrefix("[SaugerLiveProcess] ") else { return nil }
+            let message = line.dropFirst("[SaugerLiveProcess] ".count)
+            guard (message.hasPrefix("dlopen(") && message.contains(") failed:")) ||
+                    message.hasPrefix("launch error: chdir(") ||
+                    message.hasPrefix("SGBootstrapGuestExecutable: failed to locate ") ||
+                    message.hasPrefix("[DyldLVBypass] mmap recovery failed for ") else { return nil }
+            return detect(line)
         }
     }
 
@@ -456,9 +434,11 @@ final class GuestLogTailer: @unchecked Sendable {
     private var partial = Data()
     private var droppingLine = false
     private var failure: GuestDiagnostic.LoadFailure?
+    private var pendingExitFailure: GuestDiagnostic.LoadFailure?
     private var startup = true
     var loadFailure: GuestDiagnostic.LoadFailure? { lock.withLock { failure } }
-    func didMount() { lock.withLock { startup = false } }
+    var abnormalExitFailure: GuestDiagnostic.LoadFailure? { lock.withLock { failure ?? pendingExitFailure } }
+    func didFinishStartup() { lock.withLock { startup = false } }
 
     // A path, token, UTF-8 character or loader refusal can cross read boundaries.
     // Redact complete lines only. Never emit a fragment of an oversized line.
@@ -473,6 +453,11 @@ final class GuestLogTailer: @unchecked Sendable {
         var result = ""
         func flush() {
             let line = String(decoding: partial, as: UTF8.self)
+            // Guest output is untrusted. Never stop a running session based on a log line.
+            if !startup, let cause = GuestDiagnostic.LoadFailure.delayedBootstrapFailure(line),
+               pendingExitFailure == nil || cause == .sandbox {
+                pendingExitFailure = cause
+            }
             if startup, let cause = GuestDiagnostic.LoadFailure.detect(line) {
                 if failure == nil || cause == .sandbox { failure = cause }
                 result += cause.rawValue + "\n"
@@ -919,36 +904,9 @@ actor GuestNativeRunner {
             startedAt: now
         )
 
-        var previous: GuestWindowState?
-        var mounted = false
+        // Request embedding once. UIKit layout and hit testing are independent of process liveness.
         let rootPath = workspace.root.path
-        for attempt in 0..<80 {
-            guard !Task.isCancelled, launchToken == token, receipt.message(session.sessionID) == nil,
-                  backend.isRunning(sessionID: session.sessionID) else { break }
-            if attempt == 0 || (previous == .detached && attempt.isMultiple(of: 5)) {
-                await Self.notify(session, root: rootPath, state: "attach")
-            }
-            let state = await backend.windowState(sessionID: session.sessionID)
-            if let tailer = activeLogTailer {
-                pollLog(tailer)
-                if tailer.loadFailure != nil { break }
-            }
-            if previous != state { emitLog("[窗口] " + state.rawValue) }
-            if state == .interactive && previous == .interactive { mounted = true; break }
-            previous = state
-            try? await Task.sleep(for: .milliseconds(100))
-        }
-        guard mounted, !Task.isCancelled, launchToken == token, receipt.message(session.sessionID) == nil,
-              backend.isRunning(sessionID: session.sessionID) else {
-            let exit = receipt.message(session.sessionID)
-            let reason = backend.isRunning(sessionID: session.sessionID)
-                ? (previous == .interactive ? "原生场景触控未稳定" : (previous ?? .detached).rawValue) : "进程提前退出"
-            backend.terminate(sessionID: session.sessionID)
-            await Self.notify(session, root: rootPath, state: "failed")
-            guard launchToken == token, !Task.isCancelled else { throw CancellationError() }
-            throw startupFailure("启动失败 · " + reason, exit: exit)
-        }
-        await Self.notify(session, root: rootPath, state: "mounted")
+        await Self.notify(session, root: rootPath, state: "attach")
         if let tailer = activeLogTailer { pollLog(tailer) }
         guard launchToken == token, !Task.isCancelled, activeLogTailer?.loadFailure == nil, receipt.message(session.sessionID) == nil,
               backend.isRunning(sessionID: session.sessionID) else {
@@ -956,9 +914,9 @@ actor GuestNativeRunner {
             backend.terminate(sessionID: session.sessionID)
             await Self.notify(session, root: rootPath, state: "failed")
             guard launchToken == token, !Task.isCancelled else { throw CancellationError() }
-            throw startupFailure("原生场景挂载后进程已退出", exit: exit)
+            throw startupFailure("原生启动期间进程已退出", exit: exit)
         }
-        activeLogTailer?.didMount()
+        activeLogTailer?.didFinishStartup()
         activeSession = session
         setStage(.running)
         emitLog("[4/4 · 原生运行中] \(session.appName) 已激活原生场景（PID \(session.pid) · 分支 \(session.iosBranch)）。")
@@ -973,12 +931,13 @@ actor GuestNativeRunner {
                                         userInfo: ["root": root, "state": state])
     }
 
-    @discardableResult private func finishLogs() -> GuestDiagnostic.LoadFailure? {
+    @discardableResult private func finishLogs(exitCode: Int32? = nil) -> GuestDiagnostic.LoadFailure? {
         logTailerTask?.cancel()
         logTailerTask = nil
         guard let tailer = activeLogTailer else { return nil }
         if let text = tailer.readNewText(final: true) { emitLog(text) }
         activeLogTailer = nil
+        if let exitCode, exitCode != 0 { return tailer.abnormalExitFailure }
         return tailer.loadFailure
     }
 
@@ -1007,7 +966,7 @@ actor GuestNativeRunner {
               sessionID.isEmpty || current.sessionID == sessionID else {
             return
         }
-        let cause = finishLogs()
+        let cause = finishLogs(exitCode: exitCode)
         let safeReason = GuestDiagnostic.failure(load: cause, fallback: reason, exit: nil,
                                                  workspace: sessionRoot.map { URL(fileURLWithPath: $0) })
         activeSession = nil

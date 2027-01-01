@@ -69,7 +69,7 @@ struct EditorDocuments {
                 }
                 return .init(path:document.path, before:document.saved, after:document.text)
             }
-            try workspace.commit(edits)
+            try TurnSnapshot.editorSave(root:root) { try workspace.commit(edits) }
             return edits
         }
     }

@@ -19,7 +19,8 @@ final class RemoteTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let root = try await ProjectStore(documents: dir).create("demo").url
-        let config = root.appendingPathComponent(".git/config")
+        let git = try XCTUnwrap(ProjectLayout.descriptor(for: root).gitDirURL)
+        let config = git.appendingPathComponent("config")
         XCTAssertThrowsError(try GitOperations.remote(root, "origin"))
         _ = try GitOperations.remote(root, "set-origin", repository: "one/test")
         XCTAssertEqual(try GitOperations.remote(root, "origin"), "https://github.com/one/test.git")

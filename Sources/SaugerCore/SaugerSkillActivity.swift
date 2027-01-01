@@ -33,6 +33,13 @@ struct SaugerSkillActivity {
             }
             icon = "book"
         case "read_skill":
+            if let builtInTitle = trimmedTarget.flatMap({ $0.hasPrefix("builtin:") ? BuiltInWorkflowSkills.activityTitle(forBuiltInID: $0) : nil })
+                ?? (isRunning ? nil : BuiltInWorkflowSkills.activityTitle(forOutput: output)) {
+                action = isRunning ? "正在读取内置技能" : "读取内置技能"
+                detail = builtInTitle
+                icon = "book"
+                return
+            }
             let projectHeader = "Untrusted project skill · " + ProjectSkills.base + "/"
             let componentHeader = "Untrusted component skill · "
             let line = output.prefix(200).prefix { !$0.isNewline }
@@ -122,7 +129,20 @@ struct SaugerSkillActivity {
         "worker_approvals":"查看待审批请求", "worker_approve":"批准子代理合并", "worker_deny":"拒绝子代理合并",
         "bot_directory":"查看 Bot 通讯录", "bot_inbox":"查看 Bot 收件箱", "bot_read_mail":"读取 Bot 消息",
         "bot_send":"发送 Bot 消息", "bot_reply":"回复 Bot 消息",
-        "gate_create":"创建决策节点", "gate_list":"查看决策节点", "gate_resolve":"处理决策"
+        "item_list":"查看待办列表", "item_show":"查看待办详情", "item_create":"登记待办",
+        "item_update":"更新待办", "item_comment":"添加待办评论", "item_assign":"转交待办",
+        "item_cancel":"取消待办", "item_start":"启动待办", "item_wait":"登记待办等待",
+        "item_goal":"添加验收目标", "item_check":"登记验收结果", "item_link":"关联待办资源",
+        "item_complete":"验收结单",
+        "schedule_list":"查看本机计划", "schedule_create":"创建本机计划",
+        "schedule_update":"更新本机计划", "schedule_control":"控制本机计划",
+        "patrol_scan":"执行只读巡查", "patrol_list":"查看巡查建议", "patrol_decide":"处理巡查建议",
+        "build_history":"查看本机构建记录",
+        "bot_memory_search":"检索已确认记忆", "bot_memory_source":"查看记忆来源",
+        "bot_memory_propose":"提议保存 Bot 记忆", "bot_memory_correct":"提议修正 Bot 记忆",
+        "bot_memory_deduplicate":"提议合并重复记忆",
+        "gate_create":"创建决策节点", "gate_list":"查看决策节点", "gate_resolve":"处理决策",
+        "create_file_share_link":"生成文件分享链接"
     ]
 }
 

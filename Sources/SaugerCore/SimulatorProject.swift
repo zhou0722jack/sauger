@@ -193,7 +193,12 @@ enum SimulatorScanner {
     ]
     private static let sourceExtensions: Set<String> = ["swift", "c", "m", "cpp", "cc", "cxx", "mm"]
 
-    static func scan(workspace: Workspace) throws -> [SimulatorEntry] {
+    // Keep full-project page discovery off the UI actor even for explicit selections.
+    static func pages(in workspace: Workspace) async throws -> [SimulatorEntry] {
+        try scan(workspace: workspace, includePages: true)
+    }
+
+    static func scan(workspace: Workspace, includePages: Bool = false) throws -> [SimulatorEntry] {
         var folderFiles = [String: [String]]()
         var folderHasPlist = Set<String>()
         var pending = ["."]
@@ -243,11 +248,23 @@ enum SimulatorScanner {
                 var foundAppEntry: (file: String, typeName: String)?
                 var foundUIKitEntry: (file: String, typeName: String)?
                 var foundViewEntry: (file: String, typeName: String)?
+                var pages = [(String, String, SimulatorTargetKind)]()
 
-                for file in swiftFiles.prefix(16) {
+                for file in swiftFiles {
+                    try Task.checkCancellation()
                     guard let content = try? workspace.read(file) else { continue }
-                    if foundAppEntry == nil, let appType = detectSwiftUIApp(in: content) {
+                    if foundAppEntry == nil, content.contains("App"), let appType = detectSwiftUIApp(in: content) {
                         foundAppEntry = (file, appType)
+                    }
+                    if includePages {
+                        guard content.contains("View") else { continue }
+                        let source = stripCommentsLight(content) as NSString
+                        for match in pageTypes.matches(in: source as String, range: NSRange(location: 0, length: source.length)) {
+                            let name = source.substring(with: match.range(at: 1))
+                            let kind: SimulatorTargetKind = source.substring(with: match.range(at: 2)) == "View" ? .swiftUIView : .uikitApp
+                            pages.append((file, name, kind))
+                        }
+                        continue
                     }
                     if foundUIKitEntry == nil, let vcType = detectUIKitEntry(in: content) {
                         foundUIKitEntry = (file, vcType)
@@ -293,6 +310,17 @@ enum SimulatorScanner {
                         hasInfoPlist: hasPlist
                     ))
                 }
+                // A page keeps the same ID when a file sorts before it or a new App is added.
+                var pageIDs = Set<String>()
+                for (file, name, kind) in pages {
+                    let id = "\(folder)::\(file)::\(kind.rawValue)::\(name)"
+                    guard pageIDs.insert(id).inserted else { continue }
+                    discoveredForFolder.append(SimulatorEntry(
+                        id: id, displayName: name,
+                        folderPath: folder, entryFile: file, rootTypeName: name, kind: kind,
+                        sourceFiles: files, hasInfoPlist: hasPlist
+                    ))
+                }
                 entries.append(contentsOf: discoveredForFolder)
             } else if !files.isEmpty {
                 let firstFile = files[0]
@@ -318,7 +346,9 @@ enum SimulatorScanner {
             if lhsIsRoot != rhsIsRoot {
                 return lhsIsRoot
             }
-            return lhs.folderPath.localizedStandardCompare(rhs.folderPath) == .orderedAscending
+            let order = lhs.folderPath.localizedStandardCompare(rhs.folderPath)
+            if order != .orderedSame { return order == .orderedAscending }
+            return lhs.id < rhs.id
         }
     }
 
@@ -371,6 +401,10 @@ enum SimulatorScanner {
         }
         return out
     }
+
+    private static let pageTypes = try! NSRegularExpression(
+        pattern: #"\b(?:struct|class)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*[^{]*?\b(View|UIViewController)\b"#
+    )
 
     static func detectSwiftUIApp(in source: String) -> String? {
         let clean = stripCommentsLight(source)

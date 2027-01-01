@@ -134,6 +134,7 @@ final class TabletTests: XCTestCase {
         closeControls()
         app.descendants(matching:.any)["sidebar-1"].firstMatch.tap()
         terminal.tap()
+        if app.buttons["linux-park"].waitForExistence(timeout: 8) { app.buttons["linux-park"].tap() }
         let input = app.textFields["terminal-input"]
         XCTAssertTrue(input.waitForExistence(timeout:15))
         input.tap()

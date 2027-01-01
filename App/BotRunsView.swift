@@ -80,7 +80,7 @@ private struct RunSummary: View {
 }
 
 @MainActor
-private struct RunDetailPage: View {
+struct RunDetailPage: View {
     let bot: BotIdentity
     @ObservedObject var session: Session
     @State var run: BotRun
@@ -106,6 +106,7 @@ private struct RunDetailPage: View {
             } footer: {
                 Text("启动后会回到会话。失败的任务会阻塞依赖它的任务，其他分支仍可继续。")
             }
+            BotDeliveryBacklinks(session:session,source:.run(run.id))
             Section("任务 · \(run.jobs.count)") {
                 ForEach(run.jobs) { job in
                     DisclosureGroup {
