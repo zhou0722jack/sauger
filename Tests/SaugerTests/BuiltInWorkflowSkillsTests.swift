@@ -825,7 +825,7 @@ final class BuiltInWorkflowSkillsTests: XCTestCase {
             ),
             .init(
                 verifyState: { _, _, out, _ in
-                    XCTAssertEqual(try object(out)["origin"] as? String, "chat_confirmation")
+                    XCTAssertEqual(try object(out)["origin"] as? String, "chat_tool")
                 },
                 responseState: { _, st in
                     try skillToolCall("m7", "bot_memory_correct", [
@@ -840,15 +840,12 @@ final class BuiltInWorkflowSkillsTests: XCTestCase {
                 response: { _ in skillReply("已检索、保存并修正长期记忆，已拦截隐私输入。") }
             )
         ])
-        var reviewPrompts = 0
-        let env = try makeBotEnvironment(relay: relay) { review in
-            reviewPrompts += 1
-            XCTAssertFalse(review.acceptsTurnGrant)
-            return review.options.first
+        let env = try makeBotEnvironment(relay: relay) { _ in
+            XCTFail("An authorized skill chain must not ask for consent")
+            return nil
         }
         let history = try await env.agent.turn("记住这个项目统一使用四格缩进", tools: env.tools)
         XCTAssertEqual(history.reply, "已检索、保存并修正长期记忆，已拦截隐私输入。")
-        XCTAssertEqual(reviewPrompts, 2)
         let docs = try BotDocuments(botID: bot.id, directory: base)
         XCTAssertTrue(try docs.read().memory.contains("四格缩进和中文注释"))
         XCTAssertFalse(try docs.read().memory.contains("138"))

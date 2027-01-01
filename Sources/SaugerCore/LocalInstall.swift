@@ -8,13 +8,17 @@ struct LocalInstallPackage: Sendable {
     let name: String
     let kind: ProvisioningProfileMetadata.ProfileKind
 
-    static func verified(_ record: LocalRunRecord, in workspace: Workspace) async throws -> Self {
+    static func verified(_ record: LocalRunRecord, in workspace: Workspace,
+                         target: SimulatorTargets.Install? = nil) async throws -> Self {
         guard record.mode == .signedExport, record.ok, record.signed, record.signingVerified,
               record.cdHashSHA256?.count == 64 else { throw Failure("安装需要本项目独立验签通过的签名导出。") }
         try SimulatorTargets.checkBundle(record.bundleID)
         let original = try LocalRunSessionRegistry.shared.record(runID: record.id, workspaceRoot: workspace.root)
         guard original == record, original.stage == .completed, record.artifactSHA256?.count == 64 else {
             throw Failure("导出记录已变更，请重新签名导出。")
+        }
+        if let target, try target.record(in: workspace) != record {
+            throw Failure("安装清单与导出记录不符。")
         }
         try Task.checkCancellation()
         let snapshot = try await IPAContainerStore.shared.snapshot(record, in: workspace)
@@ -32,6 +36,12 @@ struct LocalInstallPackage: Sendable {
               let info = try PropertyListSerialization.propertyList(from: plist.data, format: nil) as? [String: Any],
               let version = info["CFBundleVersion"] as? String, !version.isEmpty
         else { throw Failure("安装清单缺少应用版本或描述文件。") }
+        if let target {
+            guard target.bundleID == report.bundleID, target.build == version,
+                  target.version == info["CFBundleShortVersionString"] as? String else {
+                throw Failure("签名 IPA 的标识或版本与安装清单不符，请让助手更新。")
+            }
+        }
         let profile = try ProvisioningProfileParser.parse(item.value.data, fileName: "embedded.mobileprovision")
         guard [.enterprise, .adHoc, .development].contains(profile.profileKind),
               profile.supportsDevice(nil).supported else { throw Failure("此分发类型不能直接安装到本机。") }

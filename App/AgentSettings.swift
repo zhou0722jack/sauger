@@ -23,12 +23,12 @@ struct AgentSettings: View {
     @State private var projectComponentCounts = (active: 0, total: 0)
 
     private var canConfigureMemory: Bool {
-        session.folder != nil && !session.endpoint.isEmpty
+        session.folder != nil && !session.chatEndpoint.isEmpty
     }
 
     private var memoryValue: String {
         guard session.folder != nil else { return "未选项目" }
-        guard !session.endpoint.isEmpty else { return "需先配置连接" }
+        guard !session.chatEndpoint.isEmpty else { return "需先配置连接" }
         return hasMemory ? "已配置" : "默认"
     }
 
@@ -165,7 +165,7 @@ struct AgentSettings: View {
         mcpCounts = (servers.filter(\.enabled).count, servers.count)
 
         let folder = session.folder
-        let endpoint = try? Connection.resolve(session.endpoint)
+        let endpoint = try? Connection.resolve(session.chatEndpoint)
         if let folder, let endpoint,
            let profile = try? ProjectMemory(root: folder, endpoint: endpoint).load() {
             hasMemory = !profile.notes.isEmpty || !profile.roles.isEmpty || !profile.allowedModels.isEmpty

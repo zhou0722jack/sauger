@@ -1,4 +1,4 @@
-#if defined(SAUGER_ISH)
+#if defined(SAUGER_ARM64)
 #include "SaugerLinux.h"
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -10,12 +10,12 @@
 // Called only after digest verification on a fresh, private staging directory.
 // The stream contains ordinary files/directories only. Guest symlinks and
 // device metadata never become host symlinks or device nodes.
-int sg_linux_install(const char *seed, const char *empty_directory) {
+int sg_debian_install(const char *seed, const char *empty_directory) {
+    size_t budget = 128 << 20;
     int dir = open(empty_directory, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
     if (dir < 0) return -1;
     gzFile stream = gzopen(seed, "rb");
     int result = -2;
-    size_t budget = 64 << 20;
     uint32_t header[2];
     char path[1024], chunk[16384];
     while (stream && gzread(stream, header, 8) == 8) {

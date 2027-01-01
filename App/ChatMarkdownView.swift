@@ -4,6 +4,7 @@ import UIKit
 struct ChatMarkdownView: View {
     let source: String
     var highlight: ChatHighlightPlan.MessageContext? = nil
+    @State private var cache = ChatMarkdown.BlockCache()
     @State private var selection: Target?
     @EnvironmentObject private var session: Session
     @State private var pendingURL: URL?
@@ -17,11 +18,12 @@ struct ChatMarkdownView: View {
     }
 
     var body: some View {
-        let blocks = ChatMarkdown.blocks(source)
+        let blocks = cache.blocks(source)
         let blockHighlights = highlight.map { ChatHighlightPlan.markdownBlockHighlights(for: source, context: $0) } ?? [:]
         VStack(alignment:.leading,spacing:9) {
             ForEach(blocks.indices,id:\.self) { index in
-                block(blocks[index], highlight: blockHighlights[index])
+                MarkdownBlock(item: blocks[index], highlight: blockHighlights[index], open: openLink)
+                    .equatable()
             }
         }
         .frame(maxWidth:.infinity,alignment:.leading)
@@ -56,6 +58,29 @@ struct ChatMarkdownView: View {
         shareTask = nil
     }
 
+    private func openLink(_ raw: String) {
+        switch ChatMarkdown.destination(raw) {
+        case .shareFile(let target):
+            presentShare(target)
+        case .blocked where raw.lowercased().hasPrefix("\(FileShareLink.scheme):"):
+            shareError = "此文件分享链接无效，或路径超出当前已授权范围。"
+        default:
+            selection = Target(raw:raw)
+        }
+    }
+}
+
+/// Unchanged blocks keep their attributed text while the tail is streaming.
+/// The action always resolves against the owning view's current Session.
+private struct MarkdownBlock: View, Equatable {
+    let item: ChatMarkdown.Block
+    let highlight: ChatHighlightPlan.BlockHighlight?
+    let open: (String) -> Void
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.item == rhs.item && lhs.highlight == rhs.highlight
+    }
+
     private func highlightColor(for emphasis: ChatHighlightPlan.Emphasis) -> Color {
         switch emphasis {
         case .searchMatch: return Color.yellow.opacity(0.38)
@@ -80,7 +105,8 @@ struct ChatMarkdownView: View {
         return Text(result)
     }
 
-    @ViewBuilder private func block(_ item:ChatMarkdown.Block, highlight blockHighlight: ChatHighlightPlan.BlockHighlight?) -> some View {
+    var body: some View {
+        let blockHighlight = highlight
         switch item {
         case .paragraph(let text):
             inline(text, highlight: blockHighlight)
@@ -225,19 +251,14 @@ struct ChatMarkdownView: View {
             .environment(\.openURL,OpenURLAction { url in
                 guard url.scheme == "sauger-chat", let index = Int(url.lastPathComponent),
                       runs.indices.contains(index), let raw = runs[index].link else { return .discarded }
-                switch ChatMarkdown.destination(raw) {
-                case .shareFile(let target):
-                    presentShare(target)
-                case .blocked where raw.lowercased().hasPrefix("\(FileShareLink.scheme):"):
-                    shareError = "此文件分享链接无效，或路径超出当前已授权范围。"
-                default:
-                    selection = Target(raw:raw)
-                }
+                open(raw)
                 return .handled
             })
     }
+}
 
-    private func presentShare(_ target: FileShareLink.Target) {
+private extension ChatMarkdownView {
+    func presentShare(_ target: FileShareLink.Target) {
         guard shareTask == nil else { return }
         let context: Session.ShareWorkspaceContext
         do {

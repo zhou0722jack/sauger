@@ -65,6 +65,19 @@ final class MainInterfaceTouchLayoutTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(attachButton.frame.width, 43.0)
         XCTAssertGreaterThanOrEqual(modelButton.frame.height, 43.0)
         XCTAssertFalse(attachButton.frame.intersects(modelButton.frame))
+        let usageButton = find("composer-context-usage")
+        func verifyComposerRow() {
+            let gap = usageButton.frame.minX - modelButton.frame.maxX
+            XCTAssertTrue(usageButton.isHittable)
+            XCTAssertGreaterThanOrEqual(gap, 0)
+            XCTAssertLessThanOrEqual(gap, 10)
+            XCTAssertEqual(modelButton.frame.midY, usageButton.frame.midY, accuracy: 1)
+            XCTAssertLessThanOrEqual(find("chat-input").frame.maxY, modelButton.frame.minY)
+            XCTAssertFalse(usageButton.frame.intersects(attachButton.frame))
+        }
+        verifyComposerRow()
+        usageButton.tap()
+        find("dismiss-context").tap()
 
         // Single-tap ChatActionPalette opens cleanly and verifies >= 44pt shortcuts and rows.
         chatActions.tap()
@@ -105,6 +118,7 @@ final class MainInterfaceTouchLayoutTests: XCTestCase {
         XCTAssertFalse(openSessions.frame.intersects(chatActions.frame))
         XCTAssertFalse(chatActions.frame.intersects(workspaceTray.frame))
         XCTAssertLessThanOrEqual(input.frame.maxY, window.frame.maxY)
+        verifyComposerRow()
 
         // Switch to Settings (Tab 3) in Portrait and verify sidebar toggle still opens/closes cleanly.
         if !sidebarSettings.isHittable {

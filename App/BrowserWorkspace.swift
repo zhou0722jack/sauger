@@ -9,7 +9,6 @@ final class SaugerBrowser: ObservableObject {
 
     @Published private(set) var tabs: [BrowserTab] = []
     @Published private(set) var activeTabID: UUID
-    @Published var searchEngine: BrowserSearchEngine = .bing
     @Published private(set) var isShutDown = false
 
     private let dataStore = WKWebsiteDataStore.nonPersistent()
@@ -190,16 +189,23 @@ private struct BrowserWorkspaceContent: View {
     @State private var showTabSwitcher = false
     @FocusState private var addressFocused: Bool
 
+    private var addressField: BrowserAddressField {
+        BrowserAddressField(
+            tab: tab,
+            addressText: $addressText,
+            addressFocused: $addressFocused,
+            submit: { submitAddress(on: tab) }
+        )
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             BrowserTopBar(
-                tab: tab,
                 tabCount: browser.tabs.count,
-                addressText: $addressText,
+                addressField: tab.showHomePage ? nil : addressField,
                 addressFocused: $addressFocused,
                 showingTabs: showTabSwitcher,
                 close: close,
-                submit: { submitAddress(on: tab) },
                 toggleTabs: {
                     addressFocused = false
                     withAnimation(.easeInOut(duration: 0.16)) {
@@ -232,11 +238,7 @@ private struct BrowserWorkspaceContent: View {
             }
 
             ZStack {
-                BrowserTabBody(
-                    browser: browser,
-                    tab: tab,
-                    dismissKeyboard: { addressFocused = false }
-                )
+                BrowserTabBody(tab: tab, homeField: addressField)
 
                 if showTabSwitcher {
                     BrowserTabSwitcherOverlay(
@@ -281,12 +283,15 @@ private struct BrowserWorkspaceContent: View {
             if !addressFocused { syncAddress(from: tab) }
         }
         .onChange(of: tab.showHomePage) { _, _ in
-            if !addressFocused { syncAddress(from: tab) }
+            addressFocused = false
+            syncAddress(from: tab)
         }
         .onChange(of: addressFocused) { _, focused in
             if focused {
                 let active = browser.activeTab
-                addressText = active.showHomePage ? "" : (active.currentURL?.absoluteString ?? active.lastRequestedURL?.absoluteString ?? "")
+                if !active.showHomePage {
+                    addressText = active.currentURL?.absoluteString ?? active.lastRequestedURL?.absoluteString ?? ""
+                }
             } else {
                 syncAddress(from: browser.activeTab)
             }
@@ -302,7 +307,7 @@ private struct BrowserWorkspaceContent: View {
         addressFocused = false
         showTabSwitcher = false
         do {
-            guard let destination = try BrowserAddressInput.resolve(input, engine: browser.searchEngine) else {
+            guard let destination = try BrowserAddressInput.resolve(input) else {
                 syncAddress(from: tab)
                 return
             }
@@ -315,13 +320,11 @@ private struct BrowserWorkspaceContent: View {
 }
 
 private struct BrowserTopBar: View {
-    @ObservedObject var tab: BrowserTab
     let tabCount: Int
-    @Binding var addressText: String
+    let addressField: BrowserAddressField?
     var addressFocused: FocusState<Bool>.Binding
     let showingTabs: Bool
     let close: () -> Void
-    let submit: () -> Void
     let toggleTabs: () -> Void
 
     var body: some View {
@@ -338,44 +341,11 @@ private struct BrowserTopBar: View {
             .accessibilityLabel("隐藏浏览器")
             .accessibilityHint("保留所有标签页并隐藏浏览器面板")
 
-            HStack(spacing: 5) {
-                leadingIcon
-                TextField("搜索或输入 HTTPS 网址", text: $addressText)
-                    .font(.system(size: 13.5))
-                    .foregroundStyle(Color.primary)
-                    .keyboardType(.webSearch)
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .submitLabel(.go)
-                    .focused(addressFocused)
-                    .onSubmit(submit)
-                    .accessibilityIdentifier("browser-address")
-                    .accessibilityLabel("地址或搜索栏")
-
-                if addressFocused.wrappedValue && !addressText.isEmpty {
-                    Button {
-                        addressText = ""
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundStyle(muted)
-                            .frame(width: 24, height: 28)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("清空输入")
-                }
+            if let addressField {
+                addressField
+            } else {
+                Spacer(minLength: 0)
             }
-            .padding(.leading, 9)
-            .padding(.trailing, 5)
-            .frame(maxWidth: .infinity, minHeight: 34, maxHeight: 34)
-            .background(surface, in: Capsule())
-            .overlay(
-                Capsule().stroke(
-                    addressFocused.wrappedValue ? mint.opacity(0.6) : Color.black.opacity(0.06),
-                    lineWidth: addressFocused.wrappedValue ? 1.2 : 0.8
-                )
-            )
 
             if addressFocused.wrappedValue {
                 Button("取消") {
@@ -411,19 +381,70 @@ private struct BrowserTopBar: View {
         .frame(height: 46)
         .background(Color.white)
     }
+}
+
+private struct BrowserAddressField: View {
+    @ObservedObject var tab: BrowserTab
+    @Binding var addressText: String
+    var addressFocused: FocusState<Bool>.Binding
+    let submit: () -> Void
+
+    private var isHome: Bool { tab.showHomePage }
+
+    var body: some View {
+        HStack(spacing: 5) {
+            leadingIcon
+            TextField("用 Google 搜索或输入 HTTPS 网址", text: $addressText)
+                .font(.system(size: isHome ? 16 : 13.5))
+                .foregroundStyle(Color(white: 0.14))
+                .keyboardType(.webSearch)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .submitLabel(.go)
+                .focused(addressFocused)
+                .onSubmit(submit)
+                .accessibilityIdentifier(isHome ? "browser-home-search" : "browser-address")
+                .accessibilityLabel("地址或搜索栏")
+
+            if addressFocused.wrappedValue && !addressText.isEmpty {
+                Button {
+                    addressText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 13))
+                        .foregroundStyle(muted)
+                        .frame(width: 24, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("清空输入")
+            }
+        }
+        .padding(.leading, isHome ? 15 : 9)
+        .padding(.trailing, isHome ? 10 : 5)
+        .frame(maxWidth: .infinity)
+        .frame(height: isHome ? 48 : 34)
+        .background(surface, in: Capsule())
+        .overlay(
+            Capsule().stroke(
+                addressFocused.wrappedValue ? mint.opacity(0.6) : Color.black.opacity(0.06),
+                lineWidth: addressFocused.wrappedValue ? 1.2 : 0.8
+            )
+        )
+    }
 
     @ViewBuilder private var leadingIcon: some View {
-        if tab.errorMessage != nil && !tab.showHomePage {
+        if tab.errorMessage != nil && !isHome {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.system(size: 11))
                 .foregroundStyle(.orange)
-        } else if !tab.showHomePage && tab.displayAddress != "" {
+        } else if !isHome && tab.displayAddress != "" {
             Image(systemName: "lock.fill")
                 .font(.system(size: 10.5))
                 .foregroundStyle(mint)
         } else {
             Image(systemName: "magnifyingglass")
-                .font(.system(size: 11.5))
+                .font(.system(size: isHome ? 16 : 11.5))
                 .foregroundStyle(muted)
         }
     }
@@ -571,9 +592,8 @@ private struct BrowserTabChip: View {
 }
 
 private struct BrowserTabBody: View {
-    @ObservedObject var browser: SaugerBrowser
     @ObservedObject var tab: BrowserTab
-    let dismissKeyboard: () -> Void
+    let homeField: BrowserAddressField
 
     var body: some View {
         VStack(spacing: 0) {
@@ -590,7 +610,11 @@ private struct BrowserTabBody: View {
                         dismiss: { tab.dismissError() }
                     )
                 }
-                BrowserHomeView(browser: browser, tab: tab, dismissKeyboard: dismissKeyboard)
+                homeField
+                    .frame(maxWidth: 560)
+                    .padding(.horizontal, 20)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.white)
             } else if tab.currentURL == nil && tab.errorMessage != nil && !tab.isLoading {
                 BrowserFullErrorView(
                     message: tab.errorMessage ?? "网页加载失败",
@@ -731,176 +755,6 @@ private struct BrowserFullErrorView: View {
     }
 }
 
-private struct BrowserHomeView: View {
-    @ObservedObject var browser: SaugerBrowser
-    @ObservedObject var tab: BrowserTab
-    let dismissKeyboard: () -> Void
-
-    @State private var query = ""
-    @FocusState private var searchFocused: Bool
-
-    var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                VStack(spacing: 8) {
-                    ZStack {
-                        Circle()
-                            .fill(mint.opacity(0.10))
-                            .frame(width: 48, height: 48)
-                        Image(systemName: "globe")
-                            .font(.system(size: 22, weight: .medium))
-                            .foregroundStyle(mint)
-                    }
-                    Text("内置浏览器")
-                        .font(.system(size: 18, weight: .semibold))
-                    Text("公开 HTTPS · 与当前会话 AI 共享页面")
-                        .font(.system(size: 12))
-                        .foregroundStyle(muted)
-                        .multilineTextAlignment(.center)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.top, 12)
-
-                VStack(spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: browser.searchEngine.symbol)
-                            .font(.system(size: 14))
-                            .foregroundStyle(muted)
-                        TextField("搜索 \(browser.searchEngine.title) 或输入 HTTPS 网址", text: $query)
-                            .font(.system(size: 14))
-                            .keyboardType(.webSearch)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                            .submitLabel(.go)
-                            .focused($searchFocused)
-                            .onSubmit(submitSearch)
-                            .accessibilityIdentifier("browser-home-search")
-                        if !query.isEmpty {
-                            Button(action: submitSearch) {
-                                Image(systemName: "arrow.right.circle.fill")
-                                    .font(.system(size: 19))
-                                    .foregroundStyle(mint)
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("前往")
-                        }
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(height: 42)
-                    .background(surface, in: RoundedRectangle(cornerRadius: 12))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12)
-                            .stroke(searchFocused ? mint.opacity(0.55) : Color.black.opacity(0.06), lineWidth: 1)
-                    )
-
-                    HStack(spacing: 6) {
-                        ForEach(BrowserSearchEngine.allCases) { engine in
-                            let selected = browser.searchEngine == engine
-                            Button {
-                                browser.searchEngine = engine
-                            } label: {
-                                Text(engine.title)
-                                    .font(.system(size: 12, weight: selected ? .semibold : .regular))
-                                    .foregroundStyle(selected ? .white : Color(white: 0.25))
-                                    .padding(.horizontal, 10)
-                                    .frame(height: 28)
-                                    .background(selected ? Color(white: 0.09) : surface, in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("常用站点")
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(muted)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 128), spacing: 10)], spacing: 10) {
-                        ForEach(BrowserAddressInput.quickLinks) { link in
-                            Button {
-                                openQuickLink(link.rawURL)
-                            } label: {
-                                HStack(spacing: 9) {
-                                    Image(systemName: link.symbol)
-                                        .font(.system(size: 14, weight: .medium))
-                                        .foregroundStyle(mint)
-                                        .frame(width: 26, height: 26)
-                                        .background(Color.white, in: RoundedRectangle(cornerRadius: 7))
-                                    VStack(alignment: .leading, spacing: 1) {
-                                        Text(link.title)
-                                            .font(.system(size: 13, weight: .medium))
-                                            .foregroundStyle(Color.primary)
-                                        Text(verbatim: link.subtitle)
-                                            .font(.system(size: 10.5))
-                                            .foregroundStyle(muted)
-                                            .minimumScaleFactor(0.85)
-                                    }
-                                    .lineLimit(1)
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 9)
-                                .background(surface, in: RoundedRectangle(cornerRadius: 11))
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-
-                HStack(alignment: .top, spacing: 8) {
-                    Image(systemName: "shield.lefthalf.filled")
-                        .font(.system(size: 13))
-                        .foregroundStyle(mint)
-                        .padding(.top, 1)
-                    Text("AI 可访问此页面并将可见信息发送给当前模型。所有标签页使用独立无痕存储，不与 Safari、PAT 或 GitHub 登录状态共享，且仅允许公开 HTTPS 访问。")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(muted)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(11)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(white: 0.975), in: RoundedRectangle(cornerRadius: 11))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 11)
-                        .stroke(Color.black.opacity(0.05), lineWidth: 0.8)
-                )
-            }
-            .padding(.horizontal, 16)
-            .padding(.bottom, 20)
-        }
-        .scrollDismissesKeyboard(.interactively)
-        .background(Color.white)
-    }
-
-    private func submitSearch() {
-        let input = query
-        searchFocused = false
-        dismissKeyboard()
-        do {
-            guard let destination = try BrowserAddressInput.resolve(input, engine: browser.searchEngine) else {
-                return
-            }
-            try tab.navigate(destination)
-            query = ""
-        } catch {
-            tab.reportInputError(error.localizedDescription)
-        }
-    }
-
-    private func openQuickLink(_ rawURL: String) {
-        searchFocused = false
-        dismissKeyboard()
-        do {
-            let request = try PublicWebRequest(rawURL)
-            try tab.navigate(request.url)
-        } catch {
-            tab.reportInputError(error.localizedDescription)
-        }
-    }
-}
-
 private struct BrowserTabSwitcherOverlay: View {
     @ObservedObject var browser: SaugerBrowser
     let dismiss: () -> Void
@@ -994,9 +848,11 @@ private struct BrowserTabSwitcherRow: View {
                         Text(verbatim: tab.displayTitle)
                             .font(.system(size: 14, weight: active ? .semibold : .medium))
                             .foregroundStyle(Color.primary)
-                        Text(verbatim: tab.showHomePage ? "搜索与常用站点" : (tab.displayAddress.isEmpty ? "等待加载" : tab.displayAddress))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(muted)
+                        if !tab.showHomePage {
+                            Text(verbatim: tab.displayAddress.isEmpty ? "等待加载" : tab.displayAddress)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(muted)
+                        }
                     }
                     .lineLimit(1)
                     Spacer(minLength: 0)

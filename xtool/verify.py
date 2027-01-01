@@ -10,6 +10,7 @@ import struct
 import zipfile
 import nyxian
 import local_sdk
+import skyphone
 
 ROOT = "Payload/Sauger.app/"
 NODE = "Frameworks/NodeMobile.framework/NodeMobile"
@@ -61,7 +62,7 @@ def string_arg(command):
     return command[offset:].split(b"\0", 1)[0].decode()
 
 
-def check_macho(data, main, native=False, library=None, lite=False):
+def check_macho(data, main, native=False, library=None, lite=False, phone=False):
     magic, arch, _, kind = struct.unpack_from("<4I", data)
     check((magic, arch, kind) == (0xfeedfacf, 0x100000c, 2 if main else 6), "arm64 Mach-O type")
     versions, deps, paths = [], [], []
@@ -76,7 +77,8 @@ def check_macho(data, main, native=False, library=None, lite=False):
         elif cmd == 0xd:
             check(not main and string_arg(raw) == "@rpath/" + (library or NODE[11:]), "install name")
     check(len(versions) == 1 and versions[0][0] == 2, "iPhoneOS platform")
-    check(versions[0][1] == 17 << 16 if main else versions[0][1] <= 17 << 16, "minimum iOS")
+    minimum = (27 if phone else 17) << 16
+    check(versions[0][1] == minimum if main else versions[0][1] <= minimum, "minimum iOS")
     check(not any("PrivateFrameworks" in dep for dep in deps), f"unexpected PrivateFrameworks link: {deps}")
     if lite:
         check(not any("NodeMobile" in dep for dep in deps), f"unexpected NodeMobile link in lite build: {deps}")
@@ -106,7 +108,7 @@ def check_macho(data, main, native=False, library=None, lite=False):
         if not lite:
             required_symbols.append(b"_sg_node_host")
             required_symbols.extend([b"_sg_linux_open", b"_sg_linux_read", b"_sg_linux_write",
-                                     b"_sg_linux_install", b"_sg_linux_close", b"_sg_linux_ports",
+                                     b"_sg_debian_install", b"_sg_linux_close", b"_sg_linux_ports",
                                      b"_sg_linux_resize"])
         for symbol in required_symbols:
             check(symbol in data, symbol)
@@ -317,6 +319,105 @@ def check_liveprocess(z, info, host_bundle, selected_sdk=None):
     return {"PlugIns/LiveProcess.appex/LiveProcess"}, set(files)
 
 
+def check_phone_executable(data, name, sdk):
+    magic, arch, _, kind = struct.unpack_from("<4I", data)
+    check((magic, arch, kind) == (0xfeedfacf, 0x100000c, 2), f"{name} arm64 executable")
+    check(name in (skyphone.ACTIVITY, skyphone.TUNNEL), "unknown phone extension")
+    activity = name == skyphone.ACTIVITY
+    version = sum(int(n) << shift for n, shift in zip(sdk.split("."), (16, 8, 0)))
+    deps, paths, builds = [], [], []
+    main = False
+    for cmd, raw in commands(data):
+        check(cmd != 0x1d, f"{name} must be unsigned")
+        if cmd == 0x32:
+            builds.append(struct.unpack_from("<III", raw, 8))
+        elif cmd == 0x80000028:
+            main = True
+        elif cmd == 0x8000001c:
+            paths.append(string_arg(raw))
+        elif cmd in (0xc, 0x80000018, 0x8000001f, 0x80000023):
+            deps.append(string_arg(raw))
+    check(main and builds == [(2, (17 if activity else 27) << 16, version)], f"{name} entry and SDK")
+    check(set(paths) == {"@executable_path/Frameworks", "@executable_path/../../Frameworks"}, f"{name} rpaths")
+    check(all(d.startswith(("/System/Library/Frameworks/", "/usr/lib/")) for d in deps), f"{name} public dependencies")
+    for framework in (("WidgetKit", "ActivityKit") if activity else ("NetworkExtension",)):
+        check(any(d.endswith(f"/{framework}.framework/{framework}") for d in deps), f"{name} {framework}")
+    markers = ((b"SkyPhoneWidget", b"SkyPhoneAttributes") if activity else
+               (b"_NSExtensionMain", b"NEPacketTunnelProvider", b"LocalPacketRoute",
+                b"_TtC14SkyPhoneTunnel20PacketTunnelProvider"))
+    check(b"NETunnelProviderManager" not in data, "extension must not manage VPN preferences")
+    check(all(marker in data for marker in markers), f"{name} implementation")
+
+
+def check_phone_info(info, name, report):
+    check(name in (skyphone.ACTIVITY, skyphone.TUNNEL), "unknown phone extension")
+    activity = name == skyphone.ACTIVITY
+    check(not re.search(r"\$[(\{]", str(info)), f"{name} unexpanded property")
+    expected = dict(CFBundleIdentifier=report["bundle"] + (".activity" if activity else ".tunnel"),
+                    CFBundleVersion=report["build"], CFBundleShortVersionString=report["version"],
+                    CFBundlePackageType="XPC!", CFBundleSupportedPlatforms=["iPhoneOS"], CFBundleExecutable=name,
+                    MinimumOSVersion="17.0" if activity else "27.0")
+    for key, value in expected.items():
+        check(info.get(key) == value, f"{name} {key}")
+    ext = ({"NSExtensionPointIdentifier": "com.apple.widgetkit-extension"} if activity else
+           {"NSExtensionPointIdentifier": "com.apple.networkextension.packet-tunnel",
+            "NSExtensionPrincipalClass": "SkyPhoneTunnel.PacketTunnelProvider"})
+    check(info.get("NSExtension") == ext, f"{name} extension registration")
+
+
+def check_phone(z, report):
+    meta = report.get("skyPhone")
+    if not meta:
+        check(skyphone.ATTRIBUTES not in report.get("files", {}), "missing activity metadata")
+        return set(), set()
+    native = meta["native"]
+    files = meta["files"]
+    sdk = meta["sdk"]
+    check(isinstance(native, bool) and re.fullmatch(r"\d+\.\d+(?:\.\d+)?", sdk), "phone build mode")
+    check(report.get("selectedSDK", {}).get("version", sdk) == sdk, "extension SDK selection")
+    check(report["target"] == ("arm64-apple-ios27.0" if native else "arm64-apple-ios17.0"), "phone deployment")
+    expected = {"Notices/SkyPhone/" + name for name in skyphone.NOTICES}
+    expected.add("SkydiveHero.png")
+    check(files.get("SkydiveHero.png") == skyphone.HERO_SHA256, "original SkyPhone artwork")
+    check(("entitlements" in meta) == native, "phone signing requirements")
+    if native:
+        check(set(meta["entitlements"]) == set(skyphone.SIGNING_FILES) and
+              all(re.fullmatch("[0-9a-f]{64}", d) for d in meta["entitlements"].values()), "VPN signing files")
+        check(not report.get("lite") and report.get("selectedSDK", {}).get("version") == skyphone.SDK_VERSION,
+              "native phone full SDK selection")
+        check(meta["modules"] == list(skyphone.MODULES) and meta["pins"] == skyphone.PINS, "native phone dependencies")
+        check(set(meta["inputs"]) == skyphone.required_files() and
+              all(re.fullmatch("[0-9a-f]{64}", value) for value in meta["inputs"].values()), "native input hashes")
+        for resource in skyphone.RESOURCES:
+            rel = "LuxTtsG2pResources.bundle/" + resource
+            expected.add(rel)
+            check(files.get(rel) == meta["inputs"]["resources/" + resource], rel)
+        expected.add("LuxTtsG2pResources.bundle/Info.plist")
+        resource_info = plistlib.loads(z.read(ROOT + "LuxTtsG2pResources.bundle/Info.plist"))
+        check(resource_info.get("CFBundleIdentifier") == report["bundle"] + ".luxg2p" and
+              resource_info.get("CFBundlePackageType") == "BNDL" and
+              resource_info.get("CFBundleVersion") == report["build"], "voice G2P bundle registration")
+        for name in skyphone.NATIVE_NOTICES:
+            expected.add("Notices/SkyPhone/" + name)
+        for path, digest in meta["inputs"].items():
+            if path.startswith("licenses/"):
+                rel = "Notices/SkyPhone/Dependencies/" + path.split("/", 1)[1]
+                check(files.get(rel) == digest, rel)
+                expected.add(rel)
+    bins = set()
+    for name in ([skyphone.ACTIVITY, skyphone.TUNNEL] if native else [skyphone.ACTIVITY]):
+        prefix = f"PlugIns/{name}.appex/"
+        bins.add(prefix + name)
+        expected.update((prefix + name, prefix + "Info.plist"))
+        check_phone_executable(z.read(ROOT + prefix + name), name, sdk)
+        check_phone_info(plistlib.loads(z.read(ROOT + prefix + "Info.plist")), name, report)
+    check(set(files) == expected, "phone resource list")
+    for rel, digest in files.items():
+        data = z.read(ROOT + rel)
+        check(data and hashlib.sha256(data).hexdigest() == digest, f"phone resource {rel}")
+    return bins, expected
+
+
 def verify(ipa, report):
     with zipfile.ZipFile(ipa) as z:
         check(z.testzip() is None, "ZIP CRC")
@@ -325,8 +426,11 @@ def verify(ipa, report):
         check(all(n.startswith(ROOT) and ".." not in n.split("/") and "\\" not in n for n in names), "Payload")
         items = {n[len(ROOT):] for n in names}
         lite = bool(report.get("lite"))
+        check((not lite) == ("linuxRunner" in report), "LinuxRunner build manifest")
         native = "nyxian" in report
         live_process = "liveProcess" in report
+        phone = bool(report.get("skyPhone", {}).get("native"))
+        phone_bins, phone_extra = check_phone(z, report)
         check(not (lite and native), "lite and nyxian are mutually exclusive")
         if lite:
             check(not any("NodeMobile" in n for n in names), "unexpected NodeMobile in lite IPA")
@@ -346,21 +450,33 @@ def verify(ipa, report):
             check(z.getinfo(ROOT + "Notices/orca/LICENSE.txt").file_size > 0, "orca license notice")
             mascots = expected_mascots
         base_items = {"Sauger", "Info.plist", "AppIcon.png"}
+        intents = report.get("appIntents", {})
+        if intents:
+            check(any(k.endswith(".actionsdata") and z.getinfo(ROOT + k).file_size for k in intents),
+                  "AppIntents metadata incomplete")
+            for path, digest in intents.items():
+                check(path.startswith("Metadata.appintents/") and
+                      hashlib.sha256(z.read(ROOT + path)).hexdigest() == digest, "AppIntents digest")
+            base_items.update(intents)
+        else:
+            print("Host has no AppIntents metadata. Shortcuts registration unverified.")
         if not lite:
             base_items |= {NODE, "Frameworks/NodeMobile.framework/Info.plist"}
-            base_items |= {"Alpine.gz", "Alpine.sha256"}
-            digest = hashlib.sha256(z.read(ROOT + "Alpine.gz")).hexdigest()
-            check(digest == z.read(ROOT + "Alpine.sha256").decode().strip() == report["ish"]["seed"],
-                  "Alpine rootfs seed SHA256")
-            for name in ("ish-LICENSE.md", "ish-LICENSE.IOS", "GPL-3.txt", "GPL-2.txt",
-                         "sources.txt", "alpine-packages.txt"):
-                check(z.getinfo(ROOT + "Notices/iSH/" + name).file_size > 0, name)
-            check(hashlib.sha256(z.read(ROOT + "Notices/iSH/sources.txt")).hexdigest() ==
-                  report["ish"]["sources"], "iSH source manifest")
+            base_items |= {"Debian.gz", "Debian.sha256"}
+            digest = hashlib.sha256(z.read(ROOT + "Debian.gz")).hexdigest()
+            check(digest == z.read(ROOT + "Debian.sha256").decode().strip() == report["linuxRunner"]["seed"],
+                  "Debian ARM64 rootfs seed SHA256")
+            runner = ROOT + "Notices/LinuxRunner/"
+            for name in ("runner-LICENSE.md", "runner-LICENSE.IOS", "runner-SOURCE_ORIGIN.txt",
+                         "runner-THIRD_PARTY_NOTICES.md", "GPL-3.txt", "GPL-2.txt"):
+                check(z.getinfo(runner + name).file_size > 0, name)
+            for name, key in (("runner-sources.txt", "sources"), ("debian-packages.txt", "packages")):
+                check(hashlib.sha256(z.read(runner + name)).hexdigest() == report["linuxRunner"][key], name)
         check({n for n in items if not n.startswith("Notices/")} ==
               base_items
               | {n for n in extra if not n.startswith("Notices/")}
               | {n for n in lp_extra if not n.startswith("Notices/")}
+              | {n for n in phone_extra if not n.startswith("Notices/")}
               | mascots,
               "app contents, signatures, frameworks")
         required_notices = (
@@ -381,7 +497,7 @@ def verify(ipa, report):
                 if f.read(4) in (bytes.fromhex("cffaedfe"), bytes.fromhex("cafebabe")):
                     binaries.add(item.filename[len(ROOT):])
                     check(mode & 0o111 == 0o111, item.filename + " executable")
-        expected_bins = {"Sauger"} | libs | lp_bins
+        expected_bins = {"Sauger"} | libs | lp_bins | phone_bins
         if not lite:
             expected_bins.add(NODE)
         check(binaries == expected_bins, "arm64 binaries")
@@ -390,7 +506,7 @@ def verify(ipa, report):
         expected = dict(CFBundleIdentifier=report["bundle"], CFBundleVersion=report["build"],
                         CFBundleShortVersionString=report["version"], CFBundleExecutable="Sauger",
                         CFBundlePackageType="APPL", CFBundleSupportedPlatforms=["iPhoneOS"],
-                        MinimumOSVersion="17.0", CFBundleDevelopmentRegion="zh-Hans",
+                        MinimumOSVersion="27.0" if phone else "17.0", CFBundleDevelopmentRegion="zh-Hans",
                         SaugerGitHubClientID=report["client"], UIDeviceFamily=[1, 2],
                         BGTaskSchedulerPermittedIdentifiers=[report["bundle"] + ".run.*"],
                         UIFileSharingEnabled=True, LSSupportsOpeningDocumentsInPlace=True,
@@ -407,7 +523,33 @@ def verify(ipa, report):
             check_macho(node, False)
             check(hashlib.sha256(node).hexdigest() == NODE_SHA256, "NodeMobile Xcode Release digest")
         data = z.read(ROOT + "Sauger")
-        check_macho(data, True, native, lite=lite)
+        check_macho(data, True, native, lite=lite, phone=phone)
+        if "skyPhone" in report:
+            check(info.get("NSSupportsLiveActivities") is True, "Live Activities opt-in")
+            deps = {string_arg(raw) for cmd, raw in commands(data)
+                    if cmd in (0xc, 0x80000018, 0x8000001f, 0x80000023)}
+            for framework in ("Metal", "MetalKit", "AVFAudio", "Speech", "AppIntents"):
+                check(any(dep.endswith(f"/{framework}.framework/{framework}") for dep in deps), framework)
+            check(any("/NetworkExtension.framework/" in dep for dep in deps) == phone, "VPN framework variant")
+            # Swift can inline the short artwork name. Check the compiled renderer and PNG separately.
+            for marker in (b"rotateGlass", b"shadeGlass", b"newLibraryWithSource:options:error:",
+                           b"_OBJC_CLASS_$_MTKView", b"_OBJC_CLASS_$_SFSpeechRecognizer", b"SkyPhoneShortcuts"):
+                check(marker in data, f"SkyPhone implementation {marker}")
+            if phone:
+                check(all(info.get(key) for key in skyphone.PERMISSIONS) and "audio" in info["UIBackgroundModes"],
+                      "native phone permissions")
+                declared = plistlib.dumps({key: info[key] for key in skyphone.PERMISSIONS})
+                check(hashlib.sha256(declared).hexdigest() == report["skyPhone"]["inputs"]["permissions.plist"],
+                      "native phone permission scope")
+                for marker in (b"_dh_session_send_touch", b"_dh_remote_session_create", b"_sauger_local_pairing_version",
+                               b"_sauger_readiness_version", b"_sauger_diagnostics_version",
+                               b"SkyLoopbackController", b"NETunnelProviderManager", b"PhoneProbeRouting", b"ExistingLocalRoute",
+                               b"SkyNativeDevice", b"SkyLocalVoice",
+                               b"ReplyVoice", b"ParadeeManager"):
+                    check(marker in data, f"native phone link {marker}")
+            else:
+                check(b"_dh_remote_session_create" not in data and b"SkyNativeDevice" not in data,
+                      "native device control in basic host")
         check(b"sauger-local-xtool/release-" not in data, "local build paths")
         check(b"https://nyxian.app/bootstrap/iPhoneOS26.5.sdk.zip" in data, "manual SDK preset")
         check(b"357fa38f5985f838998e9897b48b14c4adcd0e40241e12b5ef41b50bf75e5bbb" in data, "SDK archive pin")
@@ -438,7 +580,7 @@ def verify(ipa, report):
             version = report["selectedSDK"]["version"]
             expected = sum(int(n) << shift for n, shift in zip(version.split("."), (16, 8, 0)))
             check(actual == expected, f"LC_BUILD_VERSION SDK expected {version}, found 0x{actual:x}")
-            print(f"Verified Sauger Mach-O SDK {version} and minimum iOS 17.0")
+            print(f"Verified Sauger Mach-O SDK {version} and minimum iOS {info['MinimumOSVersion']}")
         if native:
             check_compiler_calls(data)
             check({b"_CCJobGetTypeID", b"_CCJobExecuteJob", b"_OBJC_CLASS_$_MDKPhaseEngine",
@@ -463,7 +605,7 @@ def verify(ipa, report):
         check(report["size"] < 25_000_000, f"lite IPA exceeds 25 MB budget: {report['size']} bytes")
         print(f"Verified unsigned Lite iOS 17 arm64 (no NodeMobile, no embedded WASI/frontend), native Git and WASI shell. {report['size']} bytes  SHA256 {digest}")
     else:
-        print(f"Verified unsigned iOS 17 arm64, NodeMobile, native Git and WASI. {report['size']} bytes  SHA256 {digest}")
+        print(f"Verified unsigned iOS {info['MinimumOSVersion']} arm64, NodeMobile, native Git and WASI. {report['size']} bytes  SHA256 {digest}")
 
 
 if __name__ == "__main__":
@@ -472,6 +614,8 @@ if __name__ == "__main__":
     parser.add_argument("--lite", action="store_true")
     parser.add_argument("--nyxian", action="store_true")
     parser.add_argument("--live-process", action="store_true")
+    parser.add_argument("--skyphone-native", action="store_true")
+    parser.add_argument("--output-dir", type=Path, help="Verify a dedicated build directory")
     parser.add_argument("--sdk-version", type=local_sdk.version_arg)
     args = parser.parse_args()
     if args.lite and args.nyxian:
@@ -490,13 +634,22 @@ if __name__ == "__main__":
         dist /= "mdk"
     elif live_process:
         dist /= "liveprocess"
+    if args.skyphone_native:
+        skyphone.check_options(True, None, args.sdk_version, lite, checking=True)
+        dist /= "skyphone-native"
     if args.sdk_version:
         dist /= "iphoneos-" + args.sdk_version
+    if args.output_dir:
+        dist = args.output_dir
     archive = dist / "Sauger-unsigned.ipa"
     metadata = json.loads((dist / "build.json").read_text())
     check(lite == bool(metadata.get("lite")), "lite build variant")
     check(native == ("nyxian" in metadata), "nyxian build variant")
     check(live_process == ("liveProcess" in metadata), "live-process build variant")
+    check(args.skyphone_native == bool(metadata.get("skyPhone", {}).get("native")), "phone variant")
+    if args.skyphone_native:
+        check(skyphone.signing_requirements(dist) == metadata["skyPhone"]["entitlements"],
+              "host and extension signing requirements")
     if args.sdk_version:
         check(metadata.get("selectedSDK", {}).get("version") == args.sdk_version and
               metadata.get("swiftBuildTasks") == ["Clang", "Swift", "link"], "selected SDK build evidence")

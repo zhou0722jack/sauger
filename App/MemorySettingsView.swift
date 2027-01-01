@@ -15,7 +15,7 @@ struct MemorySettingsView: View {
     @State private var showAllowlist = false
 
     private var changed: Bool { draft != baseline }
-    private var endpoint: URL? { try? Connection.resolve(session.endpoint) }
+    private var endpoint: URL? { try? Connection.resolve(session.chatEndpoint) }
 
     var body: some View {
         Group {
@@ -33,7 +33,7 @@ struct MemorySettingsView: View {
             if let store {
                 Section {
                     LabeledContent("项目", value: ProjectLayout.projectID(for: store.root))
-                    LabeledContent("主模型", value: session.activeModel.isEmpty ? "未配置" : session.activeModel)
+                    LabeledContent("主模型", value: session.composerModel.isEmpty ? "未配置" : session.composerModel)
                     Text(verbatim: store.endpoint.absoluteString)
                         .font(.caption.monospaced())
                         .foregroundStyle(muted)
@@ -165,7 +165,7 @@ struct MemorySettingsView: View {
                 .autocorrectionDisabled()
                 .textInputAutocapitalization(.never)
                 .accessibilityIdentifier("memory-allowlist")
-                ForEach(choices.filter { $0 != session.activeModel }, id: \.self) { model in
+                ForEach(choices.filter { $0 != session.composerModel }, id: \.self) { model in
                     let selected = draft.allowedModels.contains(model)
                     Button {
                         if selected { draft.allowedModels.removeAll { $0 == model } }
@@ -208,7 +208,7 @@ struct MemorySettingsView: View {
             showAllowlist = !baseline.allowedModels.isEmpty
             let existing = (try? RelayProfiles.list()) ?? []
             let models = existing.filter { $0.endpoint == endpoint.absoluteString }.map(\.model)
-            choices = Array(Set(models + session.availableModels.map(\.id) + [session.activeModel])).filter { !$0.isEmpty }.sorted()
+            choices = Array(Set(models + session.chatModels.map(\.id) + [session.composerModel])).filter { !$0.isEmpty }.sorted()
             store = saved
         } catch { self.error = error.localizedDescription }
     }

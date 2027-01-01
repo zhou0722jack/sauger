@@ -37,6 +37,8 @@
 
 要展示测试包，使用 `ipa_test_upsert`，提供名称 `name`、本次导出的 `run_id`、`bundle_id` 和 `sha256`（完整的 `artifact_sha256`）。同名更新保留列表位置。已有副本用本轮 `ipa_list` 的 `ipa_id` 替代 `run_id`。
 
+安装清单独立于测试与预览。使用 `ipa_install_list` 查询，`ipa_install_upsert(name, run_id, bundle_id, sha256)` 登记或同名更新指定的已验签 `export_signed_ipa` 产物，`ipa_install_remove(name)` 移除。核对 `version`、`build`、完整摘要和 `valid`。失效时需重新签名导出并更新。登记不会触发 `install_request`。
+
 `import_request` 请求系统选择器，`ipa_manage` 打开[项目副本](ipa-containers.md)。导入只保存副本。用本轮 `ipa_list` 列出的 `ipa_id` 请求 `ipa_run_request`，核对返回的运行阶段和 `run_id`。`requested` 只表示请求面板，不能据此判断已导入、保存、分享、安装或启动。原生容器运行不会安装到桌面。
 
 ## 调用 native_build

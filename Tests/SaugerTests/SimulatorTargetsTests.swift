@@ -31,34 +31,19 @@ final class SimulatorTargetsTests: XCTestCase {
         return (try Workspace(root), SimulatorTargets(root: root, fingerprint: "one", defaults: defaults), defaults)
     }
 
-    func testExpiredSignedExportIsNotInstallableButKeepsTestCopy() throws {
+    func testLegacySignedTestDoesNotPopulateInstalls() throws {
         let (ws, targets, defaults) = try fixture()
-        let registry = LocalRunSessionRegistry()
         let digest = String(repeating: "b", count: 64)
         let copy = IPAContainer(id: UUID(), importedAt: Date(), origin: .project, name: "Demo",
             bundleID: "org.test.demo", version: "2", build: "1", executable: "Demo", minimumOS: 0,
             hasSignatureCommand: true, fileCount: 2, byteCount: 300, sha256: digest, matchesBuildRecord: true)
-        let run = registry.create(action: "export_signed_ipa", mode: .signedExport, stage: .completed,
-            workspaceRoot: ws.root, projectName: "Test", targetPath: ".", bundleID: copy.bundleID)
-        _ = registry.update(runID: run.id, workspaceRoot: ws.root) {
-            $0.ok = true
-            $0.signed = true
-            $0.signingVerified = true
-            $0.artifactPath = "Demo.ipa"
-            $0.artifactSHA256 = digest
-            $0.cdHashSHA256 = String(repeating: "c", count: 64)
-        }
-        try targets.upsert(.init(name: "Demo", copy: copy, bundleID: copy.bundleID, sha256: digest, exportID: run.id))
+        try targets.upsert(.init(name: "Demo", copy: copy, bundleID: copy.bundleID, sha256: digest))
+        let key = try XCTUnwrap(defaults.dictionaryRepresentation().keys.first { $0.hasSuffix(".tests") })
+        var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(defaults.data(forKey: key))) as? [Object])
+        saved[0]["exportID"] = UUID().uuidString
+        defaults.set(try JSONSerialization.data(withJSONObject: saved), forKey: key)
         let reopened = SimulatorTargets(root: ws.root, fingerprint: "one", defaults: defaults)
-        let test = try XCTUnwrap(try reopened.tests().first)
-        XCTAssertEqual(test.installRecord(in: registry.signedExports(workspaceRoot: ws.root))?.id, run.id)
-        XCTAssertNil(test.installRecord(in: registry.signedExports(workspaceRoot: ws.root.deletingLastPathComponent())))
-        XCTAssertNil(test.installRecord(in: LocalRunSessionRegistry().signedExports(workspaceRoot: ws.root)))
-        for _ in 0..<LocalRunSessionRegistry.maxRetainedRuns {
-            registry.create(action: "preview_run", mode: .interactivePreview, stage: .completed,
-                workspaceRoot: ws.root, projectName: "Test", targetPath: ".", bundleID: "")
-        }
-        XCTAssertNil(test.installRecord(in: registry.signedExports(workspaceRoot: ws.root)))
+        XCTAssertTrue(try reopened.installs().isEmpty)
         XCTAssertEqual(try reopened.tests().first?.resolve(in: [copy]), copy)
     }
 

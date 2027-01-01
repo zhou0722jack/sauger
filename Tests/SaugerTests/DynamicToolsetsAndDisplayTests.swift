@@ -101,7 +101,8 @@ final class DynamicToolsetsAndDisplayTests: XCTestCase {
         XCTAssertEqual(Set(fields.keys), ["action", "path", "stage", "sdk", "run_id", "offset", "limit", "device", "orientation", "zoom", "entry_id", "target", "text", "direction", "timeout_ms", "ipa_id", "name", "bundle_id", "sha256", "install_mode"])
         XCTAssertEqual(params["required"] as? [String], ["action"])
         let actions = AppRuntimeTool.readOnlyActions.union(AppRuntimeTool.mutatingActions)
-        for action in ["preview_list", "preview_upsert", "preview_remove", "ipa_test_list", "ipa_test_upsert", "ipa_test_remove", "install_mode"] {
+        for action in ["preview_list", "preview_upsert", "preview_remove", "ipa_test_list", "ipa_test_upsert", "ipa_test_remove",
+                       "ipa_install_list", "ipa_install_upsert", "ipa_install_remove", "install_mode"] {
             XCTAssertTrue(AppRuntimeTool.panelActions.contains(action))
             XCTAssertTrue(guide.contains(action))
         }

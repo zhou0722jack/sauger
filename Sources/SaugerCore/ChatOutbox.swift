@@ -8,6 +8,66 @@ struct ChatOutbox: Codable {
         var text: String
         var skills: [String]
         var attachments: [UUID]
+        // The composer prepends built-in skills and quotes to text. Keep the
+        // boundary through queue persistence, independent of what the user typed.
+        // Older items have no boundary and use the legacy transcript parser.
+        var userTextOffset: Int?
+        // UTF-8 ranges of generated prefixes in a merged item. No copy of the
+        // quoted text is stored and the model prompt never uses these ranges.
+        var tabPrefixes: [Range<Int>]?
+
+        fileprivate var prefixRanges: [Range<Int>] {
+            if let tabPrefixes {
+                return tabPrefixes.filter { $0.lowerBound >= 0 && $0.upperBound <= text.utf8.count }
+            }
+            let end = userTextOffset ?? (text.utf8.count - ChatTabTitle.legacyQueueBody(in: text).utf8.count)
+            return end > 0 && end <= text.utf8.count ? [0..<end] : []
+        }
+
+        var tabPreview: String? {
+            if let tabPrefixes {
+                var start = 0
+                var preview = ""
+                for range in tabPrefixes + [text.utf8.count..<text.utf8.count] {
+                    guard range.lowerBound >= start, range.upperBound <= text.utf8.count else { return nil }
+                    let bytes = text.utf8.dropFirst(start).prefix(range.lowerBound - start)
+                    let body = ChatTabTitle.preview(String(decoding: bytes, as: UTF8.self))
+                    if !body.isEmpty {
+                        if !preview.isEmpty { preview += " " }
+                        preview += body
+                        if preview.count > 10 { break }
+                    }
+                    start = range.upperBound
+                }
+                return String(preview.prefix(11))
+            }
+            guard let userTextOffset, userTextOffset >= 0, userTextOffset <= text.utf8.count else { return nil }
+            if userTextOffset == 0 { return ChatTabTitle.preview(text) }
+            return ChatTabTitle.preview(String(decoding: text.utf8.dropFirst(userTextOffset), as: UTF8.self))
+        }
+
+        fileprivate mutating func replaceText(_ replacement: String) {
+            // Edits can shift or remove whole decorations. Only retain exact
+            // generated lines, never infer a new quote from the edited body.
+            let ranges = prefixRanges
+            if let last = ranges.last, !replacement.utf8.starts(with: text.utf8.prefix(last.upperBound)) {
+                var remaining = replacement.split(whereSeparator: \.isNewline)[...]
+                var retained = [Range<Int>]()
+                for range in ranges {
+                    let bytes = text.utf8.dropFirst(range.lowerBound).prefix(range.count)
+                    for line in String(decoding: bytes, as: UTF8.self).split(whereSeparator: \.isNewline) {
+                        guard let index = remaining.firstIndex(of: line) else { continue }
+                        let match = remaining[index]
+                        let start = replacement[..<match.startIndex].utf8.count
+                        retained.append(start..<(start + match.utf8.count))
+                        remaining = remaining[(index + 1)...]
+                    }
+                }
+                tabPrefixes = retained
+                userTextOffset = nil
+            }
+            text = replacement
+        }
         func validateMessage() throws {
             try ChatSlashCommandParser.requireOrdinaryMessage(text)
         }
@@ -19,7 +79,7 @@ struct ChatOutbox: Codable {
         }
     }
 
-    struct Tool: Codable {
+    struct Tool: Codable, Equatable {
         let id: String
         let name: String
         var failed: Bool?
@@ -97,7 +157,7 @@ struct ChatOutbox: Codable {
 
     @discardableResult
     mutating func enqueue(text: String, files selected: [ChatAttachment], skills: [String] = [],
-                          steer: Bool = false) throws -> Item {
+                          steer: Bool = false, userText: String? = nil) throws -> Item {
         guard sideQuestion != true || selected.isEmpty else { throw Failure("只读旁支暂不支持附件。") }
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         try ChatSlashCommandParser.requireOrdinaryMessage(text)
@@ -108,7 +168,10 @@ struct ChatOutbox: Codable {
             try ChatAttachment.validate(resolve(occupied.flatMap(\.attachments)) + selected)
         }
         for file in selected { files[file.id] = file }
-        let item = Item(id: UUID(), text: text, skills: skills, attachments: selected.map(\.id))
+        let body = userText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? text
+        let offset = body.isEmpty || text.hasSuffix(body) ? text.utf8.count - body.utf8.count : nil
+        let item = Item(id: UUID(), text: text, skills: skills, attachments: selected.map(\.id),
+                        userTextOffset: offset)
         if steer { steering.append(item) } else { waiting.append(item) }
         return item
     }
@@ -123,7 +186,7 @@ struct ChatOutbox: Codable {
         try ChatSlashCommandParser.requireOrdinaryMessage(text)
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                 !waiting[i].attachments.isEmpty || !waiting[i].skills.isEmpty else { throw Failure("消息不能为空") }
-        waiting[i].text = text
+        waiting[i].replaceText(text)
     }
 
     mutating func remove(_ id: UUID) throws { waiting.remove(at: try index(id)) }
@@ -153,8 +216,16 @@ struct ChatOutbox: Codable {
         try ChatAttachment.validate(resolve(attachments))
         let position = try index(first.id)
         var seen = Set<String>()
-        let merged = Item(id: UUID(), text: selected.map(\.text).joined(separator: "\n\n"),
-                          skills: selected.flatMap(\.skills).filter { seen.insert($0).inserted }, attachments: attachments)
+        let separator = "\n\n"
+        var base = 0
+        var prefixes = [Range<Int>]()
+        for item in selected {
+            prefixes += item.prefixRanges.map { (base + $0.lowerBound)..<(base + $0.upperBound) }
+            base += item.text.utf8.count + separator.utf8.count
+        }
+        let merged = Item(id: UUID(), text: selected.map(\.text).joined(separator: separator),
+                          skills: selected.flatMap(\.skills).filter { seen.insert($0).inserted }, attachments: attachments,
+                          tabPrefixes: prefixes)
         try merged.validateMessage()
         waiting.removeAll { ids.contains($0.id) }
         waiting.insert(merged, at: position)

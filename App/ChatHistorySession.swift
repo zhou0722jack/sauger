@@ -30,6 +30,7 @@ final class ChatHistoryController: ObservableObject {
     private var matchesByEntryIndex: [Int: [ChatHistorySearchEngine.Match]] = [:]
     private var searchTask: Task<Void, Never>?
     private var searchGeneration: UInt64 = 0
+    private var pendingSearchJump = false
     private var lastEntriesCount: Int = 0
     private var lastEntryID: UUID?
 
@@ -79,8 +80,7 @@ final class ChatHistoryController: ObservableObject {
 
         guard entriesChanged else { return }
         if state.isPresented, !ChatHistorySearchEngine.normalizedQuery(queryText).isEmpty {
-            let pendingJump = isSearching && (state.result.query != ChatHistorySearchEngine.normalizedQuery(queryText)
-                                              || state.result.scope != state.scope)
+            let pendingJump = isSearching && pendingSearchJump
             runSearch(query:queryText, scope:state.scope, entries:entries,
                       preferredMatchID:state.activeMatch?.id, emitJump:pendingJump)
         }
@@ -287,6 +287,11 @@ final class ChatHistoryController: ObservableObject {
         state.clearQuoteHighlight()
     }
 
+    func resumeFollowing() {
+        pendingSearchJump = false
+        state.resumeFollowing()
+    }
+
     func dismissNotice() {
         state.notice = nil
     }
@@ -378,6 +383,7 @@ final class ChatHistoryController: ObservableObject {
         searchTask?.cancel()
         searchTask = nil
         isSearching = false
+        pendingSearchJump = false
     }
 
     private func runSearch(
@@ -403,6 +409,7 @@ final class ChatHistoryController: ObservableObject {
 
         // Long-chat debounced off-main-thread search with strict generation & chat fencing.
         isSearching = true
+        pendingSearchJump = emitJump
         let snapshot = entries
         searchTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(110))
@@ -420,7 +427,8 @@ final class ChatHistoryController: ObservableObject {
                 }
                 self.isSearching = false
                 self.matchesByEntryIndex = computed.matchesByEntryIndex()
-                self.state.applySearchResult(computed, preferredMatchID: preferredMatchID, emitJump: emitJump)
+                self.state.applySearchResult(computed, preferredMatchID: preferredMatchID, emitJump: self.pendingSearchJump)
+                self.pendingSearchJump = false
             }
         }
     }

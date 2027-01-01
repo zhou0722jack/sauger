@@ -5,9 +5,16 @@
     <key>SaugerGitHubClientID</key>
     <string>$(SAUGER_GITHUB_CLIENT_ID)</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>点按麦克风后，用语音输入会话草稿。</string>
+    <string>手机助手在你开始语音后使用麦克风进行本机听写。切换到其他应用时可能继续监听，返回后轻点悬浮球即可停止。</string>
     <key>NSSpeechRecognitionUsageDescription</key>
-    <string>使用本机语音识别将听写内容转为文字，供你检查后发送。</string>
+    <string>在本机将语音转成文字。授权手机助手后，转写的指令会自动发送到当前中转站。</string>
+    <key>NSSupportsLiveActivities</key>
+    <true/>
+    <key>CFBundleURLTypes</key>
+    <array><dict>
+        <key>CFBundleURLName</key><string>Sauger.PhoneReply</string>
+        <key>CFBundleURLSchemes</key><array><string>sauger-phone</string></array>
+    </dict></array>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSExceptionDomains</key>
@@ -20,7 +27,7 @@
         </dict>
     </dict>
     <key>UIBackgroundModes</key>
-    <array><string>processing</string></array>
+    <array><string>processing</string><string>screen-capture</string></array>
     <key>BGTaskSchedulerPermittedIdentifiers</key>
     <array><string>$(PRODUCT_BUNDLE_IDENTIFIER).run.*</string></array>
     <key>UISupportedInterfaceOrientations~ipad</key>

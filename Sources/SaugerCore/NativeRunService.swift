@@ -176,6 +176,11 @@ struct LocalRunRecord: Codable, Identifiable, Equatable, Sendable {
     let startedAt: Date
     var updatedAt: Date
 
+    var isVerifiedSignedExport: Bool {
+        mode == .signedExport && stage == .completed && ok && signed && signingVerified &&
+            artifactPath?.hasSuffix(".ipa") == true && cdHashSHA256?.count == 64 && artifactSHA256?.count == 64
+    }
+
     func toObject() -> Object {
         let iso = ISO8601DateFormatter()
         let verifiedSigned = signed && signingVerified && (cdHashSHA256?.count == 64)
@@ -385,21 +390,6 @@ final class LocalRunSessionRegistry: @unchecked Sendable {
             throw Failure("该本机运行任务（\(runID)）不属于当前工作区或不存在，已拒绝跨工作区访问。")
         }
         return entry.record
-    }
-
-    /// A persisted test copy may outlive its signed export. This snapshot only
-    /// controls the UI. Submission still rechecks the record and the actual IPA.
-    func signedExports(workspaceRoot: URL) -> [String: LocalRunRecord] {
-        let owner = Self.canonicalKey(workspaceRoot)
-        lock.lock()
-        defer { lock.unlock() }
-        return entries.compactMapValues { item in
-            let record = item.record
-            guard item.ownerRoot == owner, record.mode == .signedExport, record.stage == .completed,
-                  record.ok, record.signed, record.signingVerified, record.artifactPath != nil,
-                  record.cdHashSHA256?.count == 64, record.artifactSHA256?.count == 64 else { return nil }
-            return record
-        }
     }
 
     /// The simulator can compare a selected IPA against the originating build
@@ -1365,7 +1355,8 @@ enum AppRuntimeTool {
         "preview_run", "preview_stop", "preview_rerun", "preview_inspect", "preview_screenshot",
         "preview_tap", "preview_input", "preview_swipe", "preview_wait", "signing_config",
         "ipa_list", "ipa_manage", "ipa_run_request", "import_request", "save_request", "share_request", "install_request",
-        "preview_list", "preview_upsert", "preview_remove", "ipa_test_list", "ipa_test_upsert", "ipa_test_remove", "install_mode"
+        "preview_list", "preview_upsert", "preview_remove", "ipa_test_list", "ipa_test_upsert", "ipa_test_remove",
+        "ipa_install_list", "ipa_install_upsert", "ipa_install_remove", "install_mode"
     ]
     static let mutatingActions: Set<String> = panelActions.union([
         "native_compile", "export_unsigned_ipa", "export_signed_ipa", "native_run", "run_stop"
@@ -1381,7 +1372,8 @@ enum AppRuntimeTool {
     For export use export_unsigned_ipa or, when explicitly requested, signing_check then export_signed_ipa. Check signed, signing_verified, artifact_path and artifact_sha256. Pass the exported artifact_path as path to verify_signed_ipa and check verified.
     preview_validate checks compatibility only. Use panel_open, panel_status, device_list, device_set(device=iphone|ipad|custom id, orientation=portrait|landscape, zoom=25..100 percent of fit), entry_select(entry_id from capabilities), preview_run, preview_rerun, preview_stop, panel_close. The pane shows a single device. Rotation and resizing keep state. For native rerun stop the old run then repeat native_run.
     For a running supported preview only, use its run_id with preview_inspect, preview_tap(target=action ID), preview_input(target=binding ID, text=non-secret), preview_swipe(direction=up|down), preview_wait(text=expected visible model text, timeout_ms<=5000), preview_screenshot (workspace PNG). No native touch injection, inspection or screenshot. Do not send secrets. Use run_logs with offset and limit in bytes.
-    Maintain the two named lists in this project proactively. Inspect preview_list and ipa_test_list. For each page to show use preview_upsert(name, entry_id from capabilities with the intended root_type). Use preview_run(entry_id) to show it now. After each requested test build use ipa_test_upsert(name, run_id, bundle_id, sha256=artifact_sha256) from that exact successful export. For an existing imported copy use ipa_test_upsert(name, ipa_id, bundle_id, sha256) from this turn's ipa_list, checking version and build. Reuse the name to update. Remove obsolete entries via preview_remove(name) or ipa_test_remove(name). Never guess a target, select Sauger, use a historical copy by name, or ask users to search the library. Default zoom is 85% of fit.
+    Maintain three independent named lists for the current project. Inspect preview_list, ipa_test_list and ipa_install_list. For each page to show use preview_upsert(name, entry_id from capabilities with the intended root_type). Use preview_run(entry_id) to show it now. After each requested test build use ipa_test_upsert(name, run_id, bundle_id, sha256=artifact_sha256) from that exact successful export. For an existing imported copy use ipa_test_upsert(name, ipa_id, bundle_id, sha256) from this turn's ipa_list, checking version and build. Reuse the name to update. Remove obsolete entries via preview_remove(name) or ipa_test_remove(name). Never guess a target, select Sauger, use a historical copy by name, or ask users to search the library. Default zoom is 85% of fit.
+    For requested installation targets use ipa_install_upsert(name, run_id, bundle_id, sha256=artifact_sha256) from that exact completed export_signed_ipa with signed=true and signing_verified=true. Reuse the name to update or call ipa_install_remove(name). Check version, build, sha256 and valid in ipa_install_list. If stale after file changes, eviction or restart, obtain a fresh verified export and update the target. Never substitute build history, a test copy, a path or ipa_id. Registration does not request installation. Only registered targets appear under Install IPA.
     signing_config requests project settings and local certificate setup. import_request requests the system picker. ipa_manage opens the workspace library. Use ipa_run_request only with an exact ipa_id from this turn's ipa_list. Never pass external IPA paths to native_run. save_request, share_request and install_request take a successful export run_id. Only verified signed exports can request installation. The default remote HTTPS manifest receives only name, bundle ID, build and a temporary loopback URL on user install. IPA and credentials stay local. Only on explicit request use action=install_mode with install_mode=local or remote for this project. Leave file selection, secrets, system prompts and trust settings to the user. A request never proves import, launch, saving, sharing or installation.
     """
 
@@ -1478,6 +1470,7 @@ enum AppRuntimeTool {
             let fingerprint = try BotWorkspace.directoryFingerprint(workspace.root)
             let command = args.mapValues { String(describing: $0) }
             let scope = action == "install_mode" ? "切换当前项目安装方式为 \(command["install_mode"] ?? "")。远程清单只接收应用名称、标识、构建版本和本机临时地址。此操作不会启动安装。" :
+                action.hasPrefix("ipa_install_") ? "仅操作当前项目的独立安装清单，核对签名导出记录、标识、版本与摘要。不会发起安装、上传文件或修改测试清单。" :
                 action.hasPrefix("ipa_") ? "仅操作当前项目 IPA 库和测试清单。列表提供名称、标识、版本、摘要和副本 ID，登记导出时会在本机保留对应副本。" :
                 action == "preview_screenshot" ? "仅截取当前预览内容，在项目内新建 PNG，可能包含敏感界面信息。" :
                 "仅操作当前项目。预览界面和诊断结果可能返回模型，导入、分享、安装及签名设置须在设备上继续。"

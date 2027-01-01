@@ -138,9 +138,9 @@ struct SaugerSkillActivity {
         "schedule_update":"更新本机计划", "schedule_control":"控制本机计划",
         "patrol_scan":"执行只读巡查", "patrol_list":"查看巡查建议", "patrol_decide":"处理巡查建议",
         "build_history":"查看本机构建记录",
-        "bot_memory_search":"检索已确认记忆", "bot_memory_source":"查看记忆来源",
-        "bot_memory_propose":"提议保存 Bot 记忆", "bot_memory_correct":"提议修正 Bot 记忆",
-        "bot_memory_deduplicate":"提议合并重复记忆",
+        "bot_memory_search":"检索已保存记忆", "bot_memory_source":"查看记忆来源",
+        "bot_memory_propose":"保存 Bot 记忆", "bot_memory_correct":"修正 Bot 记忆",
+        "bot_memory_deduplicate":"合并重复记忆",
         "gate_create":"创建决策节点", "gate_list":"查看决策节点", "gate_resolve":"处理决策",
         "create_file_share_link":"生成文件分享链接"
     ]

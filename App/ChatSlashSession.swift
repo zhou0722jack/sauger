@@ -110,8 +110,8 @@ extension Session {
 
     /// Snapshot of context usage and compaction feedback shown alongside the composer.
     func currentContextUsageSnapshot() -> ChatContextUsageSnapshot {
-        let hasModel = !endpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && !activeModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasModel = !chatEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !composerModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let feedback: ChatCompactionFeedback
         if compacting && compactionFeedback.phase != .running {
             feedback = .running(

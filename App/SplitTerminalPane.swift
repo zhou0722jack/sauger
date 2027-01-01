@@ -82,14 +82,14 @@ final class SplitTerminalController: ObservableObject, Identifiable {
         if workspaceMode == .botIsolated {
             self.transcript = "Sauger · Bot 独立工作空间终端\n输入 help 查看命令。仅限当前 Bot 的隔离安全目录，私有配置与凭据已受保护。\n"
             if shell.restrictedLinuxAvailable {
-                self.transcript += "受限 Alpine 可用。linux uname -m 或 linux check 文件名。只读单文件，禁网，不保留环境。\n"
+                self.transcript += "受限 Debian ARM64 可用。linux uname -m 或 linux check 文件名。只读单文件，禁网，不保留环境。\n"
             }
         } else {
             self.transcript = "Sauger · 轻量终端 · \(scopeTitle)\n输入 help 查看命令。项目 Git 在这里执行。\n"
             if Shell.linuxAvailable {
                 self.transcript += "可恢复已挂起的会话或新建 Linux。/workspace 实时读写当前项目，支持联网。软件包与本项目模型共用，请勿保存凭据。\n"
             } else {
-                self.transcript += "Linux 不可用：此构建缺少 iSH 或 Alpine，已使用轻量终端。\n"
+                self.transcript += "Linux 不可用：此构建缺少 Linux 资源，已使用轻量终端。\n"
             }
         }
     }
@@ -99,7 +99,7 @@ final class SplitTerminalController: ObservableObject, Identifiable {
     func openDefaultSession() {
         guard !opened, !closed else { return }
         opened = true
-        if linuxEnabled { run(override: "linux", display: "启动 Alpine Linux…") }
+        if linuxEnabled { run(override: "linux", display: "启动 Debian ARM64…") }
     }
 
     func requestFocus() {
@@ -636,7 +636,7 @@ struct LinuxTerminalBar: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 if controller.activeLinux, let id = controller.sessionID {
-                    Text("Alpine #\(id)").font(.caption.monospaced())
+                    Text("Linux #\(id)").font(.caption.monospaced())
                     if controller.pty?.model == true {
                         Button("交还模型") { returnID = id; confirmReturn = true }
                             .accessibilityIdentifier("linux-return")

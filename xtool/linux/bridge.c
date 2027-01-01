@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// iSH's kernel=ish embedding entry points, as in AppDelegate.m and
-// TerminalViewController.m. PID 1 is a reaper, never a user-controlled shell.
+// LinuxRunner CLI bridge. PID 1 reaps exited tasks and never runs a shell.
 #include "SaugerLinux.h"
 #include <arpa/inet.h>
 #include <unistd.h>
@@ -13,6 +12,18 @@
 #include "fs/devices.h"
 #include "fs/poll.h"
 #include "fs/real.h"
+#include "fs/dev.h"
+#include "fs/path.h"
+static void create_some_device_nodes(void) {
+    static const struct { const char *path; int major, minor; } nodes[] = {
+        {"/dev/null", MEM_MAJOR, DEV_NULL_MINOR}, {"/dev/zero", MEM_MAJOR, DEV_ZERO_MINOR},
+        {"/dev/full", MEM_MAJOR, DEV_FULL_MINOR}, {"/dev/random", MEM_MAJOR, DEV_RANDOM_MINOR},
+        {"/dev/urandom", MEM_MAJOR, DEV_URANDOM_MINOR}, {"/dev/tty", TTY_ALTERNATE_MAJOR, DEV_TTY_MINOR},
+        {"/dev/ptmx", TTY_ALTERNATE_MAJOR, DEV_PTMX_MINOR},
+    };
+    for (size_t i = 0; i < sizeof(nodes) / sizeof(*nodes); i++)
+        generic_mknodat(AT_PWD, nodes[i].path, S_IFCHR | 0666, dev_make(nodes[i].major, nodes[i].minor));
+}
 
 extern const struct fs_ops sg_workspace_fs;
 extern int do_wait(int type, pid_t_ pid, struct siginfo_ *info, struct rusage_ *usage, int flags);
@@ -245,11 +256,6 @@ static void refresh_dns(void) {
     }
 }
 
-static void *failed_start(void *arg) {
-    current = arg;
-    do_exit(126 << 8);
-}
-
 int sg_linux_open(const char *root, const char *workspace, const char *cwd,
                   const char *command, const char *socket_prefix, int mode, sg_linux **result) {
     bool restricted = mode == SG_LINUX_RESTRICTED;
@@ -294,7 +300,8 @@ int sg_linux_open(const char *root, const char *workspace, const char *cwd,
     struct fd *dir = generic_open(cwd, O_RDONLY_|O_DIRECTORY_, 0);
     if (IS_ERR(dir)) { err = PTR_ERR(dir); goto fail; }
     fs_chdir(current->fs, dir);
-    static const char common[] = "HOME=/root\0USER=root\0SHELL=/bin/sh\0LANG=C.UTF-8\0"
+    static const char common[] = "HOME=/root\0USER=root\0LANG=C.UTF-8\0"
+        "SHELL=/bin/bash\0"
         "NODE_OPTIONS=--jitless\0"
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\0";
     char env[sizeof(common) + 32] = {};
@@ -302,22 +309,25 @@ int sg_linux_open(const char *root, const char *workspace, const char *cwd,
     memcpy(env + strlen(env) + 1, common, sizeof(common));
     char args[32800] = "/bin/sh\0-c\0";
     if (*command) strcpy(args + 11, command);
-    else args[9] = 'i';
-    err = do_execve("/bin/sh", *command ? 3 : 2, args, env);
+    // Keep readline, history and completion in the user-facing PTY. Model
+    // commands retain the /bin/sh -c ABI (Debian dash) and original quoting.
+    if (!*command)
+        err = do_execve("/bin/bash", 2, "/bin/bash\0-i\0", env);
+    else
+        err = do_execve("/bin/sh", 3, args, env);
     if (err < 0) goto fail;
     lock(&pids_lock);
     s->next = jobs;
     jobs = s;
     unlock(&pids_lock);
+    if ((err = task_start(current)) < 0) goto fail;
     *result = s;
-    task_start(current);
     current = NULL;
     return 0;
 
 fail:
     if (current && current != init_task) {
-        pthread_t t;
-        if (!pthread_create(&t, NULL, failed_start, current)) pthread_join(t, NULL);
+        task_discard_unstarted(current);
     }
     current = NULL;
     sg_linux_close(s);
@@ -346,7 +356,7 @@ int sg_linux_read(sg_linux *s, void *data, size_t capacity,
     lock(&s->tty->lock);
     *waiting = s->tty->sg_readers > 0 && !s->tty->bufsize;
     unlock(&s->tty->lock);
-    // BusyBox ash uses poll(2) before reading its controlling terminal.
+    // Bash uses poll(2) before reading its controlling terminal.
     if (!*waiting) {
         lock(&s->tty->fds_lock);
         struct fd *fd;

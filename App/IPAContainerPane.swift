@@ -46,7 +46,6 @@ struct IPAContainerPane: View {
     @ObservedObject var controller: SplitSimulatorController
     private let store = IPAContainerStore.shared
     @State private var records = [IPAContainer]()
-    @State private var products = [IPAContainerStore.Product]()
     @State private var selected: UUID?
     @State private var picking = false
     @State private var anchor = IPAPickerAnchor.Reference()
@@ -56,7 +55,6 @@ struct IPAContainerPane: View {
     @State private var message = ""
     @State private var failed = false
     @State private var showCapabilities = false
-    @State private var showProjectProducts = false
     #if SAUGER_LIVE_PROCESS
     @State private var liveProcessProbe: LiveProcessProbeReport?
     @State private var liveProcessPingResult: LiveProcessPingResult?
@@ -271,43 +269,6 @@ struct IPAContainerPane: View {
             }
 
             Divider()
-
-            DisclosureGroup("本项目构建产物（\(products.count)）", isExpanded: $showProjectProducts) {
-                VStack(alignment: .leading, spacing: 8) {
-                    if products.isEmpty {
-                        Text("暂无 IPA。可在签名与导出面板导出后刷新，或直接从源码运行。")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                    } else {
-                        ForEach(products) { product in
-                            Button {
-                                perform("正在校验项目产物") { workspace in
-                                    let item = try await store.add(product, in: workspace)
-                                    selected = item.id
-                                    return "已保存项目副本，未运行"
-                                }
-                            } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Label(URL(fileURLWithPath: product.id).lastPathComponent, systemImage: "plus.circle")
-                                        .font(.footnote.weight(.medium))
-                                    Text(verbatim: product.id)
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                    Text(product.modified.formatted())
-                                        .font(.caption2)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(10)
-                                .background(Color.white, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-                .padding(.top, 6)
-            }
-            .font(.footnote.weight(.medium))
 
             Text("只选择你有权管理的 IPA。支持单架构或含 arm64 切片的 Fat IPA，压缩包 512 MiB、单文件 256 MiB、解包总量 1 GiB。准备运行容器仅在独立 Runtime 目录内完成解包、Dylib 化与本机重签，原始 IPA 保持只读不变。")
                 .font(.caption2)
@@ -544,7 +505,6 @@ struct IPAContainerPane: View {
                 let workspace = try Workspace(controller.root, mode: controller.workspaceMode)
                 message = try await action(workspace)
                 records = try await store.list(in: workspace)
-                products = try await store.products(in: workspace)
             } catch is CancellationError {
             } catch { showError(error) }
         }

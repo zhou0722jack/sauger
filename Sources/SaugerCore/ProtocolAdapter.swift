@@ -53,6 +53,7 @@ enum ProtocolAdapter {
         } else {
             if !system.isEmpty { messages.insert(["role":"system","content":system],at:0) }
             if let limit { body["max_completion_tokens"] = limit }
+            if original["service_tier"] as? String == "priority" { body["service_tier"] = "priority" }
             if let reasoning = original["reasoning"] as? Object, let effort = reasoning["effort"] as? String {
                 body["reasoning_effort"] = effort
             }

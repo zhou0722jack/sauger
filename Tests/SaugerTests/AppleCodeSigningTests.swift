@@ -761,6 +761,27 @@ final class AppleCodeSigningTests: XCTestCase {
             XCTAssertEqual(verifyReport.cdHashSHA256.count, 64)
             XCTAssertTrue(verifyReport.entitlementKeys.contains("keychain-access-groups"))
 
+            // The install list pins the actual signed export, independently
+            // of both library copies created above.
+            let registry = LocalRunSessionRegistry()
+            let run = registry.create(action: "export_signed_ipa", mode: .signedExport, stage: .completed,
+                workspaceRoot: ws.root, projectName: "Demo", targetPath: ".", bundleID: verifyReport.bundleID)
+            let digest = NativeZip.digest(try Data(contentsOf: signedURL))
+            let signed = try XCTUnwrap(registry.update(runID: run.id, workspaceRoot: ws.root) {
+                $0.ok = true
+                $0.signed = true
+                $0.signingVerified = verifyReport.verified
+                $0.cdHashSHA256 = verifyReport.cdHashSHA256
+                $0.artifactPath = signedArtifact
+                $0.artifactSHA256 = digest
+            })
+            let target = try await library.inspectInstall(name: "Demo", run: signed, in: ws)
+            XCTAssertEqual(target.cdHash, verifyReport.cdHashSHA256)
+            XCTAssertEqual(target.sha256, digest)
+            XCTAssertEqual(target.version, "1.0")
+            XCTAssertEqual(target.build, "1")
+            XCTAssertEqual(try target.record(in: ws, registry: registry), signed)
+
             // 4. Tamper Detection Suite: EVERY 1-byte tamper MUST fail independent verification!
             let tamperCases: [(String, (inout [String: NativeZipEntry]) throws -> Void)] = [
                 ("main_text_byte", { entries in

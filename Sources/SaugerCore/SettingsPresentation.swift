@@ -2,12 +2,16 @@ import Foundation
 
 enum SettingsConnectionState: Equatable, Sendable {
     case configured
+    case missingKey
+    case keyUnavailable
     case unsaved
     case unconfigured
 
     var badgeTitle: String {
         switch self {
-        case .configured: return "已连接"
+        case .configured: return "已保存"
+        case .missingKey: return "缺少密钥"
+        case .keyUnavailable: return "密钥不可读"
         case .unsaved: return "未保存"
         case .unconfigured: return "未配置"
         }
@@ -20,6 +24,46 @@ struct SettingsConnectionOverview: Equatable, Sendable {
     let protocolShortTitle: String
     let hostSummary: String
     let contextSummary: String
+}
+
+/// Settings edits are relative to the capabilities last shown for this model.
+/// A directory refresh may change the effective limit and effort without a user edit.
+struct SettingsModelDraft {
+    var options: ModelOptions
+    var limitText: String
+    private var original: ModelOptions
+
+    init(_ value: ModelOptions = ModelOptions()) {
+        options = value
+        limitText = String(value.limit)
+        original = value
+    }
+
+    static func resolved(_ address: URL?, model: String, usingSavedKey: Bool = true,
+                         fetchedAt: URL? = nil, fetched: [ModelInfo] = [],
+                         defaults: UserDefaults = .standard) -> ModelOptions {
+        guard let address else { return ModelOptions() }
+        let id = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        var value = ModelOptions.load(address, id, defaults: defaults)
+        // A lookup using an unsaved key never replaces the saved catalog.
+        let catalog = usingSavedKey ? ModelCatalog.read(address, defaults: defaults)
+            : (fetchedAt?.absoluteString == address.absoluteString ? fetched : [])
+        if let info = catalog.first(where: { $0.id == id }) { value.apply(info) }
+        return value
+    }
+
+    mutating func refresh(_ value: ModelOptions) {
+        var next = value
+        if options.effort != original.effort { next.effort = options.effort }
+        if options.autoCompact != original.autoCompact { next.autoCompact = options.autoCompact }
+        if options.threshold != original.threshold { next.threshold = options.threshold }
+        // Keep even incomplete or now out-of-range text for correction on save.
+        if SettingsPresentation.parseContextLimit(limitText) == original.limit {
+            limitText = String(value.limit)
+        }
+        options = next
+        original = value
+    }
 }
 
 enum SettingsPresentation {
@@ -89,16 +133,11 @@ enum SettingsPresentation {
         if effectiveDraftPatch != effectiveSavedPatch { return true }
 
         guard let draftLimit = parseContextLimit(limitText) else { return true }
-        var effectiveDraftOptions = options
-        effectiveDraftOptions.limit = draftLimit
-        if api == .anthropic {
-            effectiveDraftOptions.effort = .automatic
-        }
-        var effectiveSavedOptions = savedOptions
-        if savedProtocol == .anthropic {
-            effectiveSavedOptions.effort = .automatic
-        }
-        return effectiveDraftOptions != effectiveSavedOptions
+        // Only user controls are editable. reportedLimit and supported are
+        // server metadata and can change even when all controls stay the same.
+        return draftLimit != savedOptions.limit || options.autoCompact != savedOptions.autoCompact ||
+            options.threshold != savedOptions.threshold ||
+            (api != .anthropic && options.effort != savedOptions.effort)
     }
 
     static func connectionOverview(
@@ -112,7 +151,9 @@ enum SettingsPresentation {
         savedEndpoint: String,
         savedModel: String,
         savedCustomPatch: Bool,
-        savedOptions: ModelOptions
+        savedOptions: ModelOptions,
+        hasSavedKey: Bool,
+        keyReadFailed: Bool = false
     ) -> SettingsConnectionOverview {
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let savedTrimmedModel = savedModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -136,8 +177,12 @@ enum SettingsPresentation {
             state = (!url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !trimmedModel.isEmpty || !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 ? .unsaved
                 : .unconfigured
+        } else if dirty {
+            state = .unsaved
+        } else if keyReadFailed {
+            state = .keyUnavailable
         } else {
-            state = dirty ? .unsaved : .configured
+            state = hasSavedKey ? .configured : .missingKey
         }
 
         let displayModel = !trimmedModel.isEmpty ? trimmedModel : (!savedTrimmedModel.isEmpty ? savedTrimmedModel : "未配置模型")

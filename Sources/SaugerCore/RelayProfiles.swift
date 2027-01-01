@@ -31,11 +31,17 @@ struct RelayProfile: Identifiable, Codable, Equatable {
 }
 
 enum RelayProfiles {
-    private static let storageKey = "relay.profiles.v1"
+    static let storageKey = "relay.profiles.v1"
 
     static func list(defaults: UserDefaults = .standard) throws -> [RelayProfile] {
-        guard let data = defaults.data(forKey: storageKey) else { return [] }
+        guard let raw = defaults.object(forKey: storageKey) else { return [] }
+        guard let data = raw as? Data else { throw Failure("中转站列表格式无效") }
         let values = try JSONDecoder().decode([RelayProfile].self, from: data)
+        try validate(values)
+        return values
+    }
+
+    static func validate(_ values: [RelayProfile]) throws {
         var seen = Set<String>()
         for item in values {
             let checked = try RelayProfile(endpoint: item.endpoint, model: item.model,
@@ -44,7 +50,6 @@ enum RelayProfiles {
                 throw Failure("中转站列表存在无效或重复的配置")
             }
         }
-        return values
     }
 
     /// Used both when migrating the previous single connection and when
@@ -53,6 +58,12 @@ enum RelayProfiles {
                          label: String? = nil, defaults: UserDefaults = .standard) throws {
         guard !endpoint.isEmpty, !model.isEmpty else { return }
         var profiles = try list(defaults: defaults)
+        try remember(endpoint: endpoint, model: model, customPatch: customPatch, label: label, in: &profiles)
+        defaults.set(try JSONEncoder().encode(profiles), forKey: storageKey)
+    }
+
+    static func remember(endpoint: String, model: String, customPatch: Bool,
+                         label: String?, in profiles: inout [RelayProfile]) throws {
         let item = try RelayProfile(endpoint: endpoint, model: model, customPatch: customPatch, label: label ?? "")
         if let index = profiles.firstIndex(where: { $0.id == item.id }) {
             let previous = profiles.remove(at: index)
@@ -61,7 +72,6 @@ enum RelayProfiles {
         } else {
             profiles.insert(item, at: 0)
         }
-        defaults.set(try JSONEncoder().encode(profiles), forKey: storageKey)
     }
 
     static func remove(_ item: RelayProfile, defaults: UserDefaults = .standard,

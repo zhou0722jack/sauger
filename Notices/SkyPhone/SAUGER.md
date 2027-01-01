@@ -1,0 +1,13 @@
+# Source and changes
+
+The optional native project uses selected Swift sources from [anandx/skydive-ios at 42217f274467e1bb375b81fd816a3a921d20c469](https://github.com/anandx/skydive-ios/tree/42217f274467e1bb375b81fd816a3a921d20c469), distributed under Apache-2.0. See LICENSE and NOTICE. The upstream THIRD_PARTY_NOTICES.md describes the full reference project, including optional components absent here.
+
+Sauger adapts the activity property list for its own product and versions. SkyPhone/prepare.py adapts CellUseConnection.swift for authenticated input and checks an already-active local route with the upstream ExistingLocalRoute helper. It retains the system pairing flow and uses no PIN-less patch. The generated native project uses CellUse, CellUseRuntime and SkyVoice. The optional native target includes a separate, manually controlled SkyPhoneTunnel extension. Its PacketTunnelProvider, LocalPacketRoute, entitlements and extension plist adapt the pinned revision's Sources/CellUseTunnel and Templates/EmbeddedTunnel. Sauger restricts reflection to the standard local address pair, checks the host and extension identifiers, and supplies its own switch and lifecycle policy. It omits the upstream automatic controller. The active-interface check in App/SkyLoopbackToggle.swift adapts ExistingLocalRoute.swift. The host, relay binding, controls, runner and activity widget are Sauger implementations. See below for the adapted rendering code.
+
+DeviceHub is pinned by the upstream dependencies.json. DeviceHub-MIT.txt and the separate DeviceHub dependency notices apply. See SkyVoice.txt for the optional voice engine and model credits. No audio model files, developer images or third-party service credentials are bundled here.
+
+## Floating control in this personal build
+
+App/SkyPhoneBloom.swift adapts the same revision's Examples/CellUseDemo/SkydiveBloom.swift and SkydiveGlass.swift and Examples/SharedBrand/SkydiveEmblem.swift. It shares the GPU setup across scenes, routes gestures through a movable window and uses a static fallback for reduced motion and low power. The fallback replays the original path and viewBox from Examples/SharedBrand/Brand.xcassets/SkydiveMark.imageset/SkydiveMark.svg. See LICENSE and NOTICE for code attribution.
+
+The in-app control uses the original Examples/CellUseDemo/SkydiveHero.png (SHA-256 b41ff7bbc33bb94b4caa99aafee5d7ec8d5473b4af074e6542a4641e258a1797) and the Skydive mark from the ChatGPT macOS app. As stated in THIRD_PARTY_NOTICES.md, the code license grants no rights to third-party artwork or trademarks. These assets are for this private local build. Do not redistribute them without the relevant permissions. The Sauger app icon is unchanged.

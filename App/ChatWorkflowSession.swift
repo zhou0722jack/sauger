@@ -91,7 +91,8 @@ extension Session {
             let quoted = ChatQuoteComposer.composePrompt(quotes:quotes, draft:prompt)
             let text = try ChatSlashSkillSelection.composePrompt(text:quoted,selectedSkillIDs:selected,
                 authorizedWorkflowIDs:box.plan?.active == true ? [] : authorizedBuiltInWorkflowIDsForSlashMenu())
-            let item = try box.enqueue(text:text,files:fromComposer ? attachments : [],skills:fromComposer ? selectedChatSkills : [])
+            let item = try box.enqueue(text:text,files:fromComposer ? attachments : [],
+                                       skills:fromComposer ? selectedChatSkills : [],userText:prompt)
             try box.start(item.id)
             if command == .goal {
                 goal?.itemID = item.id

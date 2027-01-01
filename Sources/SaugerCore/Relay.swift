@@ -27,6 +27,7 @@ struct Connection {
     let key: String
     let customPatch: Bool
     let options: ModelOptions
+    let fast: Bool
 
     var modelProtocol: ModelProtocol { Self.detect(endpoint.absoluteString) ?? .responses }
 
@@ -84,9 +85,10 @@ struct Connection {
     }
 
     init(_ raw: String, model: String, key: String, customPatch: Bool = false,
-         options: ModelOptions = ModelOptions()) throws {
+         options: ModelOptions = ModelOptions(), fast: Bool = false) throws {
         try options.validate()
         self.options = options
+        self.fast = fast && Self.detect(raw) != .anthropic
         endpoint = try Self.resolve(raw)
         self.model = model.trimmingCharacters(in: .whitespacesAndNewlines)
         self.key = key.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -123,6 +125,7 @@ struct Connection {
             "input": input, "tools": tools, "tool_choice": choice
         ]
         if !summary {
+            if fast { body["service_tier"] = "priority" }
             var reasoning = [String:String]()
             if options.effort != .automatic { reasoning["effort"] = options.effort.rawValue }
             if reasoningSummary && modelProtocol == .responses && options.effort != .none {
@@ -235,7 +238,11 @@ struct Relay: Transport {
                 }
             }
             let page = try ModelInfo.page(data)
-            for model in page.items { models[model.id] = model }
+            for var model in page.items {
+                // Keep the first position across pages, including duplicate IDs.
+                model.catalogIndex = models[model.id]?.catalogIndex ?? models.count
+                models[model.id] = model
+            }
             guard let after = page.next else {
                 return models.values.sorted { $0.id.localizedStandardCompare($1.id) == .orderedAscending }
             }

@@ -229,15 +229,14 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
                                              sdk: command["sdk"] == "" ? nil : command["sdk"])
             return try json(result.toObject())
         case "panel_open", "panel_status": break
-        case "preview_list", "preview_upsert", "preview_remove", "ipa_test_list", "ipa_test_upsert", "ipa_test_remove", "install_mode":
+        case "preview_list", "preview_upsert", "preview_remove", "ipa_test_list", "ipa_test_upsert", "ipa_test_remove",
+             "ipa_install_list", "ipa_install_upsert", "ipa_install_remove", "install_mode":
             if action == "install_mode", detail != nil || LocalIPAInstaller.shared.active {
                 throw Failure("请先关闭当前面板或结束正在进行的安装。")
             }
-            let response = try await targets.perform(command, in: workspace, turn: turn, grant: listedCopies) {
-                isCurrent() && self.workspaceIsCurrent
-            }
-            if !action.hasSuffix("_list") { targetRevision += 1 }
-            return response
+            return try await targets.perform(command, in: workspace, turn: turn, grant: listedCopies,
+                                             didChange: { self.targetRevision += 1 },
+                                             isCurrent: { isCurrent() && self.workspaceIsCurrent })
         case "device_list":
             var devices: [Object] = [["id":"iphone", "width_pt":402, "height_pt":874],
                                      ["id":"ipad", "width_pt":1194, "height_pt":834]]
@@ -1018,15 +1017,6 @@ final class SplitSimulatorController: ObservableObject, Identifiable {
         launchIPAContainer(copy)
     }
 
-    func selectInstallRecord(_ record: LocalRunRecord) throws {
-        try SimulatorTargets.checkBundle(record.bundleID)
-        guard workspaceIsCurrent, record.mode == .signedExport, record.ok, record.signed, record.signingVerified,
-              record.stage == .completed, try registry.record(runID: record.id, workspaceRoot: root) == record else {
-            throw Failure("签名导出已失效，请重新构建并验签。")
-        }
-        exportResult = record
-    }
-
     // MARK: - Interactive Preview Lifecycle (Run / Stop / Rerun)
 
     func runPreview() {
@@ -1363,6 +1353,7 @@ struct SplitSimulatorPane: View {
                     case .pages, .tests: SimulatorTargetList(controller: controller, detail: detail)
                     case .install:
                         ScrollView { IPAExportActions(controller: controller, installOnly: true).padding() }
+                            .id(controller.id)
                     case .logs: logsTab
                     case .environment: environmentTab
                     case .library: IPAContainerPane(controller: controller)
@@ -1378,7 +1369,17 @@ struct SplitSimulatorPane: View {
                 }
                 .navigationTitle(detail.rawValue)
                 .navigationBarTitleDisplayMode(.inline)
-                .toolbar { Button("完成") { controller.detail = nil } }
+                .toolbar {
+                    if detail == .pages || detail == .tests {
+                        ToolbarItem(placement: .topBarLeading) {
+                            Button("项目运行") { controller.detail = .operations }
+                                .accessibilityIdentifier("simulator-project-operations")
+                        }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { controller.detail = nil }
+                    }
+                }
             }
             .sheet(isPresented: $showingToolchainSettings, onDismiss: { controller.refreshCapabilities() }) {
                 ToolchainView(focusSigningCertificate: true)

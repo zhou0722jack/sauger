@@ -19,6 +19,7 @@ import zipfile
 import nyxian
 import liveprocess
 import local_sdk
+import skyphone
 
 from verify import verify, asset_probes, asset_probes_from_bytes, commands, string_arg, EMBEDDED, DEFERRED
 from node_mobile import strip_debug
@@ -94,7 +95,7 @@ def setup(sdk=None):
     return sdk, versions
 
 
-def snapshot(stage, head_only, native=False, live_process=False):
+def snapshot(stage, head_only, native=False, live_process=False, phone=False):
     gitfile = ROOT / ".git"
     windows_tree = gitfile.is_file() and re.match(r"gitdir: [A-Za-z]:", gitfile.read_text())
     git = "git.exe" if windows_tree else "git"
@@ -106,16 +107,26 @@ def snapshot(stage, head_only, native=False, live_process=False):
     paths = ["App", "Sources/DeviceShell", "Sources/SaugerCore", "Engine", "Info.plist",
              "Sauger.xcconfig", "ci/prepare-languages.py", "ci/extra-languages.py",
              "ci/frontend.py", "ci/frontend-sfc.js"]
-    paths.append("xtool")
+    paths.extend(["xtool", "SkyPhone/Activity", "Notices/SkyPhone"])
+    if phone:
+        paths.extend(["SkyPhone/Native", "SkyPhone/Tunnel", "SkyPhone/prepare.py", "SkyPhone/Validation"])
     if live_process:
         paths.extend(["LICENSE", "Notices/LiveContainer", "LiveProcess", "Sources/LiveContainerBridge"])
     pattern = (r"(?:App/.+\.swift|App/NativeNode\.c|App/Assets\.xcassets/AppIcon\.appiconset/AppIcon\.png"
                r"|App/BotMascots/[A-Z][0-9]\.webp|App/BotMascots/Orca-Bot-Assets-LICENSE\.txt"
                r"|Sources/DeviceShell/.+\.(?:c|h)|Sources/SaugerCore/.+\.swift"
+               r"|SkyPhone/Activity/(?:SkyPhoneWidget\.swift|Info\.plist)|xtool/skyphone\.py"
                r"|xtool/native/(?:NyxianBridge\.m|cmark\.txt)"
-               r"|xtool/(?:ish\.py|linux/[^/]+\.(?:c|patch))"
+               r"|xtool/(?:arm64\.py|linux/[^/]+\.(?:c|patch))"
                r"|Engine/(?!assets/)(?:.+\.(?:go|js|mod|sum)|notices/.+\.txt)"
                r"|Info\.plist|Sauger\.xcconfig|ci/[^/]+\.(?:py|js)")
+    notices = skyphone.NOTICES + (skyphone.NATIVE_NOTICES if phone else ())
+    pattern += "|" + re.escape(skyphone.HERO_SOURCE)
+    pattern += r"|Notices/SkyPhone/(?:" + "|".join(map(re.escape, notices)) + ")"
+    if phone:
+        pattern += (r"|SkyPhone/(?:Native/[^/]+\.swift|prepare\.py|Validation/(?:check-modules\.sh|wsl\.py|"
+                    r"local_peer\.rs|readiness\.rs|display_info\.rs|pairing_guard\.py|diagnostics\.py|external_runtime\.py)"
+                    r"|Tunnel/(?:PacketTunnelProvider\.swift|Info\.plist|Host\.entitlements|Tunnel\.entitlements))")
     if live_process:
         pattern += (r"|LICENSE|Notices/LiveContainer/.+\.txt"
                     r"|LiveProcess/(?:Info\.plist|LiveProcess\.entitlements|main\.m|Bootstrap/.+\.(?:h|c|m))"
@@ -139,6 +150,23 @@ def snapshot(stage, head_only, native=False, live_process=False):
                 if not path.resolve().is_relative_to(ROOT):
                     raise ValueError(name)
                 files[name] = path.read_bytes()
+    if not head_only and "xtool/arm64.py" not in files:
+        raise ValueError("Missing LinuxRunner build script in workspace snapshot")
+    if not head_only or phone or skyphone.ATTRIBUTES in files:
+        required = {skyphone.ATTRIBUTES, skyphone.ACTIVITY_SOURCE, "SkyPhone/Activity/Info.plist",
+                    skyphone.HERO_SOURCE, "App/SkyPhoneBloom.swift", "App/SkyPhoneOverlay.swift",
+                    "Sources/SaugerCore/SkyPhoneOverlayLayout.swift"}
+        required.update(f"Notices/SkyPhone/{name}" for name in notices)
+        if phone:
+            required.update(f"SkyPhone/Native/{name}" for name in skyphone.NATIVE_SOURCES)
+            required.add("SkyPhone/Validation/external_runtime.py")
+            required.add("SkyPhone/Validation/readiness.rs")
+            required.add("SkyPhone/Validation/display_info.rs")
+            required.update(("App/SkyLoopbackToggle.swift", "SkyPhone/Validation/diagnostics.py",
+                             skyphone.TUNNEL_INFO, *skyphone.TUNNEL_SOURCES))
+            required.update(f"SkyPhone/Tunnel/{name}" for name in skyphone.SIGNING_FILES)
+        if required - files.keys():
+            raise ValueError(f"Missing SkyPhone sources: {sorted(required - files.keys())}")
     for name, data in files.items():
         target = stage / name
         target.parent.mkdir(exist_ok=True, parents=True)
@@ -181,7 +209,7 @@ def prepare(stage, sdk, lite=False):
     if lite:
         prep_env["SAUGER_LITE"] = "1"
     else:
-        subprocess.run(["python3", "-B", "xtool/ish.py", vendor / "ish", "--cache", DOWNLOADS / "ish"],
+        subprocess.run(["python3", "-B", "xtool/arm64.py", vendor / "linux", "--cache", DOWNLOADS / "linux"],
                        cwd=stage, env=prep_env, check=True)
     subprocess.run(["bash", "-c", script], cwd=stage, env=prep_env, check=True)
     if not lite:
@@ -266,12 +294,23 @@ def lite_asset_probes(stage):
     return asset_probes_from_bytes(assets)
 
 
-def generate(stage, native=False, live_process=False, selected_sdk=None, lite=False):
+def generate(stage, native=False, live_process=False, selected_sdk=None, lite=False, phone_kit=None):
     cfg = dict(re.findall(r"^(\w+)\s*=\s*(\S+)", (stage / "Sauger.xcconfig").read_text(), re.M))
     yml = re.sub(r"^bundleID: .+$", "bundleID: " + cfg["PRODUCT_BUNDLE_IDENTIFIER"],
                  (HERE / "xtool.yml").read_text(), flags=re.M)
     (stage / "xtool.yml").write_text(yml)
     manifest = (HERE / "Package.swift.in").read_text().replace("@STAGE@", str(stage))
+    phone_swift, phone_link = "", ""
+    if phone_kit:
+        if lite or not selected_sdk:
+            raise ValueError("Native SkyPhone requires a full build and an explicit 27.3 SDK")
+        skyphone.validate_kit(phone_kit, selected_sdk, stage)
+        phone_swift, phone_link = skyphone.settings(phone_kit)
+        info = plistlib.loads((stage / "Info.plist").read_bytes())
+        skyphone.native_info(info, phone_kit)
+        (stage / "Info.plist").write_bytes(plistlib.dumps(info))
+    manifest = (manifest.replace("@IOS_MIN@", '"27.0"' if phone_kit else ".v17")
+                .replace("@SKYPHONE_SWIFT@", phone_swift).replace("@SKYPHONE_LINK@", phone_link))
     node_target = "" if lite else (
         '.binaryTarget(\n'
         '            name: "NodeMobile",\n'
@@ -281,10 +320,12 @@ def generate(stage, native=False, live_process=False, selected_sdk=None, lite=Fa
     manifest = manifest.replace("@NODEMOBILE_TARGET@", node_target)
     manifest = manifest.replace("@NODEMOBILE_DEP@", "" if lite else ', "NodeMobile"')
     manifest = manifest.replace("@LITE_C@", '.define("SAUGER_LITE", to: "1"),' if lite else "")
-    manifest = manifest.replace("@ISH_C@", "" if lite else '.define("SAUGER_ISH", to: "1"),')
-    manifest = manifest.replace("@ISH_SWIFT@", "" if lite else '.define("SAUGER_ISH"),')
-    manifest = manifest.replace("@ISH_LINK@", "" if lite else
-                                f'.unsafeFlags(["-Xlinker", "{stage}/.vendor/ish/ish.a"]),')
+    if not lite and not (stage / "xtool/arm64.py").is_file():
+        raise ValueError("Full builds require a snapshot containing LinuxRunner ARM64")
+    manifest = manifest.replace("@LINUX_C@", "" if lite else '.define("SAUGER_ARM64", to: "1"),')
+    manifest = manifest.replace("@LINUX_SWIFT@", "" if lite else '.define("SAUGER_ARM64"),')
+    manifest = manifest.replace("@LINUX_LINK@", "" if lite else
+                                f'.unsafeFlags(["-Xlinker", "{stage}/.vendor/linux/runner.a"]),')
     manifest = manifest.replace(
         "@LITE_SWIFT@",
         '.define("SAUGER_LITE"),\n                .unsafeFlags(["-Xcc", "-DSAUGER_LITE=1"]),' if lite else "",
@@ -299,6 +340,10 @@ def generate(stage, native=False, live_process=False, selected_sdk=None, lite=Fa
         local_root = stage / "iPhoneOS.sdk"
         local_root.symlink_to(selected_sdk, target_is_directory=True)
         link += f'.unsafeFlags(["-Xclang-linker", "-isysroot", "-Xclang-linker", "{local_root}"]),\n'
+        if phone_kit:
+            # Select Clang's modern Darwin -platform_version invocation. With
+            # the Linux default the standalone driver omits it and LLD refuses.
+            link += '.unsafeFlags(["-Xclang-linker", "-mlinker-version=520", "-Xlinker", "-no_adhoc_codesign"]),\n'
     manifest = manifest.replace("@NYXIAN_LINK@", link)
     manifest = manifest.replace("@LIVEPROCESS_LINK@", liveprocess.linker_settings(stage) if live_process else "")
     (stage / "Package.swift").write_text(manifest.replace("@ENGINE@", str(stage / ".vendor/engine-iphoneos.a")))
@@ -339,7 +384,7 @@ def generate(stage, native=False, live_process=False, selected_sdk=None, lite=Fa
             )
     if not lite:
         shutil.copyfile(stage / "App/NativeNode.c", dest / "DeviceShell/NativeNode.c")
-    for folder in ("App", "Sources/SaugerCore"):
+    for folder in ("App", "Sources/SaugerCore", *(("SkyPhone/Native",) if phone_kit else ())):
         for src in (stage / folder).rglob("*.swift"):
             code = src.read_text()
             if re.search(r"^(?!\s*//).*\bsg_\w+\(", code, re.M) and "import DeviceShell" not in code:
@@ -370,12 +415,62 @@ def remove_host_rpath(exe):
         struct.pack_into("<II", data, 16, len(keep), len(table))
 
 
-def package(stage, cfg, report):
+def intent_outputs(stage, built, bundle_id):
+    """Find SwiftBuild's official host output even if xtool copied only the executable."""
+    outputs = set()
+    for manifest in (stage / ".build").glob("out/Intermediates.noindex/XCBuildData/*.xcbuilddata/manifest.json"):
+        for task in json.loads(manifest.read_text())["commands"].values():
+            args = task.get("args", [])
+            if not args or Path(args[0]).name != "appintentsmetadataprocessor":
+                continue  # Empty AppIntentsMetadataTaskProducer gates are not extraction tasks.
+            def option(key):
+                return args[args.index(key) + 1] if key in args[:-1] else None
+            if option("--bundle-identifier") != bundle_id or not option("--binary-file") or not option("--output"):
+                continue
+            exe = Path(option("--binary-file")).resolve()
+            out = Path(option("--output")).resolve()
+            if (not exe.is_relative_to(stage.resolve()) or not out.is_relative_to(stage.resolve())
+                    or not exe.is_file() or not (out / "Metadata.appintents").is_dir()):
+                continue
+            if skyphone.sha(exe) == skyphone.sha(built / "Sauger"):
+                outputs.add(out)
+    if len(outputs) > 1:
+        raise ValueError("Ambiguous generated AppIntents metadata")
+    return next(iter(outputs), None)
+
+
+def include_intents(built, app, report, stage=None):
+    """Only consume metadata produced alongside this exact host."""
+    source = built
+    if stage and not (built / "Metadata.appintents").exists():
+        source = intent_outputs(stage, built, report["bundle"]) or built
+    directory = source / "Metadata.appintents"
+    if not directory.exists():
+        report["appIntents"] = {}
+        print("No Metadata.appintents from the host toolchain. Shortcuts registration is unavailable.", flush=True)
+        return
+    entries = {}
+    for path in directory.rglob("*"):
+        if path.is_symlink() or not path.resolve().is_relative_to(source.resolve()):
+            raise ValueError("Unexpected AppIntents metadata path")
+        if path.is_file():
+            name = path.relative_to(source).as_posix()
+            entries[name] = sha(path.read_bytes())
+    if directory.is_symlink() or not any(name.endswith(".actionsdata") and (source / name).stat().st_size
+                                         for name in entries):
+        raise ValueError("Incomplete generated Metadata.appintents")
+    shutil.copytree(directory, app / directory.name)
+    report["appIntents"] = entries
+
+
+def package(stage, cfg, report, phone_kit=None, output_dir=None):
     built = stage / "xtool/Sauger.app"
     app = stage / "Payload/Sauger.app"
     app.mkdir(parents=True)
     for name in ("Sauger", "AppIcon.png"):
         shutil.copyfile(built / name, app / name)
+    report["bundle"] = cfg["PRODUCT_BUNDLE_IDENTIFIER"]
+    include_intents(built, app, report, stage)
     remove_host_rpath(app / "Sauger")
     info = plistlib.loads((built / "Info.plist").read_bytes())
     info.update(plistlib.loads((stage / "Info.plist").read_bytes()))
@@ -404,17 +499,19 @@ def package(stage, cfg, report):
     shutil.copytree(stage / ".vendor/libgit2.xcframework/Licenses", app / "Notices/libgit2")
     shutil.copytree(stage / ".vendor/engine-licenses", app / "Notices/languages")
     if not lite:
-        ish = stage / ".vendor/ish"
-        notices = app / "Notices/iSH"
-        notices.mkdir()
-        for name in ("ish-LICENSE.md", "ish-LICENSE.IOS", "GPL-3.txt", "GPL-2.txt",
-                     "sources.txt", "alpine-packages.txt"):
-            shutil.copyfile(ish / name, notices / name)
-        for name in ("Alpine.gz", "Alpine.sha256"):
-            shutil.copyfile(ish / name, app / name)
-        report["ish"] = dict(seed=(ish / "Alpine.sha256").read_text().strip(),
-                             sources=sha((ish / "sources.txt").read_bytes()),
-                             archive=sha((ish / "ish.a").read_bytes()))
+        linux = stage / ".vendor/linux"
+        for name in ("Debian.gz", "Debian.sha256"):
+            shutil.copyfile(linux / name, app / name)
+        runner = app / "Notices/LinuxRunner"
+        runner.mkdir()
+        for name in ("runner-LICENSE.md", "runner-LICENSE.IOS", "runner-SOURCE_ORIGIN.txt",
+                     "runner-THIRD_PARTY_NOTICES.md", "runner-sources.txt", "debian-packages.txt",
+                     "GPL-3.txt", "GPL-2.txt"):
+            shutil.copyfile(linux / name, runner / name)
+        report["linuxRunner"] = dict(seed=(linux / "Debian.sha256").read_text().strip(),
+                                     sources=sha((linux / "runner-sources.txt").read_bytes()),
+                                     archive=sha((linux / "runner.a").read_bytes()),
+                                     packages=sha((linux / "debian-packages.txt").read_bytes()))
     mascots_src = stage / "App/BotMascots"
     if mascots_src.is_dir():
         mascots_dst = app / "BotMascots"
@@ -434,6 +531,8 @@ def package(stage, cfg, report):
     if "liveProcess" in report:
         shutil.copytree(stage / "liveprocess", app, dirs_exist_ok=True)
         (app / "PlugIns/LiveProcess.appex/LiveProcess").chmod(0o755)
+    if "skyPhone" in report:
+        shutil.copytree(stage / "phone-resources", app, dirs_exist_ok=True)
     ipa = stage / IPA
     with zipfile.ZipFile(ipa, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
         for path in sorted(app.rglob("*")):
@@ -461,10 +560,17 @@ def package(stage, cfg, report):
         output = DIST / "liveprocess"
     else:
         output = DIST
+    if phone_kit:
+        output /= "skyphone-native"
     if "selectedSDK" in report:
         output /= "iphoneos-" + report["selectedSDK"]["version"]
-    output.mkdir(exist_ok=True, parents=True)
-    for name in (IPA, IPA + ".sha256", "build.json"):
+    if output_dir is not None:
+        output = output_dir
+    output.mkdir(exist_ok=output_dir is None, parents=True)
+    signing = skyphone.SIGNING_FILES if phone_kit else ()
+    for name in signing:
+        shutil.copyfile(stage / "SkyPhone/Tunnel" / name, stage / name)
+    for name in (*signing, IPA, IPA + ".sha256", "build.json"):
         tmp = output / (name + ".partial")
         shutil.copyfile(stage / name, tmp)
         tmp.replace(output / name)
@@ -477,12 +583,21 @@ def main():
     parser.add_argument("--lite", action="store_true", help="Build lightweight core app without embedded WASI/frontend/NodeMobile")
     parser.add_argument("--nyxian", action="store_true", help="Include the optional MDK compiler bundle")
     parser.add_argument("--live-process", action="store_true", help="Include the optional AGPL-3.0 LiveProcess.appex shell")
+    parser.add_argument("--skyphone-native", action="store_true", help="Opt in to iOS 27 device control and SkyVoice")
+    parser.add_argument("--skyphone-kit", type=Path, help="Verified arm64 inputs from SkyPhone/Validation/wsl.py")
+    parser.add_argument("--output-dir", type=Path, help="Write this variant to a new, dedicated directory")
     local_sdk.add_options(parser)
     args = parser.parse_args()
+    if args.output_dir and args.output_dir.exists():
+        parser.error("--output-dir must be a new directory")
     if args.lite and args.nyxian:
         parser.error("--lite cannot be combined with --nyxian (use -Nyxian -LiveProcess for full compiler build, or Stage 4 native_dylib components)")
     try:
+        skyphone.check_options(args.skyphone_native, args.skyphone_kit, args.sdk_version, args.lite, args.check_sdk)
         selected = local_sdk.select(args, release=True)
+        supplied = args.skyphone_kit.resolve() if args.skyphone_kit else None
+        if supplied:
+            skyphone.validate_kit(supplied, selected[0], ROOT)
     except (OSError, ValueError) as error:
         parser.error(str(error))
     if args.check_sdk:
@@ -497,11 +612,20 @@ def main():
         with tempfile.TemporaryDirectory(dir=CACHE, prefix="release-") as tmp:
             stage = Path(tmp)
             env = local_sdk.isolated_env(stage, selected[1], sdk) if selected else None
-            report = snapshot(stage, args.head, args.nyxian, args.live_process)
-            report.update(sdk=sdk.name, tools=versions, target="arm64-apple-ios17.0", configuration="Release")
+            report = snapshot(stage, args.head, args.nyxian, args.live_process, args.skyphone_native)
+            kit = None
+            if supplied:
+                kit = stage / "phone-inputs"
+                shutil.copytree(supplied, kit)
+            report.update(sdk=sdk.name, tools=versions,
+                          target="arm64-apple-ios27.0" if kit else "arm64-apple-ios17.0", configuration="Release")
             if args.lite:
                 report["lite"] = True
-            cfg = generate(stage, args.nyxian, args.live_process, sdk if selected else None, lite=args.lite)
+            cfg = generate(stage, args.nyxian, args.live_process, sdk if selected else None, lite=args.lite, phone_kit=kit)
+            bundle = selected[1] if selected else next(p for p in sdk.parents if p.name.endswith(".artifactbundle"))
+            phone = skyphone.prepare_extensions(stage, cfg, sdk, bundle, kit)
+            if phone:
+                report["skyPhone"] = phone
             if args.nyxian:
                 report["nyxian"] = nyxian.prepare(stage, sdk, fetch)
             if args.live_process:
@@ -516,7 +640,7 @@ def main():
             if selected:
                 report["selectedSDK"] = selected[2]
                 report["swiftBuildTasks"] = local_sdk.audit_build(stage, sdk, selected[2])
-            package(stage, cfg, report)
+            package(stage, cfg, report, phone_kit=kit, output_dir=args.output_dir)
 
 
 if __name__ == "__main__":

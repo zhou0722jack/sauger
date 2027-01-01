@@ -10,6 +10,8 @@ struct BotMemory: Codable, Equatable, Sendable {
         var chatID: UUID?
         var turnID: UUID?
         var itemID: UUID?
+        // Absent on older chat entries that required an individual answer.
+        var fromTool: Bool?
     }
 
     enum Kind: String, Codable, Sendable {

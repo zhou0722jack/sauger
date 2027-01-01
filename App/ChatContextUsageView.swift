@@ -1,174 +1,56 @@
 import SwiftUI
 
-/// Context usage & compaction feedback bar displayed at the top of the chat composer.
-/// Shows used & remaining ratios, formatted token counts with explicit estimation marking,
-/// approaching-limit warning with quick `/compact` trigger, and never fabricates unknown values.
-struct ChatContextUsageStrip: View {
+/// The full usage, compaction feedback and actions live in ContextDetails.
+struct ChatContextUsageIndicator: View {
     @EnvironmentObject private var app: Session
-    let compact: Bool
+    let snapshot: ChatContextUsageSnapshot
     @State private var showDetails = false
 
-    private var snapshot: ChatContextUsageSnapshot {
-        app.currentContextUsageSnapshot()
-    }
-
     private var accentColor: Color {
-        if snapshot.isCompacting {
-            return Color.accentColor
-        }
         switch snapshot.level {
-        case .critical: return Color.red
-        case .approachingLimit: return Color.orange
+        case .critical: return .red
+        case .approachingLimit: return .orange
         case .normal: return mint
         case .unknown: return muted
         }
     }
 
-    private var shouldShowStrip: Bool {
-        // Always show when a model or conversation exists so users can check status or see unknown notice honestly.
-        app.currentID != nil || !app.activeModel.isEmpty || snapshot.isCompacting
-    }
-
-    private var showsCompactAction: Bool {
-        !snapshot.isCompacting
-            && !app.busy
-            && snapshot.canCompact
-            && (snapshot.isApproachingLimit || snapshot.usedTokens != nil)
-    }
-
     var body: some View {
-        if shouldShowStrip {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 8) {
-                    Button {
-                        showDetails = true
-                    } label: {
-                        HStack(spacing: 7) {
-                            ringIndicator
-                            ViewThatFits(in: .horizontal) {
-                                Text(verbatim: snapshot.composerSummary)
-                                    .lineLimit(1)
-                                Text(verbatim: snapshot.compactComposerSummary)
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                            }
-                            .font(.system(size: compact ? 11.5 : 12, weight: snapshot.isApproachingLimit ? .semibold : .medium))
-                            .foregroundStyle(snapshot.isApproachingLimit ? accentColor : Color(white: 0.34))
-                            .monospacedDigit()
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 30, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("上下文用量详情")
-                    .accessibilityValue(snapshot.composerSummary)
-                    .accessibilityIdentifier("composer-context-usage")
-
-                    if snapshot.isCompacting && app.compacting {
-                        Button("取消") {
-                            app.stop()
-                        }
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(Color.red)
-                        .frame(minWidth: 36, minHeight: 30)
-                        .contentShape(Rectangle())
-                        .buttonStyle(.plain)
-                        .accessibilityIdentifier("composer-context-cancel-compact")
-                    } else if showsCompactAction {
-                        Button("压缩") {
-                            app.triggerSlashCompact()
-                        }
-                        .font(.system(size: 12.5, weight: .semibold))
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal, 6)
-                        .frame(minWidth: 40, minHeight: 30)
-                        .contentShape(Rectangle())
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("压缩对话上下文")
-                        .accessibilityIdentifier("composer-context-compact")
-                    }
-                }
-
-                if !snapshot.isCompacting, snapshot.compaction.phase != .idle {
-                    HStack(spacing: 5) {
-                        Image(systemName: compactionStatusIcon)
-                            .font(.system(size: 10.5))
-                            .foregroundStyle(compactionStatusColor)
-                        Text(verbatim: snapshot.compaction.composerStatusText)
-                            .font(.system(size: 11))
-                            .foregroundStyle(compactionStatusColor)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                        Spacer(minLength: 0)
-                    }
-                    .accessibilityIdentifier("composer-context-compaction-feedback")
-                }
-                if let hint = snapshot.approachingLimitHint, !snapshot.isCompacting {
-                    Text(verbatim: hint)
-                        .font(.system(size: 11))
-                        .foregroundStyle(accentColor)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .accessibilityIdentifier("composer-context-warning")
-                }
+        Button { showDetails = true } label: {
+            HStack(spacing: 5) {
+                ringIndicator
+                Text(verbatim: snapshot.usedPercent.map { "\($0)%" } ?? "—%")
+                    .font(.system(size: 12, weight: .medium).monospacedDigit())
+                    .foregroundStyle(snapshot.isApproachingLimit ? accentColor : muted)
             }
-            .padding(.horizontal, 10)
-            .padding(.top, 5)
-            .padding(.bottom, 3)
-            .background(
-                snapshot.isApproachingLimit
-                    ? accentColor.opacity(0.065)
-                    : Color.clear,
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-            )
-            .sheet(isPresented: $showDetails) {
-                ContextDetails()
-                    .environmentObject(app)
-            }
+            .fixedSize()
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("上下文用量详情")
+        .accessibilityValue(snapshot.composerSummary)
+        .accessibilityIdentifier("composer-context-usage")
+        .sheet(isPresented: $showDetails) {
+            ContextDetails().environmentObject(app)
         }
     }
 
-    @ViewBuilder
-    private var ringIndicator: some View {
+    @ViewBuilder private var ringIndicator: some View {
         if snapshot.isCompacting {
-            ProgressView()
-                .controlSize(.mini)
-                .frame(width: 15, height: 15)
+            ProgressView().controlSize(.mini).frame(width: 14, height: 14)
         } else if let fraction = snapshot.usedFraction {
             ZStack {
-                Circle()
-                    .stroke(Color.black.opacity(0.12), lineWidth: 2.3)
-                Circle()
-                    .trim(from: 0, to: max(0.02, min(1.0, fraction)))
-                    .stroke(accentColor, style: StrokeStyle(lineWidth: 2.3, lineCap: .round))
+                Circle().stroke(Color.black.opacity(0.12), lineWidth: 2)
+                Circle().trim(from: 0, to: fraction)
+                    .stroke(accentColor, style: StrokeStyle(lineWidth: 2, lineCap: .round))
                     .rotationEffect(.degrees(-90))
-            }
-            .frame(width: 14, height: 14)
-            .accessibilityHidden(true)
+            }.frame(width: 14, height: 14)
         } else {
             Circle()
                 .strokeBorder(style: StrokeStyle(lineWidth: 1.6, dash: [2.5, 2.5]))
                 .foregroundStyle(muted.opacity(0.65))
                 .frame(width: 14, height: 14)
-                .accessibilityHidden(true)
-        }
-    }
-
-    private var compactionStatusIcon: String {
-        switch snapshot.compaction.phase {
-        case .completed: return "arrow.down.right.and.arrow.up.left"
-        case .failed: return "exclamationmark.circle"
-        case .cancelled, .noOp: return "info.circle"
-        case .running: return "sparkles"
-        case .idle: return "info.circle"
-        }
-    }
-
-    private var compactionStatusColor: Color {
-        switch snapshot.compaction.phase {
-        case .failed: return Color.orange
-        case .completed: return mint
-        default: return muted
         }
     }
 }

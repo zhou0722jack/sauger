@@ -22,6 +22,7 @@ struct WorkspaceLayout: View {
     @State private var activeGroupRoom: BotGroup?
     @State private var pendingRootSheet: PendingRootSheet?
     @State private var hiddenTabs = [String:Set<String>]()
+    @State private var chatTabs = WorkspaceChatTabs()
     @State private var search = ""
     @Environment(\.scenePhase) private var scenePhase
     @State private var folded = Set<String>()
@@ -50,8 +51,59 @@ struct WorkspaceLayout: View {
     }
 
     private var tabs: [Conversation] {
+        if app.currentBot == nil { return tabRows(in: .primary) }
         let hidden = hiddenTabs[app.scope] ?? []
         return app.conversations.filter { !hidden.contains($0.id) || $0.id == app.currentID }
+    }
+
+    // The loaded outbox already carries the validated worktree scope. Avoid
+    // resolving the directory layout again on each view update.
+    private var tabScope: String { app.outbox?.scope ?? app.scope }
+
+    private var tabSnapshot: WorkspaceChatTabs.Snapshot {
+        let split = app.splitSession
+        let rightScope = split?.outbox?.scope ?? split?.scope
+        return .init(scope: tabScope, ids: app.conversations.map(\.id), primary: app.currentID,
+                     secondary: split?.currentID, secondaryScope: rightScope,
+                     secondaryIDs: rightScope == tabScope ? [] : split?.conversations.map(\.id) ?? [])
+    }
+
+    private func tabRows(in pane: WorkspaceChatTabs.Pane) -> [Conversation] {
+        let session = pane == .secondary ? app.splitSession ?? app : app
+        let scope = session.outbox?.scope ?? session.scope
+        let rows = scope == tabScope ? app.conversations : session.conversations
+        let byID = Dictionary(uniqueKeysWithValues: rows.map { ($0.id, $0) })
+        return chatTabs.visible(in: pane, scope: scope).compactMap { byID[$0] }
+    }
+
+    private func tabBar(for session: Session, pane: WorkspaceChatTabs.Pane) -> WorkspaceChatTabBar? {
+        guard session.currentBot == nil, session.workerChat == nil, session.currentID != nil,
+              !session.isSecondary || session.outbox?.sideQuestion != true else { return nil }
+        return WorkspaceChatTabBar(session: session, rows: tabRows(in: pane), focused: chatTabs.focused == pane) {
+            closeChatTab($0, session: session, pane: pane)
+        }
+    }
+
+    private func closeChatTab(_ id: String, session: Session, pane: WorkspaceChatTabs.Pane) {
+        let scope = session.scope
+        guard !session.busy, session.editingQueuedMessage == nil,
+              session === app || session === app.splitSession,
+              let project = app.activeProjectID else { return }
+        let rows = chatTabs.visible(in: pane, scope: scope)
+        let blocked = Set(rows.filter { chatStatus.isRunning(chatID: $0, project: project) })
+        guard rows.contains(id), !blocked.contains(id) else { return }
+        if id == session.currentID {
+            if let next = chatTabs.neighbor(of: id, in: pane, scope: scope, excluding: blocked) {
+                if session.isSecondary { session.openSplitTab(next) } else { session.switchChat(next) }
+            } else if session.isSecondary {
+                guard app.splitSession === session else { return }
+                app.closeSplitChat()
+            } else {
+                session.newChat()
+            }
+            guard session.currentID != id || (session.isSecondary && app.splitSession == nil) else { return }
+        }
+        chatTabs.hide(id, scope: scope)
     }
 
     private var displayedGroups: [SidebarProjectGroup] {
@@ -67,20 +119,17 @@ struct WorkspaceLayout: View {
     }
 
     private func closeTab(_ id:String) {
-        guard !app.busy else { return }
-        if app.currentBot != nil {
-            guard id != app.botSummaries[app.currentBot?.id ?? ""]?.homeID else { return }
-        } else {
-            guard let project = app.activeProjectID,
-                  !chatStatus.isRunning(chatID:id,project:project) else { return }
+        guard let bot = app.currentBot else {
+            closeChatTab(id, session: app, pane: .primary)
+            return
         }
+        guard !app.busy, id != app.botSummaries[bot.id]?.homeID else { return }
         let scope = app.scope
         if id == app.currentID {
             if let next = tabs.first(where:{ $0.id != id && $0.id != app.splitSession?.currentID }) { app.switchChat(next.id) }
             else { app.newChat() }
             guard app.currentID != id else { return }
         }
-        if app.splitSession?.currentID == id { app.closeSplitChat() }
         hiddenTabs[scope,default:[]].insert(id)
     }
 
@@ -112,6 +161,7 @@ struct WorkspaceLayout: View {
 
     @ViewBuilder
     private func chatWorkspaceArea(
+        header: ChatHeader,
         metrics: WorkspaceLayoutMetrics,
         inline: Bool,
         inspector: CGFloat,
@@ -120,27 +170,25 @@ struct WorkspaceLayout: View {
     ) -> some View {
         ZStack {
             HStack(spacing:0) {
-                Chat(openBotWorkspaceSettings:{
-                    guard app.currentBot != nil else { return }
-                    withAnimation(.easeInOut(duration:0.18)) {
-                        app.browserPresented = false
-                        tray = false
-                        tool = nil
-                        botPanelSettingsSubpage = .workspace
-                        botPanelInSettings = true
-                        botPanel = true
+                ChatPanePair(split: app.splitSession != nil) {
+                    VStack(spacing: 0) {
+                        if app.splitSession != nil { header }
+                        mainChat(bottomPadding: bottomPadding)
                     }
-                }, bottomPadding: bottomPadding).id(app.currentID ?? app.currentBot?.id ?? "empty")
                     .frame(minWidth:0,maxWidth:.infinity,maxHeight:.infinity)
                     .clipped()
-                    .background(Color.white, ignoresSafeAreaEdges: .bottom)
-                if let secondary = app.splitSession {
-                    PaneDivider()
-                    SplitChatPane(session:secondary, bottomPadding: bottomPadding) { app.closeSplitChat() }
-                        .frame(minWidth:0,maxWidth:.infinity,maxHeight:.infinity)
-                        .clipped()
-                        .background(Color.white, ignoresSafeAreaEdges: .bottom)
-                } else if let terminal = app.splitTerminal {
+                    .simultaneousGesture(TapGesture().onEnded { focusChatPane(.primary) })
+                } right: {
+                    if let secondary = app.splitSession {
+                        SplitChatPane(session:secondary, bottomPadding:bottomPadding,
+                                      tabBar:tabBar(for: secondary, pane: .secondary)) { app.closeSplitChat() }
+                            .frame(minWidth:0,maxWidth:.infinity,maxHeight:.infinity)
+                            .clipped()
+                            .background(Color.white, ignoresSafeAreaEdges: .bottom)
+                            .simultaneousGesture(TapGesture().onEnded { focusChatPane(.secondary) })
+                    }
+                }
+                if let terminal = app.splitTerminal {
                     PaneDivider()
                     SplitTerminalPane(controller:terminal) { app.closeSplitTerminal() }
                         .frame(minWidth:0,maxWidth:.infinity,maxHeight:.infinity)
@@ -152,7 +200,7 @@ struct WorkspaceLayout: View {
                         .frame(minWidth:0,maxWidth:.infinity,maxHeight:.infinity)
                         .clipped()
                         .background(Self.simulatorCanvasBackground, ignoresSafeAreaEdges: [.bottom, .trailing])
-                } else if browserInline, let browser = app.browser {
+                } else if app.splitSession == nil, browserInline, let browser = app.browser {
                     PaneDivider()
                     BrowserWorkspace(browser:browser,close:{ app.browserPresented = false })
                         .frame(minWidth:0,maxWidth:.infinity,maxHeight:.infinity)
@@ -176,6 +224,26 @@ struct WorkspaceLayout: View {
                     .transition(.move(edge:.trailing))
             }
         }
+    }
+
+    private func focusChatPane(_ pane: WorkspaceChatTabs.Pane) {
+        if app.splitSession != nil, chatTabs.focused != pane { chatTabs.focus(pane) }
+    }
+
+    private func mainChat(bottomPadding: CGFloat) -> some View {
+        Chat(openBotWorkspaceSettings:{
+            guard app.currentBot != nil else { return }
+            withAnimation(.easeInOut(duration:0.18)) {
+                app.browserPresented = false
+                tray = false
+                tool = nil
+                botPanelSettingsSubpage = .workspace
+                botPanelInSettings = true
+                botPanel = true
+            }
+        }, bottomPadding: bottomPadding).id(app.currentID ?? app.currentBot?.id ?? "empty")
+            .frame(minWidth:0,maxWidth:.infinity,maxHeight:.infinity)
+            .background(Color.white, ignoresSafeAreaEdges: .bottom)
     }
 
     @MainActor
@@ -322,7 +390,7 @@ struct WorkspaceLayout: View {
             }
             VStack(spacing:0) {
                 if app.tab == 0 {
-                    ChatHeader(sidebar:{
+                    let header = ChatHeader(sidebar:{
                         handleSidebarToggle(width: Double(effectiveWidth), expanded: expanded, botPanelWanted: botPanelWanted)
                     },sidebarVisible:shown,tabCount:tabs.count,trayVisible:expanded,toggleTray:{
                         withAnimation(.easeInOut(duration:0.18)) {
@@ -354,9 +422,7 @@ struct WorkspaceLayout: View {
                             }
                         }
                     },simulatorVisible:app.splitSimulator != nil,openSimulator:{
-                        if let simulator = app.splitSimulator {
-                            simulator.detail = .operations
-                        } else if app.openSplitSimulator() {
+                        if app.splitSimulator == nil, app.openSplitSimulator() {
                             withAnimation(.easeInOut(duration:0.18)) {
                                 tray = false
                                 tool = nil
@@ -365,8 +431,10 @@ struct WorkspaceLayout: View {
                                 app.shelf = false
                             }
                         }
-                    },browserInline: browserInline)
+                    },browserInline: browserInline, tabBar:tabBar(for: app, pane: .primary))
+                    if app.splitSession == nil { header }
                     chatWorkspaceArea(
+                        header: header,
                         metrics: metrics,
                         inline: inline,
                         inspector: inspector,
@@ -473,6 +541,9 @@ struct WorkspaceLayout: View {
 
     var body: some View {
         mainGeometryContent
+        .background {
+            SkyPhoneOverlay(app: chatTabs.focused == .secondary ? app.splitSession ?? app : app)
+        }
         .sheet(isPresented:$app.showBots,onDismiss:{ app.refreshBots(); app.focusedBotID = nil }) {
             BotHub(session:app)
         }
@@ -538,8 +609,11 @@ struct WorkspaceLayout: View {
         .onChange(of:app.browserPresented) { _,show in
             if show { tray = false; tool = nil; botPanel = false; app.shelf = false }
         }
-        .onChange(of:app.splitSession?.currentID) { _,id in
-            if id != nil { tray = false; tool = nil; botPanel = false; app.browserPresented = false }
+        .onChange(of:tabSnapshot, initial:true) { _,snapshot in
+            if app.currentBot == nil { chatTabs.update(snapshot) }
+        }
+        .onChange(of:app.splitSession != nil) { _,opened in
+            if opened { tray = false; tool = nil; botPanel = false; app.browserPresented = false }
         }
         .onChange(of:app.splitTerminal?.id) { _,id in
             if id != nil { tray = false; tool = nil; botPanel = false; app.browserPresented = false; app.shelf = false }
@@ -547,7 +621,7 @@ struct WorkspaceLayout: View {
         .onChange(of:app.splitSimulator?.id) { _,id in
             if id != nil { tray = false; tool = nil; botPanel = false; app.browserPresented = false; app.shelf = false }
         }
-        .onChange(of:app.scope) { _,_ in app.updateSidebar() }
+        .onChange(of:tabScope) { _,_ in app.updateSidebar() }
         .onChange(of:app.projects.map(\.id)) { _,_ in app.updateSidebar() }
         .onChange(of:app.busy) { _,busy in if !busy { relativeClock = Date(); app.updateSidebar() } }
         .onChange(of:app.tab) { _,tab in

@@ -59,6 +59,10 @@ struct EffortPicker: View {
     let choices: [ReasoningEffort]
     var body: some View {
         Picker("思考强度",selection:$effort) {
+            if !choices.contains(effort) {
+                // A live catalog refresh can invalidate a still-unsaved choice.
+                Text("\(effort.title) · 当前模型不支持").tag(effort).disabled(true)
+            }
             ForEach(choices) { level in
                 Text(level == .automatic ? level.title : "\(level.title) · \(level.rawValue)").tag(level)
             }
@@ -172,13 +176,13 @@ struct ContextBar: View {
             }.accessibilityIdentifier("context-details")
             Spacer()
             Menu {
-                if Connection.detect(app.endpoint) != .anthropic {
+                if Connection.detect(app.chatEndpoint) != .anthropic {
                     EffortPicker(effort:Binding(get:{app.options.effort},set:{app.setEffort($0)}),choices:app.options.choices)
                         .pickerStyle(.inline)
                 }
                 Button("模型与上下文设置") { app.tab = 3 }
             } label: {
-                Label(Connection.detect(app.endpoint) == .anthropic ? "模型设置" : "思考 · \(app.options.effort.title)",systemImage:"brain")
+                Label(Connection.detect(app.chatEndpoint) == .anthropic ? "模型设置" : "思考 · \(app.options.effort.title)",systemImage:"brain")
             }.disabled(app.busy)
         }
         .font(.caption.weight(.medium)).lineLimit(1)
@@ -250,7 +254,7 @@ struct ContextDetails: View {
                     }
                     Button("调整上下文设置") { dismiss(); app.tab = 3 }.disabled(app.busy)
                 } footer: {
-                    Text("立即压缩会调用\(app.activeModel.isEmpty ? "当前模型" : "当前模型（\(app.activeModel)）")生成摘要，用摘要替换发送给模型的旧上下文，本地消息保留，可能产生额外费用。")
+                    Text("立即压缩会调用\(app.composerModel.isEmpty ? "当前模型" : "当前模型（\(app.composerModel)）")生成摘要，用摘要替换发送给模型的旧上下文，本地消息保留，可能产生额外费用。")
                 }
             }
             .settingsFormSurface()

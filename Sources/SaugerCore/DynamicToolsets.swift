@@ -38,7 +38,7 @@ enum DynamicToolsetID: String, CaseIterable, Hashable, Codable, Sendable {
         }
     }
 
-    static let runtimeHint = "app_runtime (single-device simulator, panel_open, preview_run, preview_inspect, IPA requests, native run via capabilities → native_run, LiveProcess)"
+    static let runtimeHint = "app_runtime (single-device simulator, panel_open, preview_run, preview_inspect, separate preview_list, ipa_test_list and ipa_install_list, IPA requests, native run via capabilities → native_run, LiveProcess)"
 
     var toolNames: Set<String> {
         switch self {

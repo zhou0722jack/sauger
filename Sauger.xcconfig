@@ -20,4 +20,7 @@ SWIFT_ACTIVE_COMPILATION_CONDITIONS = $(inherited) SAUGER_NATIVE_GIT SAUGER_WASI
 HEADER_SEARCH_PATHS = $(inherited) "$(SRCROOT)/Sources/DeviceShell/include" "$(SRCROOT)/Sources/LiveContainerBridge/include" "$(GIT_FRAMEWORK)/Headers"
 SWIFT_OBJC_BRIDGING_HEADER = Sources/DeviceShell/include/DeviceShell.h
 LD_RUNPATH_SEARCH_PATHS = $(inherited) @executable_path/Frameworks
-OTHER_LDFLAGS = $(inherited) -lsqlite3 "$(GIT_FRAMEWORK)/libgit2" "$(SRCROOT)/.vendor/engine-$(PLATFORM_NAME).a" -lz -liconv -framework CoreFoundation -framework Security -framework SystemConfiguration -lresolv
+OTHER_LDFLAGS = $(inherited) -lsqlite3 "$(GIT_FRAMEWORK)/libgit2" "$(SRCROOT)/.vendor/engine-$(PLATFORM_NAME).a" -lz -liconv -framework CoreFoundation -framework Security -framework SystemConfiguration -framework AppIntents -framework Metal -framework MetalKit -framework AVFAudio -framework Speech -lresolv
+// Let Xcode extract AppIntent and AppShortcutsProvider metadata from the host.
+LM_SKIP_METADATA_EXTRACTION = NO
+LM_COMPILE_TIME_EXTRACTION = YES

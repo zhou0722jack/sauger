@@ -256,6 +256,8 @@ extension Agent {
         var note = "副本未产生文件变更"
         if !plan.isEmpty {
             let auto = await parent.hasAutomaticAccess()
+            try await parent.validateAccess()
+            try team?.validate()
             if !auto, let team {
                 let approval = WorkerApprovals.mergeRequest(project:WorkerApprovals.projectID(for:parent.workspace.root),
                     worker:request,paths:plan.paths,summary:plan.summary)
@@ -263,7 +265,7 @@ extension Agent {
                 guard decision.isApproved else { throw Failure(decision.denialMessage) }
             } else if !auto {
                 let item = Review(title:"合并子代理 \(request.taskName) 的修改？",detail:plan.summary)
-                guard Review.permitsOperation(await parent.review(item)) else { throw Failure("未批准合并，项目未写入此副本") }
+                guard await parent.permitsOperation(item) else { throw Failure("未批准合并，项目未写入此副本") }
             }
             try await parent.validateAccess()
             try team?.validate()

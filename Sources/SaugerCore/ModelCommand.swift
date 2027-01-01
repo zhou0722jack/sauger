@@ -4,7 +4,7 @@ import Foundation
 /// by the lightweight interpreter (the guest may already have written files).
 struct ModelCommand {
     enum Backend: String {
-        case project = "Alpine Linux"
+        case project = "项目 Linux"
         case restricted = "受限 Linux"
         case lightweight = "轻量命令"
     }

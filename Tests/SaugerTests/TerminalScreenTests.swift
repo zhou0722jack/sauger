@@ -114,7 +114,7 @@ final class TerminalScreenTests: XCTestCase {
         XCTAssertEqual(TerminalInput.paste("a\u{1b}[201~b", bracketed: true), "\u{1b}[200~a[201~b\u{1b}[201~")
     }
 
-    #if SAUGER_ISH
+    #if SAUGER_ARM64
     func testGuestPerKeyEchoResizeCompletionHistoryAndInterrupt() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)

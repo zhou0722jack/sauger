@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import AppIntents
 
 let mint = Color(red:0.065,green:0.38,blue:0.31)
 let ink = Color.white
@@ -11,6 +12,8 @@ let muted = Color(white:0.435)
 struct SaugerApp: App {
     init() {
         Toolchains.activate()
+        SkyPhoneAlerts.shared.install()
+        SkyPhoneShortcuts.updateAppShortcutParameters()
         Task.detached(priority: .utility) {
             ComponentCore.shared.syncEngineAssets()
         }
@@ -28,15 +31,27 @@ struct SaugerApp: App {
     var body: some Scene {
         WindowGroup {
             WorkspaceLayout()
+            .onOpenURL { url in SkyPresentation.shared.active?.openReply(url) }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(Color.white, ignoresSafeAreaEdges: .all)
             .tint(Color(white:0.09)).preferredColorScheme(.light)
+            .task(id:phase) {
+                guard phase == .active else { return }
+                await SaugerStartupPermissions.shared.prepare()
+            }
             .onChange(of: session.folder, initial: true) { _, _ in resolveProjectSigning() }
             .onReceive(NotificationCenter.default.publisher(for: .signingMaterialsChanged)) { _ in
                 if session.splitSimulator == nil { resolveProjectSigning() }
             }
             .onChange(of:phase) { _, value in
-                if value == .active { session.refreshProjects() } else { session.flushDraft(); session.splitSession?.flushDraft() }
+                if value == .active {
+                    session.restoreRelayStorage()
+                    session.refreshProjects()
+                } else { session.flushDraft(); session.splitSession?.flushDraft() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                session.restoreRelayStorage()
+                if phase == .active { Task { await SaugerStartupPermissions.shared.prepare() } }
             }
             .sheet(isPresented:Binding(get:{ session.review != nil },set:{ if !$0 { session.answer(nil) } })) {
                 if let review = session.review { QuestionSheet(item:review).id(review.id).interactiveDismissDisabled() }
@@ -427,6 +442,7 @@ struct SettingsPage: View {
     @State private var syncedEndpoint = ""
     @State private var syncedModel = ""
     @State private var syncedCustom = false
+    @State private var syncedRevision = ""
     @State private var url = ""
     @State private var model = ""
     @State private var key = ""
@@ -435,10 +451,10 @@ struct SettingsPage: View {
     @State private var authorSaved = false
     @State private var custom = false
     @State private var saved = false
-    @State private var options = ModelOptions()
+    @State private var modelDraft = SettingsModelDraft()
     @State private var baselineOptions = ModelOptions()
-    @State private var limitText = "128000"
     @State private var models: [ModelInfo] = []
+    @State private var fetchedAt: URL?
     @State private var showModels = false
     @State private var api: ModelProtocol = .responses
     @State private var extensions = false
@@ -456,6 +472,7 @@ struct SettingsPage: View {
     @State private var showGitIdentity = false
     @State private var confirmDeleteKey = false
     @State private var hasSavedKey = false
+    @State private var keyReadError = ""
     @State private var profileCount = 0
     @State private var githubLogin: String?
     @State private var webProvider = WebTools.Provider.selected
@@ -480,12 +497,14 @@ struct SettingsPage: View {
             key: key,
             model: model,
             customPatch: custom,
-            options: options,
-            limitText: limitText,
+            options: modelDraft.options,
+            limitText: modelDraft.limitText,
             savedEndpoint: app.endpoint,
             savedModel: app.model,
             savedCustomPatch: app.customPatch,
-            savedOptions: baselineOptions
+            savedOptions: baselineOptions,
+            hasSavedKey: hasSavedKey,
+            keyReadFailed: !keyReadError.isEmpty
         )
     }
 
@@ -498,23 +517,63 @@ struct SettingsPage: View {
         )
     }
 
+    private var draftOptions: ModelOptions {
+        SettingsModelDraft.resolved(target, model: model, usingSavedKey: key.isEmpty,
+                                    fetchedAt: fetchedAt, fetched: models)
+    }
+
     private func restoreOptions() {
-        var draft = target.map { ModelOptions.load($0, model) } ?? ModelOptions()
-        if let info = models.first(where: { $0.id == model }) { draft.apply(info) }
-        options = draft
-        limitText = String(draft.limit)
+        modelDraft = SettingsModelDraft(draftOptions)
     }
 
     private func syncBaselineFromSession() {
         let savedEndpoint = try? Connection.resolve(app.endpoint)
-        var stored = savedEndpoint.map { ModelOptions.load($0, app.model) } ?? ModelOptions()
-        if let info = app.availableModels.first(where: { $0.id == app.model }) { stored.apply(info) }
-        baselineOptions = stored
+        baselineOptions = SettingsModelDraft.resolved(savedEndpoint, model: app.model)
+        let same = key.isEmpty && target?.absoluteString == savedEndpoint?.absoluteString &&
+            model.trimmingCharacters(in: .whitespacesAndNewlines) == app.model
+        modelDraft.refresh(same ? baselineOptions : draftOptions)
+        syncedEndpoint = app.endpoint
+        syncedModel = app.model
+        syncedCustom = app.customPatch
+        syncedRevision = app.relayStorage.revision
+    }
+
+    private func refreshConnection() {
+        let identityChanged = syncedEndpoint != app.endpoint || syncedModel != app.model
+        let changed = identityChanged || syncedRevision != app.relayStorage.revision || syncedCustom != app.customPatch
+        if changed {
+            // Compare against the previous snapshot before adopting a new one.
+            let edited = SettingsPresentation.hasUnsavedModelChanges(
+                api: api, url: url, key: key, model: model, customPatch: custom,
+                options: modelDraft.options, limitText: modelDraft.limitText,
+                savedEndpoint: syncedEndpoint, savedModel: syncedModel,
+                savedCustomPatch: syncedCustom, savedOptions: baselineOptions)
+            if !edited {
+                discardConnectionChanges()
+                return
+            }
+            if key.isEmpty { resetLookup() }
+            if !identityChanged && custom == syncedCustom { custom = app.customPatch }
+        }
+        syncBaselineFromSession()
+        refreshKeyState()
+    }
+
+    private func discardConnectionChanges() {
+        resetLookup()
+        key = ""
+        statusMessage = ""
+        loadFromSession()
     }
 
     private func refreshKeyState() {
+        keyReadError = ""
         guard let target else { hasSavedKey = false; return }
-        hasSavedKey = !((try? Vault.read(target)) ?? "").isEmpty
+        do { hasSavedKey = try !Vault.read(target).isEmpty }
+        catch {
+            hasSavedKey = false
+            keyReadError = error.localizedDescription
+        }
     }
 
     private func refreshSummaries() {
@@ -531,13 +590,12 @@ struct SettingsPage: View {
         api = Connection.detect(app.endpoint) ?? .responses
         url = app.endpoint
         model = app.model
-        author = app.authorName
-        email = app.authorEmail
+        if !initialized {
+            author = app.authorName
+            email = app.authorEmail
+        }
         custom = app.customPatch
-        syncedEndpoint = app.endpoint
-        syncedModel = app.model
-        syncedCustom = app.customPatch
-        restoreOptions()
+        modelDraft = SettingsModelDraft()
         syncBaselineFromSession()
         refreshSummaries()
     }
@@ -547,6 +605,7 @@ struct SettingsPage: View {
         lookup?.cancel()
         fetching = false
         models = []
+        fetchedAt = nil
         lookupError = ""
         saved = false
     }
@@ -567,11 +626,8 @@ struct SettingsPage: View {
                 guard !Task.isCancelled, token == generation else { return }
                 try app.rememberModels(result, address: endpoint, secret: secret)
                 models = result
-                if let match = result.first(where: { $0.id == model }) {
-                    let previous = options.limit
-                    options.apply(match)
-                    if Int(limitText) == previous { limitText = String(options.limit) }
-                }
+                fetchedAt = endpoint
+                syncBaselineFromSession()
                 showModels = true
             } catch {
                 guard !Task.isCancelled, token == generation else { return }
@@ -584,21 +640,19 @@ struct SettingsPage: View {
         do {
             let address = try Connection.resolve(url, using: api)
             let secret = try key.isEmpty ? Vault.read(address) : key
-            guard let limit = SettingsPresentation.parseContextLimit(limitText) else {
+            guard let limit = SettingsPresentation.parseContextLimit(modelDraft.limitText) else {
                 throw Failure("上下文长度需为 1,024 至 10,000,000 之间的整数")
             }
-            var chosen = options
+            var chosen = modelDraft.options
             chosen.limit = limit
             let config = try Connection(address.absoluteString, model: model, key: secret, customPatch: custom, options: chosen)
             try app.configure(config)
-            try app.rememberModels(models, address: address, secret: config.key)
-            options = chosen
-            baselineOptions = chosen
-            syncedEndpoint = app.endpoint
-            syncedModel = app.model
-            syncedCustom = app.customPatch
-            limitText = String(chosen.limit)
+            if fetchedAt?.absoluteString == address.absoluteString && !key.isEmpty {
+                try app.rememberModels(models, address: address, secret: config.key)
+            }
             key = ""
+            modelDraft = SettingsModelDraft()
+            syncBaselineFromSession()
             saved = true
             statusMessage = ""
             refreshSummaries()
@@ -609,11 +663,10 @@ struct SettingsPage: View {
     private func removeSavedKey() {
         do {
             let address = try Connection.resolve(url, using: api)
-            try Vault.remove(address)
+            try app.manageRelayStorage { try $0.removeKey(address) }
             app.forgetModels(address)
-            key = ""
             resetLookup()
-            app.reset()
+            syncBaselineFromSession()
             refreshSummaries()
             statusMessage = "已删除该地址的密钥"
         } catch { app.error = error.localizedDescription }
@@ -623,8 +676,16 @@ struct SettingsPage: View {
         NavigationStack {
             Form {
                 connectionSection
-                ContextSettings(options: $options, limitText: $limitText, supportsEffort: api != .anthropic)
+                ContextSettings(options: $modelDraft.options, limitText: $modelDraft.limitText, supportsEffort: api != .anthropic)
                 saveAndAdvancedSection
+                RelayStorageSection(session: app) { endpoint in
+                    key = ""
+                    resetLookup()
+                    loadFromSession()
+                    url = endpoint
+                    model = ""
+                    custom = false
+                }
                 capabilitiesSection
                 displayAndGitSection
             }
@@ -638,10 +699,8 @@ struct SettingsPage: View {
                 AgentSettings(session: app)
             }
             .sheet(isPresented: $profiles, onDismiss: {
-                resetLookup()
-                key = ""
-                statusMessage = ""
-                loadFromSession()
+                refreshConnection()
+                refreshSummaries()
             }) {
                 RelayProfileView(session: app)
             }
@@ -659,10 +718,21 @@ struct SettingsPage: View {
                 Button("取消", role: .cancel) {}
                 Button("删除密钥", role: .destructive) { removeSavedKey() }
             } message: {
-                Text((target?.absoluteString ?? url) + "\n将从本机钥匙串移除此地址的密钥，并清除对应模型缓存。")
+                Text((target?.absoluteString ?? url) + "\n将移除此地址共用的密钥，并清除模型缓存。" +
+                     (app.relayStorage.sync ? "删除将同步到已开启同步的设备。" : "仅影响本机。"))
             }
-            .onChange(of: limitText) { _, _ in saved = false; statusMessage = "" }
-            .onChange(of: options) { _, _ in if options != baselineOptions { saved = false; statusMessage = "" } }
+            .onChange(of: app.relayStorage) { _, _ in refreshConnection() }
+            .onChange(of: app.availableModels) { _, _ in refreshConnection() }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataWillBecomeUnavailableNotification)) { _ in
+                hasSavedKey = false
+                keyReadError = RelayVaultError.locked.localizedDescription
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)) { _ in
+                refreshConnection()
+            }
+            .onChange(of: overview.state) { _, state in
+                if state == .unsaved { saved = false; statusMessage = "" }
+            }
             .onChange(of: custom) { _, _ in saved = false; statusMessage = "" }
             .onChange(of: author) { _, _ in authorSaved = false }
             .onChange(of: email) { _, _ in authorSaved = false }
@@ -671,11 +741,11 @@ struct SettingsPage: View {
                 if fetching { resetLookup() }
             }
             .onAppear {
-                if !initialized || app.endpoint != syncedEndpoint || app.model != syncedModel || app.customPatch != syncedCustom {
-                    initialized = true
+                if !initialized {
                     loadFromSession()
+                    initialized = true
                 } else {
-                    syncBaselineFromSession()
+                    refreshConnection()
                     refreshSummaries()
                 }
             }
@@ -710,6 +780,7 @@ struct SettingsPage: View {
                 SecureField(hasSavedKey ? "API Key · 留空使用已存密钥" : "输入 API Key", text: $key)
                     .onChange(of: key) { _, newKey in
                         if !newKey.isEmpty || !saved { resetLookup() }
+                        syncBaselineFromSession()
                         if !newKey.isEmpty { statusMessage = "" }
                     }
                 if hasSavedKey && key.isEmpty {
@@ -723,13 +794,16 @@ struct SettingsPage: View {
                     restoreOptions()
                 }
             modelLookupRow
+            if !keyReadError.isEmpty {
+                SettingsNotice(tone: .warning, text: keyReadError)
+            }
             if !lookupError.isEmpty {
                 SettingsNotice(tone: .warning, text: lookupError)
             }
         } header: {
             Text("模型连接")
         } footer: {
-            Text("密钥仅保存在本机钥匙串，按完整接口地址隔离。")
+            Text("密钥按完整接口地址保存在钥匙串中。相同端点的多个模型共用密钥。")
         }
     }
 
@@ -738,14 +812,14 @@ struct SettingsPage: View {
         let badgeTone: SettingsBadgeTone = {
             switch state.state {
             case .configured: return .positive
-            case .unsaved: return .warning
+            case .unsaved, .missingKey, .keyUnavailable: return .warning
             case .unconfigured: return .neutral
             }
         }()
         let dotColor: Color = {
             switch state.state {
             case .configured: return mint
-            case .unsaved: return .orange
+            case .unsaved, .missingKey, .keyUnavailable: return .orange
             case .unconfigured: return Color(white: 0.72)
             }
         }()
@@ -826,12 +900,15 @@ struct SettingsPage: View {
             }
             .padding(.vertical, 2)
 
-            if app.busy && !app.probe.isEmpty {
+            if overview.state == .unsaved {
+                Button("取消连接更改") { discardConnectionChanges() }
+                    .accessibilityIdentifier("discard-connection-changes")
+            } else if hasSavedKey && app.busy && !app.probe.isEmpty {
                 HStack(spacing: 8) {
                     ProgressView().controlSize(.small)
                     Text(verbatim: app.probe).font(.footnote).foregroundStyle(muted)
                 }
-            } else if saved {
+            } else if saved && hasSavedKey {
                 SettingsNotice(
                     tone: app.probe.isEmpty ? .success : .info,
                     text: app.probe.isEmpty ? "已保存模型与上下文设置" : app.probe

@@ -36,10 +36,15 @@ final class ModelCommandTests: XCTestCase {
         func route(_ text: String) throws -> ModelCommand {
             try ModelCommand(text, projectLinux: true, restrictedLinux: false, isolated: false)
         }
-        for command in ["uname -m", "echo 'git status' | cat", "linuxkernel", "apk --version", "python3 -V"] {
+        for command in ["uname -m", "echo 'git status' | cat", "linuxkernel", "apt-get --version", "python3 -V"] {
             XCTAssertEqual(try route(command).line, "linux " + command)
         }
         XCTAssertEqual(try route("linux uname -m").line, "linux uname -m")
+        XCTAssertEqual(LinuxTerminal.script(" linux  cat 'a b'"), "cat 'a b'")
+        XCTAssertNil(LinuxTerminal.script("linux-other id"))
+        XCTAssertThrowsError(try route("lite linux id"))
+        XCTAssertThrowsError(try ModelCommand("linux uname -m", projectLinux: false,
+                                              restrictedLinux: false, isolated: false))
         XCTAssertEqual(try route("linux").backend, .project)
         for command in ["git status", "git commit -m 'keep review'", "pwd && git diff | head", "run a.swift", "swift run", "objc file.m"] {
             XCTAssertEqual(try route(command).backend, .lightweight)
@@ -58,7 +63,8 @@ final class ModelCommandTests: XCTestCase {
         let skill = ProjectSkills.workflows(for: specs, linuxEnabled: tools.linuxEnabled)["builtin:files-terminal"]
         for item in [info, description, skill] {
             let text = try XCTUnwrap(item)
-            XCTAssertTrue(text.contains(Shell.linuxAvailable ? "Default: Alpine Linux" : "Linux unavailable"))
+            let backend = "Default: Debian Linux ARM64"
+            XCTAssertTrue(text.contains(Shell.linuxAvailable ? backend : "Linux unavailable"))
             XCTAssertTrue(text.contains("lite help"))
         }
         let lite = try await execute("lite echo fallback", tools)
@@ -85,13 +91,13 @@ final class ModelCommandTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(info).contains("/workspace"))
         XCTAssertTrue(try XCTUnwrap(info).contains(Tools.workerGuide))
         for cmd in ["linux", "linux id", "lite linux id", "lite git status", "check ../sample",
-                    "wc -l sample | cat", "test -s /etc/passwd", "apk add git", "sh -c id", "uname -m > x"] {
+                    "wc -l sample | cat", "test -s /etc/passwd", "apt-get install git", "sh -c id", "uname -m > x"] {
             do { _ = try await worker.run("exec_command", ["cmd": cmd]); XCTFail(cmd) } catch {}
         }
         if Shell.linuxAvailable {
             let architecture = try await execute("uname -m", worker)
             let count = try await execute("wc -l sample", worker)
-            XCTAssertEqual(architecture, "i686\n")
+            XCTAssertEqual(architecture, "aarch64\n")
             XCTAssertEqual(count.split(whereSeparator: \.isWhitespace).first, "2")
             XCTAssertEqual(try Workspace(root).read("sample"), "first\n")
         }
@@ -100,7 +106,49 @@ final class ModelCommandTests: XCTestCase {
         await worker.finishTurn()
     }
 
-    #if SAUGER_ISH
+    #if SAUGER_ARM64
+    #if os(Linux)
+    func testDamagedMetadataPreservesRootAndLightweightCommands() async throws {
+        let root = try directory(), tools = try model(root)
+        let first = try await execute("echo saved > /root/sentinel; uname -m", tools)
+        XCTAssertEqual(first, "aarch64\n")
+        let project = root.standardizedFileURL.resolvingSymlinksInPath()
+        let key = ProjectLayout.projectID(for: project) + "\0" + (try BotWorkspace.directoryFingerprint(project))
+        let resources = try XCTUnwrap(ProcessInfo.processInfo.environment["SAUGER_ARM64_TEST_ROOT"])
+        let storage = URL(fileURLWithPath: resources).appendingPathComponent("test-roots/SaugerDebian-arm64-v1")
+            .appendingPathComponent(PureSHA256.hex(Data(key.utf8)))
+        let metadata = storage.appendingPathComponent("meta.db")
+        let previous = try Data(contentsOf: metadata)
+        let damaged = Data(previous.prefix(128))
+        try damaged.write(to: metadata)
+        for _ in 0..<2 {
+            do {
+                _ = try await tools.run("exec_command", ["cmd": "echo unexpected > replayed"])
+                XCTFail("Damaged root should fail before command execution")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("meta.db"), error.localizedDescription) }
+            XCTAssertEqual(try Data(contentsOf: metadata), damaged)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("replayed").path))
+            let lite = try await execute("lite echo fallback", tools)
+            XCTAssertEqual(lite, "fallback\n")
+        }
+        try previous.write(to: metadata)
+        let restored = try await execute("cat /root/sentinel", tools)
+        XCTAssertEqual(restored, "saved\n")
+        await tools.finishTurn()
+    }
+    #endif
+
+    func testDebianRootAndExitStatus() async throws {
+        let root = try directory(), tools = try model(root)
+        let first = try await execute("echo persistent > /root/marker; uname -m", tools)
+        XCTAssertEqual(first, "aarch64\n")
+        let back = try await execute("linux cat /root/marker", tools)
+        XCTAssertEqual(back, "persistent\n")
+        let result = try await tools.run("exec_command", ["cmd": "exit 37", "yield_time_ms": 2000]) as? String
+        XCTAssertTrue(try XCTUnwrap(result).hasPrefix("exit_code=37"))
+        await tools.finishTurn()
+    }
+
     func testUserPTYKeepsDirectoryAndVariablesAcrossLightweightSwitch() async throws {
         let root = try directory()
         let shell = Shell(root: root, userTerminal: true)
@@ -116,22 +164,27 @@ final class ModelCommandTests: XCTestCase {
             }
             XCTAssertTrue(output.contains(marker), output)
         }
-        try await send("cd /tmp; kept=parked; uname -m", expect: "\ni686\r\n")
+        try await send("cd /tmp; kept=parked; uname -m", expect: "aarch64\r\n")
         try await shell.releaseLinux(id)
         let lite = try await shell.start("echo fallback", cwd: root)
         XCTAssertEqual(lite.output, "fallback\n")
         let other = Shell(root: try directory(), userTerminal: true)
         do { try await other.takeLinux(id); XCTFail() } catch {}
         try await shell.takeLinux(id)
-        try await send("echo $kept:$PWD", expect: "\nparked:/tmp\r\n")
+        // Bash readline disables bracketed paste and returns to column zero
+        // before printing the result.
+        let boundary = "\u{1b}[?2004l\r"
+        try await send("echo $kept:$PWD", expect: boundary + "parked:/tmp\r\n")
         await shell.stopAll()
     }
 
     func testDirectGuestAndFailureWithoutReplay() async throws {
         let root = try directory(), tools = try model(root)
         try FileManager.default.createDirectory(at: root.appendingPathComponent("src"), withIntermediateDirectories: true)
-        let output = try await execute("uname -m; cat /etc/alpine-release; pwd; echo yes > marker", tools, cwd: "src")
-        XCTAssertEqual(output, "i686\n3.22.8\n/workspace/src\n")
+        let release = "/etc/debian_version"
+        let output = try await execute("uname -m; cat \(release); pwd; echo yes > marker", tools, cwd: "src")
+        let version = "aarch64\n13.8"
+        XCTAssertEqual(output, "\(version)\n/workspace/src\n")
         XCTAssertEqual(try tools.workspace.read("src/marker"), "yes\n")
         do { _ = try await tools.run("exec_command", ["cmd": "pwd", "workdir": ".."]); XCTFail() } catch {}
         let invalid = "echo " + String(repeating: "a", count: 32768) + " > duplicated"
@@ -161,7 +214,7 @@ final class ModelCommandTests: XCTestCase {
         }
         let tools = try boundTools()
         let output = try await execute("uname -m; pwd", tools)
-        XCTAssertEqual(output, "i686\n/workspace\n")
+        XCTAssertEqual(output, "aarch64\n/workspace\n")
         try BotGates.save(.init(mode: .readOnly), botID: bot.id, store: store)
         let reader = try boundTools()
         XCTAssertFalse(reader.linuxEnabled)

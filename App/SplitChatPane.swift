@@ -3,6 +3,7 @@ import SwiftUI
 struct SplitChatPane: View {
     @ObservedObject var session: Session
     let bottomPadding: CGFloat
+    let tabBar: WorkspaceChatTabBar?
     let close: () -> Void
 
     @State private var clearConfirm = false
@@ -10,16 +11,28 @@ struct SplitChatPane: View {
     @State private var undo = false
     @State private var usage = false
 
-    init(session: Session, bottomPadding: CGFloat = 8, close: @escaping () -> Void) {
+    init(session: Session, bottomPadding: CGFloat = 8, tabBar: WorkspaceChatTabBar? = nil,
+         close: @escaping () -> Void) {
         self.session = session
         self.bottomPadding = bottomPadding
+        self.tabBar = tabBar
         self.close = close
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            header
-            Divider()
+            if let tabBar {
+                HStack(spacing: 0) {
+                    tabBar
+                    menuButton
+                }
+                .frame(height: 48)
+                .buttonStyle(.plain)
+                .overlay(alignment: .bottom) { Divider() }
+            } else {
+                header
+                Divider()
+            }
             Chat(bottomPadding: bottomPadding)
                 .id(session.currentID)
                 .environmentObject(session)
@@ -173,8 +186,13 @@ struct SplitChatPane: View {
             }
             Button("清空分屏会话", systemImage: "trash", role: .destructive) { clearConfirm = true }
                 .disabled(session.busy || session.entries.isEmpty)
+            if tabBar != nil {
+                Button("关闭分屏", systemImage: "rectangle.split.2x1", action: close)
+                    .disabled(session.busy)
+                    .accessibilityIdentifier("close-split-chat")
+            }
         } label: {
-            Image(systemName: "slider.horizontal.3")
+            Image(systemName: tabBar == nil ? "slider.horizontal.3" : "ellipsis")
                 .font(.system(size: 15, weight: .semibold))
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())

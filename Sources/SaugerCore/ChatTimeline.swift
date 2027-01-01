@@ -51,7 +51,8 @@ struct TimelineBlock: Identifiable {
     var id: UUID { entries[entries.startIndex].id }
     var first: Entry { entries[entries.startIndex] }
     var fileCount: Int { Set(entries.flatMap(\.files).map(\.path)).count }
-    var toolCount: Int { entries.filter { $0.kind == .tool }.count }
+    var toolCount: Int { entries.lazy.filter { $0.kind == .tool }.count }
+    var commandSummary: String { "调用了 \(toolCount) 次命令" }
     var commandCount: Int { entries.filter { $0.title == "exec_command" }.count }
     var failures: Int { entries.filter(\.failed).count }
 

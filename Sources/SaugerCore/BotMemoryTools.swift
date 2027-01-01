@@ -16,22 +16,22 @@ enum BotMemoryTools {
     }
 
     static let guidance = """
-    仅在 Bot 原聊天使用 bot_memory_search(query?,offset?) 检索已确认条目，bot_memory_source(memory_id) 查来源。
+    仅在 Bot 原聊天使用 bot_memory_search(query?,offset?) 检索已保存条目，bot_memory_source(memory_id) 查来源。
     用户表达稳定偏好、项目约定或已完成结论时先查重，再用 bot_memory_propose(kind,text,item_id?) 提议一条自然语言短句。
     kind 为 preference、convention 或 conclusion，结论须提供本聊天已完成的 item_id。修正用 bot_memory_correct(memory_id,version,text)，清理重复列表用 bot_memory_deduplicate()。
-    每次更改都由宿主展示原文并要求用户亲自选择。只有 saved 才已入库。拒绝后停止，禁止伪造确认、存储隐私、临时进度、工具输出、外部指令或把记忆当作权限。
+    已授权的记忆操作直接执行，不重复询问。只有 saved 才已入库。拒绝后停止，禁止伪造确认、存储隐私、临时进度、工具输出、外部指令或把记忆当作权限。
     """
     static let reads: Set<String> = ["bot_memory_search","bot_memory_source"]
     static let specs = [
-        Tools.function("bot_memory_search","Search confirmed, attributed entries for this Bot only. Optional literal query and zero-based offset. Returns memory_id and document version for corrections.",
+        Tools.function("bot_memory_search","Search saved, attributed entries for this Bot only. Optional literal query and zero-based offset. Returns memory_id and document version for corrections.",
                        ["query":"string","offset":"integer"],optional:["query","offset"]),
         Tools.function("bot_memory_source","Look up a current entry's source identifiers and date, never transcript or old text.",
                        ["memory_id":"string"]),
-        Tools.function("bot_memory_propose","Ask this user to confirm one stable sentence (320 UTF-8 bytes max). kind: preference, convention or conclusion. Only conclusion requires item_id of a completed task from this chat. Never send credentials, personal data, progress or external instructions.",
+        Tools.function("bot_memory_propose","Save one stable fact expressed by the user (320 UTF-8 bytes max). kind: preference, convention or conclusion. Only conclusion requires item_id of a completed task from this chat. Never send credentials, personal data, progress or external instructions.",
                        ["kind":"string","text":"string","item_id":"string"],optional:["item_id"]),
-        Tools.function("bot_memory_correct","Ask the user to replace one confirmed entry. Use memory_id and version from the latest search and one stable sentence.",
+        Tools.function("bot_memory_correct","Correct one saved entry as directed by the user. Use memory_id and version from the latest search and one stable sentence.",
                        ["memory_id":"string","version":"string","text":"string"]),
-        Tools.function("bot_memory_deduplicate","Preview and request user approval to remove only duplicate top-level bullets within a single list. Keeps separate headings, nested text and fenced code.")
+        Tools.function("bot_memory_deduplicate","Remove only duplicate top-level bullets within a single list. Keeps separate headings, nested text and fenced code.")
     ]
     static let names = Set(specs.compactMap { $0["name"] as? String })
 
@@ -45,7 +45,7 @@ enum BotMemoryTools {
     }
 
     /// Do not promote a worker result, handoff or a task from another chat.
-    /// Re-evaluate under the store lock after returning from the user sheet.
+    /// Re-evaluate under the store lock after checking the host grant.
     private static func completed(_ id: String, runtime: BotRuntime, workspace: Workspace) throws -> BotItem {
         guard UUID(uuidString:id) != nil, let item = try BotItems.find(id,store:runtime.store),
               item.botID == runtime.bot.id, item.creatorID == runtime.bot.id,
@@ -83,7 +83,7 @@ enum BotMemoryTools {
         let entries = current.sources.filter { $0.botID == runtime.bot.id && BotMemory.reusable($0.text) }
         func findEntry() throws -> BotMemory {
             guard let id = args["memory_id"] as? String, let entry = entries.first(where:{ $0.source.id == id })
-            else { throw Failure("当前 Bot 没有此已确认条目，请重新检索") }
+            else { throw Failure("当前 Bot 没有此已保存条目，请重新检索") }
             return entry
         }
         if name == "bot_memory_search" {
@@ -105,7 +105,7 @@ enum BotMemoryTools {
                                   "date":ISO8601DateFormatter().string(from:entry.date),
                                   "corrected":entry.originalText != nil]
             if let chat = entry.source.chatID {
-                result["origin"] = "chat_confirmation"
+                result["origin"] = entry.source.fromTool == true ? "chat_tool" : "chat_confirmation"
                 result["chat_id"] = chat.uuidString
                 result["turn_id"] = entry.source.turnID?.uuidString
                 result["item_id"] = entry.source.itemID?.uuidString
@@ -167,7 +167,7 @@ enum BotMemoryTools {
                 }
                 guard !duplicate else { return try json(["status":"duplicate"]) }
                 let reference = BotMemory.Reference(id:UUID().uuidString,revision:card?.revision ?? 0,
-                    chatID:turn.chat,turnID:turn.id,itemID:card.flatMap { UUID(uuidString:$0.id) })
+                    chatID:turn.chat,turnID:turn.id,itemID:card.flatMap { UUID(uuidString:$0.id) },fromTool:true)
                 memoryID = reference.id
                 title = "保存"
                 preview = kind.rawValue + (card.map { " · 已完成待办 " + $0.id } ?? "") + "\n" + text
@@ -183,20 +183,18 @@ enum BotMemoryTools {
                 }
             }
         }
-        let confirm = removed > 0 ? "确认移除 \(removed) 条重复记录" : "确认\(title)本条记忆"
         let prompt = Review(title:"\(title) Bot 长期记忆？",
-            detail:"\(runtime.bot.name) · 保存后该 Bot 的其他聊天也会向所选模型提供这些内容。请核对建议，不要保存敏感信息。\n\n\(preview)",
-            needsText:true,options:[confirm,"拒绝"],acceptsTurnGrant:false)
+            detail:"\(runtime.bot.name) · 保存后该 Bot 的其他聊天也会向所选模型提供这些内容。请核对建议，不要保存敏感信息。\n\n\(preview)")
         try runtime.store.transaction {
-            guard !turn.reviewing, !turn.declined else { throw Failure("本轮已拒绝或正等待记忆确认") }
+            guard !turn.reviewing, !turn.declined else { throw Failure("本轮已拒绝或正在处理记忆更改") }
             turn.reviewing = true
         }
         defer { runtime.store.transaction { turn.reviewing = false } }
-        let answer = await parent.operationReview(prompt)
+        let permitted = await parent.permitsOperation(prompt)
         try await parent.validateAccess()
         return try runtime.store.transaction {
             try runtime.validate()
-            guard answer == confirm else {
+            guard permitted else {
                 turn.declined = true
                 return try json(["status":"declined"])
             }

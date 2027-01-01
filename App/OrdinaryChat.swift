@@ -18,7 +18,8 @@ extension Session {
             var box = try checkedOutbox()
             guard delivery != .steer || acceptingSteering else { throw Failure("已过本轮插话时机，请排队发送") }
             let startNow = delivery == .normal && !busy && box.active == nil && box.waiting.isEmpty
-            let item = try box.enqueue(text:text,files:files,skills:skills,steer:delivery == .steer)
+            let item = try box.enqueue(text:text,files:files,skills:skills,steer:delivery == .steer,
+                                       userText:consumeDraft ? draft : text)
             try storeOutbox(box,clearing:consumeDraft)
             if consumeDraft { chatHistory.didEnqueue(item, conversationID:box.conversation) }
             if startNow { sendWaiting() }

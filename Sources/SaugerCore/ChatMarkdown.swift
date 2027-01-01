@@ -11,7 +11,48 @@ enum ChatMarkdown {
     }
 
     static func blocks(_ source:String) -> [Block] {
-        let lines = source.replacingOccurrences(of:"\r\n",with:"\n").components(separatedBy:"\n")
+        parse(lines(in: source).map(String.init)) { _,_ in }
+    }
+
+    // A combining mark or variation selector following CRLF can change a
+    // Foundation substring match. Swift treats LF and CRLF as whole Characters
+    // regardless of the next fragment, so a committed blank line stays blank.
+    private static func lines(in source: String) -> [Substring] {
+        source.split(omittingEmptySubsequences:false) { $0 == "\n" || $0 == "\r\n" }
+    }
+
+    /// A view-local cache. Only a complete blank line outside a fence is
+    /// irreversible. A later fragment can still turn the preceding line into
+    /// a table header, close a diagram, or finish a split CRLF.
+    final class BlockCache {
+        private var source = ""
+        private var result = [Block]()
+        private var stableCount = 0
+        private var tail = ""
+
+        func blocks(_ text: String) -> [Block] {
+            if text.utf8.starts(with: source.utf8) {
+                if text.utf8.count == source.utf8.count { return result }
+                tail += String(decoding: text.utf8.dropFirst(source.utf8.count), as: UTF8.self)
+            } else {
+                stableCount = 0
+                tail = text
+            }
+            source = text
+            result.removeLast(result.count - stableCount)
+            let lines = ChatMarkdown.lines(in: tail)
+            var nextLine = 0
+            let suffix = parse(lines.map(String.init)) { index, count in
+                nextLine = index
+                stableCount = result.count + count
+            }
+            if nextLine > 0 { tail = String(tail[lines[nextLine].startIndex...]) }
+            result += suffix
+            return result
+        }
+    }
+
+    private static func parse(_ lines: [String], committed: (Int, Int) -> Void) -> [Block] {
         var result = [Block](), paragraph = [String]()
         func flush() {
             if !paragraph.isEmpty { result.append(.paragraph(paragraph.joined(separator:"\n"))); paragraph = [] }
@@ -21,7 +62,11 @@ enum ChatMarkdown {
             let raw = lines[i]
             let line = raw.trimmingCharacters(in:.whitespaces)
             i += 1
-            if line.isEmpty { flush(); continue }
+            if line.isEmpty {
+                flush()
+                if i < lines.count { committed(i, result.count) }
+                continue
+            }
             if let char = line.first, char == "`" || char == "~" {
                 let fence = line.prefix { $0 == char }
                 if fence.count >= 3 {

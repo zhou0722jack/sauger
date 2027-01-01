@@ -15,14 +15,22 @@ struct ChatHeader: View {
     var simulatorVisible: Bool = false
     var openSimulator: () -> Void = {}
     var browserInline: Bool = false
+    var tabBar: WorkspaceChatTabBar?
     @State private var panel = false
     @State private var showPalette = false
     @State private var pendingPalette: PendingPaletteAction?
     @State private var paletteTask: Task<Void, Never>?
 
-    private struct PendingPaletteAction {
-        let action: ChatPaletteAction
-        let url: URL?
+    private enum PendingPaletteAction {
+        case sidebar, tray, inspector
+        case palette(ChatPaletteAction, URL?)
+
+        func presentsSheet(browserInline: Bool) -> Bool {
+            switch self {
+            case .palette(let action, _): return action == .browser && !browserInline
+            case .sidebar, .tray, .inspector: return true
+            }
+        }
     }
 
     private var canOpenSplitChat: Bool {
@@ -45,14 +53,30 @@ struct ChatHeader: View {
         #endif
     }
 
-    var body: some View {
+    private var sidebarButton: some View {
+        Button(action:sidebar) {
+            Image(systemName:sidebarVisible ? "chevron.left" : "sidebar.left")
+                .font(.system(size:16,weight:.semibold))
+                .frame(width:44,height:44)
+                .contentShape(Rectangle())
+        }.accessibilityLabel("切换会话列表").accessibilityIdentifier("open-sessions")
+    }
+
+    private var trayButton: some View {
+        Button(action:toggleTray) {
+            Text("\(tabCount)").font(.system(size:11,weight:.bold)).monospacedDigit()
+                .padding(.horizontal,4).frame(minWidth:20,minHeight:20)
+                .overlay(RoundedRectangle(cornerRadius:4).stroke(Color.primary,lineWidth:1.8))
+                .frame(minWidth:35,minHeight:35)
+                .background(trayVisible ? Color(white:0.915) : .clear,in:RoundedRectangle(cornerRadius:11))
+                .frame(minWidth:44,minHeight:44)
+                .contentShape(Rectangle())
+        }.accessibilityLabel("工作区，共 \(tabCount) 个标签页").accessibilityIdentifier("workspace-tray")
+    }
+
+    private var legacyHeader: some View {
         HStack(spacing: 2) {
-            Button(action:sidebar) {
-                Image(systemName:sidebarVisible ? "chevron.left" : "sidebar.left")
-                    .font(.system(size:16,weight:.semibold))
-                    .frame(width:44,height:44)
-                    .contentShape(Rectangle())
-            }.accessibilityLabel("切换会话列表").accessibilityIdentifier("open-sessions")
+            sidebarButton
 
             Button { if app.workerChat != nil { app.leaveWorkerChat() } else { panel = true } } label: {
                 VStack(spacing:2) {
@@ -93,7 +117,7 @@ struct ChatHeader: View {
                 ChatHeaderSearchButton(history: app.chatHistory, disabled: app.currentID == nil) {
                     app.toggleChatSearch()
                 }
-                actions
+                actions()
                 if app.currentBot != nil {
                     Button(action:toggleBotPanel) {
                         Image(systemName:"sidebar.right")
@@ -106,15 +130,31 @@ struct ChatHeader: View {
                     .accessibilityLabel(botPanelVisible ? "关闭 Bot 面板" : "打开 Bot 面板")
                     .accessibilityIdentifier("bot-panel-toggle")
                 }
-                Button(action:toggleTray) {
-                    Text("\(tabCount)").font(.system(size:11,weight:.bold)).monospacedDigit()
-                        .padding(.horizontal,4).frame(minWidth:20,minHeight:20)
-                        .overlay(RoundedRectangle(cornerRadius:4).stroke(Color.primary,lineWidth:1.8))
-                        .frame(minWidth:35,minHeight:35)
-                        .background(trayVisible ? Color(white:0.915) : .clear,in:RoundedRectangle(cornerRadius:11))
-                        .frame(minWidth:44,minHeight:44)
-                        .contentShape(Rectangle())
-                }.accessibilityLabel("工作区，共 \(tabCount) 个标签页").accessibilityIdentifier("workspace-tray")
+                trayButton
+            }
+        }
+    }
+
+    var body: some View {
+        Group {
+            if let tabBar {
+                GeometryReader { proxy in
+                    let compact = proxy.size.width < 300
+                    HStack(spacing: 0) {
+                        if !compact { sidebarButton }
+                        tabBar
+                        if proxy.size.width >= 440 {
+                            ChatHeaderSearchButton(history: app.chatHistory, disabled: app.currentID == nil) {
+                                app.toggleChatSearch()
+                            }
+                        }
+                        if !compact { trayButton }
+                        actions(compact: compact)
+                    }
+                }
+                .overlay(alignment: .bottom) { Divider() }
+            } else {
+                legacyHeader
             }
         }
         .frame(height:48)
@@ -125,7 +165,7 @@ struct ChatHeader: View {
         .onChange(of:showPalette) { _,shown in
             if !shown, let next = pendingPalette {
                 let plan = MainInterfaceLayout.paletteDispatchPlan(
-                    presentsSheetOnCompact: next.action == .browser && !browserInline
+                    presentsSheetOnCompact: next.presentsSheet(browserInline: browserInline)
                 )
                 paletteTask?.cancel()
                 paletteTask = Task { @MainActor in
@@ -148,7 +188,7 @@ struct ChatHeader: View {
         }
     }
 
-    private var actions: some View {
+    private func actions(compact: Bool = false) -> some View {
         Button {
             if showPalette {
                 showPalette = false
@@ -167,15 +207,27 @@ struct ChatHeader: View {
         }
         .accessibilityLabel("会话操作").accessibilityIdentifier("chat-actions")
         .popover(isPresented:$showPalette,attachmentAnchor:.rect(.bounds),arrowEdge:.top) {
-            ChatActionPalette(
-                canSearchHistory:app.currentID != nil,
-                canNewChat:canOpenSplitChat,
-                canOpenTerminal:canOpenTerminal,
-                canOpenSimulator:canOpenSimulator,
-                canOpenBrowser:canOpenBrowser
-            ) { action, url in
-                pendingPalette = PendingPaletteAction(action:action,url:url)
-                showPalette = false
+            VStack(spacing: 0) {
+                if tabBar != nil {
+                    HStack(spacing: 0) {
+                        if compact {
+                            Button { pendingPalette = .sidebar; showPalette = false } label: {
+                                Image(systemName: "sidebar.left").frame(width: 44, height: 44)
+                            }.accessibilityLabel("切换会话列表")
+                            Button { pendingPalette = .tray; showPalette = false } label: {
+                                Image(systemName: "square.stack").frame(width: 44, height: 44)
+                            }.accessibilityLabel("工作区")
+                        }
+                        Button { pendingPalette = .inspector; showPalette = false } label: {
+                            Label(app.branch ?? app.activeProjectID ?? "协作与变更", systemImage: "sidebar.right")
+                                .lineLimit(1).frame(maxWidth: .infinity, minHeight: 44)
+                        }.accessibilityLabel("协作与变更")
+                    }
+                    .buttonStyle(.plain)
+                    .font(.subheadline)
+                    Divider()
+                }
+                palette
             }
             .presentationCompactAdaptation(.popover)
             .presentationCornerRadius(16)
@@ -184,10 +236,23 @@ struct ChatHeader: View {
         }
     }
 
+    private var palette: some View {
+        ChatActionPalette(
+            canSearchHistory:app.currentID != nil,
+            canNewChat:canOpenSplitChat,
+            canOpenTerminal:canOpenTerminal,
+            canOpenSimulator:canOpenSimulator,
+            canOpenBrowser:canOpenBrowser
+        ) { action, url in
+            pendingPalette = .palette(action, url)
+            showPalette = false
+        }
+    }
+
     private func flushPendingPaletteAfterDismiss() {
         guard let next = pendingPalette else { return }
         let plan = MainInterfaceLayout.paletteDispatchPlan(
-            presentsSheetOnCompact: next.action == .browser && !browserInline
+            presentsSheetOnCompact: next.presentsSheet(browserInline: browserInline)
         )
         paletteTask?.cancel()
         paletteTask = Task { @MainActor in
@@ -205,20 +270,23 @@ struct ChatHeader: View {
         guard let next = pendingPalette else { return }
         pendingPalette = nil
         paletteTask = nil
-        switch next.action {
-        case .searchHistory:
+        switch next {
+        case .sidebar: sidebar()
+        case .tray: toggleTray()
+        case .inspector: panel = true
+        case .palette(.searchHistory, _):
             guard app.currentID != nil else { return }
             app.openChatSearch()
-        case .newChat:
+        case .palette(.newChat, _):
             guard canOpenSplitChat else { return }
             app.openSplitChat()
-        case .terminal:
+        case .palette(.terminal, _):
             guard !panel, !app.showControls, !app.showBots else { return }
             openTerminal()
-        case .simulator:
+        case .palette(.simulator, _):
             guard !panel, !app.showControls, !app.showBots else { return }
             openSimulator()
-        case .browser:
+        case .palette(.browser, let url):
             #if canImport(WebKit) && os(iOS)
             if let term = app.splitTerminal, !term.isRunning {
                 app.closeSplitTerminal()
@@ -227,7 +295,7 @@ struct ChatHeader: View {
                 app.closeSplitSimulator()
             }
             let browser = app.openBrowser()
-            if let url = next.url {
+            if let url {
                 do { try browser.navigate(url) }
                 catch { app.error = error.localizedDescription }
             }
@@ -429,26 +497,7 @@ struct Chat: View {
                     ChatWorkflowStrip(box:box).id(box.conversation)
                 }
             }
-            if let slashQuery = ChatSlashMenuQuery.parse(app.draft) {
-                ChatSlashMenuView(
-                    query: slashQuery.query,
-                    compact: compact,
-                    onSelectCommand: { command in
-                        typing = app.selectSlashMenuCommand(command)
-                    },
-                    onSelectSkill: { skill in
-                        if app.selectSlashMenuSkill(skill) {
-                            typing = true
-                        }
-                    }
-                )
-            }
-            if let notice = app.slashCommandNotice {
-                ChatSlashNoticeBanner(notice: notice, compact: compact) {
-                    app.slashCommandNotice = nil
-                }
-            }
-            composer
+            ChatDraftControls { draftControls }
         }
         .background {
             GeometryReader { proxy in
@@ -470,6 +519,31 @@ struct Chat: View {
             if item != nil { app.showControls = false; showingReports = false; voice.stop() }
         }
         .onChange(of:voice.problem) { _,issue in if let issue { app.error = issue } }
+    }
+
+    private var draftControls: some View {
+        VStack(spacing:0) {
+            if let slashQuery = ChatSlashMenuQuery.parse(app.draft) {
+                ChatSlashMenuView(
+                    query: slashQuery.query,
+                    compact: compact,
+                    onSelectCommand: { command in
+                        typing = app.selectSlashMenuCommand(command)
+                    },
+                    onSelectSkill: { skill in
+                        if app.selectSlashMenuSkill(skill) {
+                            typing = true
+                        }
+                    }
+                )
+            }
+            if let notice = app.slashCommandNotice {
+                ChatSlashNoticeBanner(notice: notice, compact: compact) {
+                    app.slashCommandNotice = nil
+                }
+            }
+            composer
+        }
         .onChange(of:app.draft) { old,new in
             if old != new && !new.isEmpty && app.slashCommandNotice != nil {
                 app.slashCommandNotice = nil
@@ -599,12 +673,12 @@ struct Chat: View {
 
     private var composer: some View {
         let empty = app.selectedBuiltInSkills.isEmpty && app.selectedChatSkills.isEmpty && app.attachments.isEmpty && !hasStagedQuotes && app.draft.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty
+        let layout = ComposerLayout(width: paneWidth, busy: app.busy && app.outbox != nil)
         return VStack(alignment:.leading,spacing:2) {
             if app.outbox?.sideQuestion == true {
                 Label("只读旁支 · 追问不会写回主聊天",systemImage:"text.bubble")
                     .font(.caption).foregroundStyle(muted).padding(.horizontal,8)
             }
-            ChatContextUsageStrip(compact: compact)
             if !app.selectedBuiltInSkills.isEmpty || !app.selectedChatSkills.isEmpty {
                 ScrollView(.horizontal,showsIndicators:false) {
                     HStack(spacing:6) {
@@ -640,43 +714,39 @@ struct Chat: View {
             }
             ChatQuoteComposerStrip(history: app.chatHistory, compact: compact)
             TextField("随心输入",text:$app.draft,axis:.vertical)
-                .focused($typing).lineLimit(1...6).font(.system(size:14.5))
+                .focused($typing).lineLimit(1...6).font(.system(size:15))
                 .autocorrectionDisabled().textInputAutocapitalization(.never)
                 .padding(.horizontal,10).padding(.top,10).padding(.bottom,6)
                 .accessibilityIdentifier("chat-input")
                 .disabled(voice.listening)
-            if compact {
-                VStack(alignment:.leading,spacing:2) {
-                    ComposerModels()
-                        .frame(maxWidth:.infinity,alignment:.leading)
-                        .padding(.horizontal,6)
-                    HStack(spacing:3) {
-                        AttachmentPicker(attachments:$app.attachments,settings:{ app.showControls = true })
-                            .id(app.currentID)
-                            .disabled(app.outbox?.sideQuestion == true)
-                        Spacer(minLength:2)
-                        voiceButton(compact:true)
-                        sendButton(empty:empty,compact:true)
-                    }.buttonStyle(.plain)
-                }
-            } else {
-                HStack(spacing:3) {
-                    AttachmentPicker(attachments:$app.attachments,settings:{ app.showControls = true })
-                        .id(app.currentID)
-                        .disabled(app.outbox?.sideQuestion == true)
-                    ComposerModels()
-                        .frame(maxWidth:300,alignment:.leading)
-                        .layoutPriority(-1)
-                    Spacer(minLength:1)
-                    voiceButton(compact:false)
-                    sendButton(empty:empty,compact:false)
-                }.buttonStyle(.plain)
+            if layout.separateModels {
+                ComposerModelControls()
+                    .padding(.horizontal,4)
             }
-        }.padding(.horizontal,4).padding(.top,3).padding(.bottom,4)
-            .background(Color.white,in:RoundedRectangle(cornerRadius:24,style:.continuous))
-            .overlay(RoundedRectangle(cornerRadius:24,style:.continuous)
-                .stroke(Color.black.opacity(typing ? 0.19 : 0.105),lineWidth:1))
-            .padding(.horizontal,compact ? 8 : 15).padding(.top,9).padding(.bottom,bottomPadding)
+            if layout.separateActions {
+                runningActions(empty:empty)
+                    .frame(maxWidth:.infinity,alignment:.trailing)
+            }
+            HStack(spacing:0) {
+                AttachmentPicker(attachments:$app.attachments,settings:{ app.showControls = true })
+                    .id(app.currentID)
+                    .disabled(app.outbox?.sideQuestion == true)
+                if !layout.separateModels {
+                    ComposerModelControls()
+                        .padding(.leading,2)
+                }
+                Spacer(minLength:0)
+                voiceButton(compact:compact)
+                if !layout.separateActions { runningActions(empty:empty) }
+                sendButton(empty:empty,compact:compact)
+            }
+        }
+        .buttonStyle(.plain)
+        .padding(.horizontal,4).padding(.top,3).padding(.bottom,4)
+        .background(Color.white,in:RoundedRectangle(cornerRadius:24,style:.continuous))
+        .overlay(RoundedRectangle(cornerRadius:24,style:.continuous)
+            .strokeBorder(Color.black.opacity(typing ? 0.19 : 0.105),lineWidth:1))
+        .padding(.horizontal,layout.inset).padding(.top,9).padding(.bottom,bottomPadding)
     }
 
     private func voiceButton(compact: Bool) -> some View {
@@ -696,21 +766,19 @@ struct Chat: View {
                 .font(.system(size:compact ? 15 : 16,weight:.medium))
                 .foregroundStyle(voice.listening ? Color.red : Color(white:0.18))
                 .frame(width:compact ? 32 : 34,height:compact ? 32 : 34).background(surface,in:Circle())
-                .frame(width:compact ? 40 : 44,height:44)
+                .frame(width:44,height:44)
                 .contentShape(Rectangle())
         }.accessibilityLabel(voice.listening ? "结束听写" : "语音输入")
     }
 
-    private func sendButton(empty: Bool, compact: Bool) -> some View {
-        let ordinary = app.outbox != nil
-        let localCommand: Bool = {
-            if case .command = ChatSlashCommandParser.parseSubmission(app.draft) { return true }
-            return false
-        }()
-        let queued = ordinary && !localCommand && (app.busy || app.outbox?.active != nil || app.outbox?.waiting.isEmpty == false)
-        let stop = app.busy && !ordinary
-        return HStack(spacing:0) {
-            if ordinary && app.busy {
+    private var localCommand: Bool {
+        if case .command = ChatSlashCommandParser.parseSubmission(app.draft) { return true }
+        return false
+    }
+
+    @ViewBuilder private func runningActions(empty: Bool) -> some View {
+        if app.outbox != nil && app.busy {
+            HStack(spacing:0) {
                 Button { voice.stop(); app.stop() } label: {
                     Image(systemName:"stop.fill").font(.caption).frame(width:44,height:44)
                 }.accessibilityLabel("停止")
@@ -719,34 +787,47 @@ struct Chat: View {
                         voice.stop(); typing = false
                         app.submitComposerInput(delivery:.steer)
                     } label: {
-                        Text("插话").font(.footnote.bold()).foregroundStyle(Color.accentColor)
-                            .frame(minWidth:40,minHeight:44)
+                        Text("插话").font(.system(size:13,weight:.bold)).foregroundStyle(Color.accentColor)
+                            .frame(width:44,height:44)
                     }.accessibilityIdentifier("chat-steer")
                 }
             }
-            Button {
-                voice.stop()
-                if stop { app.stop() }
-                else if app.currentBot == nil && app.folder == nil { app.tab = 1 }
-                else { typing = false; app.send() }
-            } label: {
-                Group {
-                    if queued { Text("排队").font(.footnote.bold()) }
-                    else {
-                        Image(systemName:stop ? "stop.fill" : "arrow.up")
-                            .font(.system(size:stop ? 12 : (compact ? 16 : 17),weight:.semibold))
-                    }
-                }
-                .foregroundStyle(stop ? Color.black : empty ? muted : Color.white)
-                .frame(width:queued ? 46 : (compact ? 32 : 34),height:compact ? 32 : 34)
-                .background(stop || empty ? surface : Color(white:0.09),in:Capsule())
-                .frame(width:queued ? 50 : (compact ? 42 : 44),height:44)
-                .contentShape(Rectangle())
-            }.accessibilityLabel(stop ? "停止" : queued ? "加入队列" : "发送")
-                .disabled(!stop && empty)
-                .keyboardShortcut(typing && !stop ? KeyboardShortcut(.return,modifiers:.command) : nil)
         }
     }
+
+    private func sendButton(empty: Bool, compact: Bool) -> some View {
+        let ordinary = app.outbox != nil
+        let queued = ordinary && !localCommand && (app.busy || app.outbox?.active != nil || app.outbox?.waiting.isEmpty == false)
+        let stop = app.busy && !ordinary
+        return Button {
+            voice.stop()
+            if stop { app.stop() }
+            else if app.currentBot == nil && app.folder == nil { app.tab = 1 }
+            else { typing = false; app.send() }
+        } label: {
+            Group {
+                if queued { Text("排队").font(.footnote.bold()) }
+                else {
+                    Image(systemName:stop ? "stop.fill" : "arrow.up")
+                        .font(.system(size:stop ? 12 : (compact ? 16 : 17),weight:.semibold))
+                }
+            }
+            .foregroundStyle(stop ? Color.black : Color.white)
+            .frame(width:queued ? 46 : (compact ? 32 : 34),height:compact ? 32 : 34)
+            .background(stop ? surface : Color(white:0.09),in:Capsule())
+            .frame(width:queued ? 50 : 44,height:44)
+            .contentShape(Rectangle())
+        }.accessibilityLabel(stop ? "停止" : queued ? "加入队列" : "发送")
+            .disabled(!stop && empty)
+            .keyboardShortcut(typing && !stop ? KeyboardShortcut(.return,modifiers:.command) : nil)
+    }
+}
+
+/// Evaluate the draft reads inside this view's Observation scope, so typing
+/// does not rebuild the welcome screen, history or queue above the composer.
+private struct ChatDraftControls<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View { content() }
 }
 
 private struct ChatWidthKey: PreferenceKey {
@@ -774,7 +855,7 @@ private struct ConversationControls: View {
             Form {
                 Section("模型与协作") {
                     Button { activeSheet = .profiles } label: {
-                        LabeledContent("中转站与模型",value:app.activeModel.isEmpty ? "连接模型" : app.activeModel)
+                        LabeledContent("中转站与模型",value:app.composerModel.isEmpty ? "连接模型" : app.composerModel)
                     }.disabled(app.busy).accessibilityIdentifier("switch-relay")
                     if !app.model.isEmpty { ContextBar().buttonStyle(.borderless) }
                     VStack(alignment:.leading,spacing:4) {

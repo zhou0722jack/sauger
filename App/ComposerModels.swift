@@ -1,93 +1,80 @@
 import SwiftUI
 
+struct ComposerModelControls: View {
+    @EnvironmentObject private var app: Session
+
+    var body: some View {
+        let snapshot = app.currentContextUsageSnapshot()
+        HStack(spacing: 6) {
+            ComposerModels()
+            if app.currentID != nil || !app.composerModel.isEmpty || snapshot.isCompacting {
+                ChatContextUsageIndicator(snapshot: snapshot).fixedSize()
+            }
+        }
+    }
+}
+
+private struct RelayMark: View {
+    let station: ComposerRelay?
+    let catalog: [ModelInfo]
+
+    var body: some View {
+        let first = station?.firstModel(in: catalog) ?? catalog.first?.id ?? ""
+        let index = station?.colorIndex ?? 0
+        // The same mask identifies the provider, with stable tints by endpoint.
+        let hue = (Double(index) * 0.61803398875 + 0.44).truncatingRemainder(dividingBy: 1)
+        let tint = Color(hue: hue, saturation: 0.76, brightness: 0.72)
+        Group {
+            if index == 0 {
+                ModelFamilyIcon(modelID: first)
+            } else {
+                tint.mask { ModelFamilyIcon(modelID: first, accented: false) }
+            }
+        }.accessibilityHidden(true)
+    }
+}
+
 struct ComposerModels: View {
     @EnvironmentObject private var app: Session
     @State private var presented = false
-
-    private var name:String { app.activeModel.isEmpty ? "选择模型" : app.activeModel }
-    private var showEffort:Bool {
-        !app.activeModel.isEmpty && Connection.detect(app.endpoint) != .anthropic && app.options.choices.count > 1
-    }
+    @State private var station: ComposerRelay?
 
     var body: some View {
+        let name = app.composerModel.isEmpty ? "选择模型" : app.composerModel
         Button {
-            if app.endpoint.isEmpty || app.model.isEmpty || app.currentID == nil { app.tab = 3 }
+            if app.chatEndpoint.isEmpty || app.composerModel.isEmpty || app.currentID == nil { app.tab = 3 }
             else { presented = true }
         } label: {
-            ViewThatFits(in:.horizontal) {
-                label(full:true)
-                label(full:false).frame(minWidth:108)
-                EffortBars(level:app.options.effort).frame(width:34,height:34)
+            HStack(spacing: 5) {
+                RelayMark(station: station, catalog: app.chatModels).frame(width: 16, height: 16)
+                Text(verbatim: name).font(.system(size: 14, weight: .medium))
+                    .lineLimit(1).truncationMode(.middle)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                    .rotationEffect(.degrees(presented ? 180 : 0))
             }
-            .frame(minHeight:36)
-            .background(presented ? surface : Color.clear,in:Capsule())
-            .frame(minWidth:44,minHeight:44)
+            .padding(.horizontal, 10).frame(height: 34)
+            .background(surface, in: Capsule())
+            .frame(minWidth: 44, minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel("选择模型和思考强度")
-        .accessibilityValue(name + (showEffort ? "，" + app.options.effort.title : ""))
+        .accessibilityValue(name + "，" + app.options.effort.title + (app.composerFast ? "，Fast" : ""))
         .accessibilityIdentifier("composer-model")
         .disabled(app.busy)
-        .popover(isPresented:$presented,attachmentAnchor:.rect(.bounds),arrowEdge:.bottom) {
+        .popover(isPresented: $presented, attachmentAnchor: .rect(.bounds), arrowEdge: .bottom) {
             ComposerModelList()
                 .environmentObject(app)
-                .presentationDetents([.height(470),.large])
+                .presentationDetents([.height(414), .large])
                 .presentationDragIndicator(.visible)
                 .presentationCornerRadius(22)
         }
-        .onChange(of:app.busy) { _,busy in if busy { presented = false } }
-    }
-
-    private func label(full:Bool) -> some View {
-        HStack(spacing:7) {
-            Text(verbatim:name).font(.system(size:14,weight:.medium))
-                .lineLimit(1).truncationMode(.middle)
-            if showEffort {
-                HStack(spacing:5) {
-                    EffortBars(level:app.options.effort)
-                    if full { Text(app.options.effort.shortTitle).font(.system(size:13,weight:.medium)) }
-                }.foregroundStyle(.secondary).fixedSize()
-            }
-            Image(systemName:"chevron.down")
-                .font(.system(size:10,weight:.semibold)).foregroundStyle(.secondary)
-                .rotationEffect(.degrees(presented ? 180 : 0))
+        .onChange(of: app.busy) { _, busy in if busy { presented = false } }
+        .onChange(of: app.chatEndpoint, initial: true) { _, endpoint in
+            let stations = app.composerStations()
+            station = stations.first { $0.id == endpoint }
         }
-        .padding(.horizontal,7).fixedSize(horizontal:full,vertical:true)
-    }
-}
-
-private extension ReasoningEffort {
-    var shortTitle:String { self == .automatic ? "默认" : title }
-
-    var intensity:Int {
-        switch self {
-        case .automatic,.none: return 0
-        case .minimal,.low: return 1
-        case .medium: return 2
-        case .high: return 3
-        case .xhigh: return 4
-        case .max: return 5
-        }
-    }
-}
-
-private struct EffortBars: View {
-    let level: ReasoningEffort
-    var body: some View {
-        Group {
-            if level == .automatic || level == .none {
-                Image(systemName:level == .automatic ? "sparkles" : "minus.circle")
-                    .font(.system(size:13,weight:.medium))
-            } else {
-                HStack(alignment:.bottom,spacing:1.6) {
-                    ForEach(0..<5,id:\.self) { index in
-                        Capsule().frame(width:2.2,height:4 + 2.4 * CGFloat(index))
-                            .opacity(index < level.intensity ? 1 : 0.22)
-                    }
-                }.frame(width:18,height:15)
-            }
-        }.accessibilityHidden(true)
     }
 }
 
@@ -97,164 +84,224 @@ private struct ComposerModelList: View {
     @State private var query = ""
     @State private var issue = ""
     @State private var loading = false
-    @State private var fetch: Task<Void,Never>?
-    @State private var saved = [String]()
+    @State private var fetch: Task<Void, Never>?
+    @State private var stations = [ComposerRelay]()
+    @State private var catalogs = [String: [ModelInfo]]()
+    @State private var browsing = ""
     @FocusState private var searching: Bool
     @State private var preview: ReasoningEffort?
+    @State private var confirmFast = false
 
-    private var choices: [ModelInfo] {
-        let input = query.trimmingCharacters(in:.whitespacesAndNewlines)
-        var items = ModelCatalog.choices(app.availableModels,current:app.activeModel,saved:saved + [app.model])
-        if let index = items.firstIndex(where:{ $0.id == app.activeModel }), index != 0 {
-            let selected = items.remove(at:index)
-            items.insert(selected,at:0)
-        }
-        return input.isEmpty ? items : items.filter { $0.id.localizedCaseInsensitiveContains(input) }
-    }
+    private var activeStation: Bool { browsing == app.chatEndpoint }
 
     var body: some View {
-        let models = choices
-        return VStack(spacing:0) {
-            HStack(spacing:10) {
-                Text("选择模型").font(.system(size:16,weight:.semibold))
-                Text("\(models.count)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                Spacer()
-                if loading { ProgressView().controlSize(.small).frame(width:44,height:44) }
-                else {
-                    Button(action:refresh) {
-                        Image(systemName:"arrow.clockwise")
-                            .frame(width:44,height:44)
-                            .contentShape(Rectangle())
-                    }.accessibilityLabel("拉取模型").accessibilityIdentifier("composer-refresh-models")
-                }
-                Button {
-                    dismiss()
-                } label: {
-                    Text("完成")
-                        .font(.subheadline.weight(.semibold))
-                        .frame(minWidth:44,minHeight:44)
-                        .contentShape(Rectangle())
-                }
-            }.padding(.horizontal,18).padding(.top,10)
-            HStack(spacing:8) {
-                Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
-                TextField("搜索模型",text:$query).focused($searching)
-                    .textInputAutocapitalization(.never).autocorrectionDisabled()
-                    .submitLabel(.done).onSubmit { searching = false }
-                if !query.isEmpty {
-                    Button { query = "" } label: {
-                        Image(systemName:"xmark.circle.fill")
-                            .foregroundStyle(.secondary)
-                            .frame(width:36,height:38)
-                            .contentShape(Rectangle())
-                    }
-                        .accessibilityLabel("清除搜索")
-                }
-            }.font(.subheadline).padding(.leading,12).padding(.trailing, query.isEmpty ? 12 : 4).frame(height:38)
-                .background(surface,in:RoundedRectangle(cornerRadius:12)).padding(.horizontal,14).padding(.vertical,6)
+        VStack(spacing: 0) {
+            searchBar
+            Divider()
             if !issue.isEmpty {
-                Text(verbatim:issue).font(.caption).foregroundStyle(.red).lineLimit(3).padding(.horizontal,16)
+                Text(verbatim: issue).font(.caption).foregroundStyle(.red)
+                    .lineLimit(3).padding(.horizontal, 16).padding(.vertical, 4)
             }
-            ScrollViewReader { reader in
-                ScrollView {
-                    LazyVStack(spacing:2) {
-                        ForEach(models) { item in
-                            modelRow(item).id(item.id)
-                        }
-                    }.padding(.horizontal,9).padding(.vertical,4)
+            HStack(spacing: 0) {
+                relayRail
+                Divider()
+                if let station = stations.first(where: { $0.id == browsing }) {
+                    modelList(station)
                 }
-                .scrollDismissesKeyboard(.interactively)
-                .overlay {
-                    if models.isEmpty && !loading { Text("没有匹配的模型").font(.subheadline).foregroundStyle(.secondary) }
-                }
-                .onChange(of:app.activeModel) { _,id in reader.scrollTo(id,anchor:.top) }
             }
             Divider()
-            if !searching {
-                effortPanel
-            }
+            effortPanel
         }
-        .frame(minWidth:268,idealWidth:370,idealHeight:456)
+        .frame(minWidth: 260, idealWidth: 370, idealHeight: 364)
         .background(Color.white)
         .buttonStyle(.plain)
         .disabled(app.busy)
         .onAppear {
-            let profiles = (try? RelayProfiles.list()) ?? []
-            saved = profiles.filter { $0.endpoint == app.endpoint }.map(\.model)
-            if app.availableModels.isEmpty { refresh() }
+            stations = app.composerStations()
+            for station in stations {
+                if let address = try? Connection.resolve(station.id) {
+                    catalogs[station.id] = station.id == app.chatEndpoint ? app.chatModels : ModelCatalog.read(address)
+                }
+            }
+            if let station = stations.first(where: { $0.id == app.chatEndpoint }) { browse(station) }
         }
-        .onChange(of:app.activeModel) { _,_ in preview = nil }
-        .onChange(of:app.options.choices) { _,_ in preview = nil }
+        .onChange(of: app.composerModel) { _, _ in preview = nil }
+        .onChange(of: app.options.choices) { _, _ in preview = nil }
         .onDisappear { fetch?.cancel() }
     }
 
-    private func modelRow(_ item:ModelInfo) -> some View {
-        let active = app.activeModel == item.id
-        return Button {
-            do {
-                if !active { try app.chooseModel(item) }
+    private var searchBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("搜索本站模型", text: $query).focused($searching)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .submitLabel(.done).onSubmit { searching = false }
+                .accessibilityIdentifier("composer-model-search")
+            if !query.isEmpty {
+                Button { query = "" } label: {
+                    Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
+                        .frame(width: 32, height: 44).contentShape(Rectangle())
+                }.accessibilityLabel("清除搜索")
+            }
+            if loading {
+                ProgressView().controlSize(.small).frame(width: 44, height: 44)
+            } else {
+                Button {
+                    if let station = stations.first(where: { $0.id == browsing }) { refresh(station) }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }.accessibilityLabel("拉取模型").accessibilityIdentifier("composer-refresh-models")
+            }
+            Button("完成") { dismiss() }
+                .font(.subheadline.weight(.semibold)).frame(minWidth: 44, minHeight: 44)
+        }
+        .font(.subheadline).padding(.leading, 14).padding(.trailing, 6).padding(.top, 8)
+    }
+
+    private var relayRail: some View {
+        ScrollView {
+            VStack(spacing: 2) {
+                ForEach(stations) { station in
+                    let selected = station.id == browsing
+                    Button { browse(station) } label: {
+                        RelayMark(station: station, catalog: catalogs[station.id] ?? [])
+                            .frame(width: 23, height: 23)
+                            .frame(width: 40, height: 40)
+                            .background(selected ? Color.black.opacity(0.09) : .clear,
+                                        in: RoundedRectangle(cornerRadius: 11))
+                            .frame(width: 44, height: 44).contentShape(Rectangle())
+                    }
+                    .accessibilityLabel(station.id)
+                    .accessibilityAddTraits(selected ? .isSelected : [])
+                    .accessibilityIdentifier("composer-relay-" + station.id)
+                    .contextMenu { Text(verbatim: station.id) }
+                }
+            }.padding(.vertical, 4)
+        }.frame(width: 52)
+    }
+
+    private func modelList(_ station: ComposerRelay) -> some View {
+        let current = activeStation ? app.composerModel : ""
+        let models = station.choices(catalog: catalogs[station.id] ?? [], current: current,
+                                     defaultModel: activeStation ? app.chatProfileModel : "", query: query)
+        return ScrollViewReader { reader in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(models) { item in
+                        modelRow(item, station: station, active: item.id == current)
+                    }
+                }
+            }
+            .scrollDismissesKeyboard(.interactively)
+            .overlay {
+                if models.isEmpty && !loading { Text("没有匹配的模型").font(.subheadline).foregroundStyle(.secondary) }
+            }
+            .onAppear { if !current.isEmpty { reader.scrollTo(current, anchor: .center) } }
+            .onChange(of: query) { _, new in
+                if new.isEmpty && !current.isEmpty { reader.scrollTo(current, anchor: .center) }
+                else if let first = models.first { reader.scrollTo(first.id, anchor: .top) }
+            }
+        }
+        .id(station.id)
+    }
+
+    private func modelRow(_ item: ModelInfo, station: ComposerRelay, active: Bool) -> some View {
+        Button {
+            if active {
                 searching = false
                 query = ""
                 issue = ""
-            } catch { issue = error.localizedDescription }
+            } else {
+                select(item, at: station)
+            }
         } label: {
-            HStack(spacing:9) {
-                Text(verbatim:item.id).font(.system(size:14,weight:active ? .semibold : .regular))
-                    .lineLimit(2).truncationMode(.middle)
-                Spacer(minLength:3)
+            HStack(spacing: 6) {
+                Text(verbatim: item.id).font(.system(size: 14, weight: active ? .semibold : .regular))
+                    .lineLimit(2).truncationMode(.middle).multilineTextAlignment(.leading)
+                Spacer(minLength: 0)
                 if let size = item.context {
                     Text(size.formatted(.number.notation(.compactName)))
                         .monospacedDigit().font(.caption).foregroundStyle(.secondary)
                         .accessibilityLabel("上下文 \(size) tokens")
                 }
-                Image(systemName:"checkmark").font(.system(size:13,weight:.semibold))
-                    .opacity(active ? 1 : 0).frame(width:16)
+                if active { Image(systemName: "checkmark").font(.system(size: 13, weight: .semibold)) }
             }
-            .padding(.horizontal,12).frame(minHeight:44).contentShape(Rectangle())
-            .background(active ? surface : .clear,in:RoundedRectangle(cornerRadius:11))
+            .padding(.horizontal, 12).frame(minHeight: 44).contentShape(Rectangle())
+            .background(active ? Color.black.opacity(0.09) : .clear)
         }
         .accessibilityAddTraits(active ? .isSelected : [])
         .accessibilityIdentifier("pick-model-" + item.id)
     }
 
-    @ViewBuilder private var effortPanel: some View {
-        let levels = app.options.choices
-        let anthropic = Connection.detect(app.endpoint) == .anthropic
-        VStack(alignment:.leading,spacing:9) {
-            HStack {
-                Text("思考强度").font(.system(size:14,weight:.semibold))
-                Spacer()
-                EffortBars(level:preview ?? app.options.effort)
-                Text((preview ?? app.options.effort).title).font(.subheadline.weight(.medium))
-                    .contentTransition(.numericText())
-            }
-            if anthropic || levels.count < 2 {
-                Text(anthropic ? "当前 Anthropic 接口使用模型默认设置" : "该模型仅支持默认强度")
-                    .font(.caption).foregroundStyle(.secondary)
-            } else {
-                ReasoningSlider(levels:levels,selection:Binding(
-                    get:{ app.options.effort },set:{ app.setEffort($0) }),preview:$preview)
-                    .id(app.activeModel)
-                Text(app.options.supported == nil ? "中转站未声明可用档位，兼容性取决于模型。" : "仅显示当前模型支持的档位。")
-                    .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
-            }
-        }.padding(.horizontal,18).padding(.top,15).padding(.bottom,18)
+    private func select(_ item: ModelInfo, at station: ComposerRelay) {
+        do {
+            try app.chooseComposerModel(item, at: station)
+            searching = false
+            query = ""
+            issue = ""
+        } catch { issue = error.localizedDescription }
     }
 
-    private func refresh() {
+    private var effortPanel: some View {
+        let levels = app.options.choices
+        let available = activeStation && Connection.detect(browsing) != .anthropic
+        let adjustable = available && levels.count > 1
+        let level = preview ?? app.options.effort
+        return HStack(spacing: 10) {
+            Text(!activeStation ? "先选模型" : level == .automatic ? "默认" : level.title)
+                .font(.system(size: 13, weight: .semibold))
+                .lineLimit(1).fixedSize().frame(minWidth: 30).contentTransition(.numericText())
+            ReasoningSlider(levels: adjustable ? levels : [.automatic], selection: Binding(
+                get: { adjustable ? app.options.effort : .automatic }, set: { app.setEffort($0) }), preview: $preview)
+                .id(browsing + "\n" + app.composerModel)
+                .disabled(!adjustable).opacity(adjustable ? 1 : 0.4)
+            Button {
+                if app.composerFast { app.setComposerFast(false) }
+                else { confirmFast = true }
+            } label: {
+                Label("Fast", systemImage: "bolt.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(available && app.composerFast ? Color.white : .primary)
+                    .frame(width: 76, height: 32)
+                    .background(available && app.composerFast ? Color.black : surface,
+                                in: RoundedRectangle(cornerRadius: 10))
+                    .frame(height: 44).contentShape(Rectangle())
+            }
+            .disabled(!available).opacity(available ? 1 : 0.4)
+            .accessibilityIdentifier("composer-fast")
+            .accessibilityValue(available && app.composerFast ? "已开启" : "已关闭")
+            .confirmationDialog("Fast 会请求优先处理，中转站可能额外收费或不支持此选项。", isPresented: $confirmFast, titleVisibility: .visible) {
+                Button("开启 Fast") { app.setComposerFast(true) }
+            }
+        }.padding(.horizontal, 14).padding(.vertical, 5)
+    }
+
+    private func browse(_ station: ComposerRelay) {
+        fetch?.cancel()
+        loading = false
+        issue = ""
+        preview = nil
+        browsing = station.id
+        if catalogs[station.id]?.first?.catalogIndex == nil { refresh(station) }
+    }
+
+    private func refresh(_ station: ComposerRelay) {
         guard !loading else { return }
         issue = ""
         loading = true
         fetch = Task { @MainActor in
-            defer { loading = false }
-            do { try await app.refreshModels() }
-            catch { if !Task.isCancelled { issue = error.localizedDescription } }
+            defer { if !Task.isCancelled { loading = false } }
+            do {
+                let catalog = try await app.refreshComposerRelay(station)
+                guard !Task.isCancelled, browsing == station.id else { return }
+                catalogs[station.id] = catalog
+            } catch { if !Task.isCancelled { issue = error.localizedDescription } }
         }
     }
 }
 
-/// Dots and labels share the same hit regions. Save one setting on release
-/// while providing a live preview during the drag.
+/// A drag previews each stop and saves the selected level on release.
 private struct ReasoningSlider: View {
     let levels: [ReasoningEffort]
     @Binding var selection: ReasoningEffort
@@ -269,30 +316,21 @@ private struct ReasoningSlider: View {
             let interval = proxy.size.width / CGFloat(count)
             let offset = (CGFloat(position) + 0.5) * interval
             let rtl = direction == .rightToLeft
-            ZStack(alignment:.topLeading) {
-                Capsule().fill(Color.primary.opacity(0.12))
-                    .frame(width:interval * CGFloat(count - 1),height:4)
-                    .offset(x:interval / 2,y:12)
-                Capsule().fill(Color.primary)
-                    .frame(width:interval * CGFloat(position),height:4)
-                    .offset(x:interval / 2,y:12)
+            ZStack(alignment:.leading) {
+                Capsule().fill(Color.black.opacity(0.10)).frame(height:16)
+                Capsule().fill(Color.black.opacity(0.68)).frame(width:offset,height:16)
                 HStack(spacing:0) {
-                    ForEach(Array(levels.enumerated()),id:\.element) { index,level in
-                        VStack(spacing:6) {
-                            Circle().fill(index <= position ? Color.primary : Color(white:0.71))
-                                .frame(width:7,height:7).frame(height:28)
-                            Text(level.shortTitle).font(.system(size:12,weight:index == position ? .semibold : .regular))
-                                .lineLimit(1).minimumScaleFactor(0.74)
-                                .foregroundStyle(index == position ? Color.primary : .secondary)
-                        }.frame(width:interval)
+                    ForEach(Array(levels.enumerated()),id:\.element) { index,_ in
+                        Circle().fill(index <= position ? Color.white : Color(white:0.62))
+                            .frame(width:4,height:4).frame(width:interval)
                     }
                 }
                 Circle().fill(Color.white)
-                    .overlay(Circle().strokeBorder(Color.primary,lineWidth:2.5))
-                    .shadow(color:.black.opacity(0.13),radius:2,y:1)
-                    .frame(width:21,height:21).offset(x:offset - 10.5,y:3.5)
+                    .overlay(Circle().strokeBorder(Color.black.opacity(0.22),lineWidth:1))
+                    .shadow(color:.black.opacity(0.15),radius:2,y:1)
+                    .frame(width:23,height:23).offset(x:offset - 11.5)
             }
-            .frame(width:proxy.size.width,height:52,alignment:.topLeading)
+            .frame(width:proxy.size.width,height:44,alignment:.leading)
             .contentShape(Rectangle())
             .gesture(DragGesture(minimumDistance:0)
                 .onChanged { value in
@@ -308,7 +346,7 @@ private struct ReasoningSlider: View {
             .sensoryFeedback(.selection,trigger:position)
             .onDisappear { preview = nil }
         }
-        .frame(height:52)
+        .frame(height:44)
         .accessibilityElement(children:.ignore)
         .accessibilityLabel("思考强度")
         .accessibilityValue(selection.title)

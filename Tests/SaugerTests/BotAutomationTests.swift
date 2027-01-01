@@ -54,7 +54,9 @@ final class BotAutomationTests: XCTestCase {
         let agent = Agent(connection:try Connection("https://example.invalid",model:"demo",key:"mock"),relay:LocalFixRelay())
         runtime = try BotRuntime(bot:bot,agent:agent,root:root,store:store,documentsDirectory:base,conversation:"home",
                                  expectedRootFingerprint:BotWorkspace.directoryFingerprint(root))
-        tools = LocalTools(workspace:try Workspace(root),shell:Shell(root:root),review:{ _ in "yes" },emit:{_ in})
+        tools = LocalTools(workspace:try Workspace(root),shell:Shell(root:root),review:{ _ in
+            XCTFail("Authorized automation must not ask for consent"); return nil
+        },emit:{_ in},fullAccess:{ true })
         tools.features = try TurnTools(agent:agent,tools:tools,autonomous:false,botRuntime:runtime,memoryDirectory:base) { "" }
     }
     override func tearDownWithError() throws { try FileManager.default.removeItem(at:base) }
@@ -69,6 +71,23 @@ final class BotAutomationTests: XCTestCase {
     }
     func tick(_ at:Date) throws -> Int {
         try schedules.tick(botID:bot.id,now:at,workspace:tools.workspace,project:origin.project,endpoint:origin.endpoint)
+    }
+
+    func testBotPolicyCannotOverrideHostDenialForCardsAndSchedules() async throws {
+        let denied = LocalTools(workspace:tools.workspace,shell:tools.shell,review:{ _ in "拒绝" },
+                                emit:{ _ in },fullAccess:{ false },features:tools.features)
+        let requests: [(String,Object)] = [
+            ("item_create",["title":"Example","key":"card"]),
+            ("schedule_create",["key":"wake","title":"Reminder","prompt":"Check","action":"reminder","after_seconds":600])
+        ]
+        for (name,args) in requests {
+            do {
+                _ = try await denied.run(name,args)
+                XCTFail("Host denial ignored for \(name)")
+            } catch { XCTAssertTrue(error.localizedDescription.contains("批准"),error.localizedDescription) }
+        }
+        XCTAssertTrue(try schedules.list(botID:bot.id).isEmpty)
+        XCTAssertTrue(try BotItems.list(botID:bot.id,store:store).isEmpty)
     }
 
     func testRegisteredToolAndLocalTimeCatchup() async throws {

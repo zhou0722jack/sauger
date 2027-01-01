@@ -68,7 +68,7 @@ enum BotRunBinding {
             ),
             Tools.function(
                 "run_use",
-                "Bind this coordinator conversation to an existing persisted run owned by this bot. Refuses busy runs.",
+                "Bind this coordinator conversation to an existing run of this Bot within the authorized project. Busy runs are refused. A legacy run without a workspace or owner needs a user-selected target.",
                 ["run_id": "string"]
             ),
             Tools.function(
@@ -179,7 +179,7 @@ enum BotRunBinding {
                 throw Failure("此任务组尚未绑定到当前会话，请先调用 run_use 绑定后再修改或执行")
             }
             guard runOwner.coordinator == coordinator else {
-                throw Failure("此任务组已绑定到其他会话，当前会话无权修改或执行；如需接管请先调用 run_use 请求用户批准")
+                throw Failure("此任务组已绑定到其他会话，当前会话无权修改或执行。如已获授权接管，请先调用 run_use")
             }
             guard coordBinding?.runID == validRunID else {
                 throw Failure("当前会话已绑定其他任务组，不能直接修改此任务组")

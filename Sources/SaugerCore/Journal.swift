@@ -155,6 +155,7 @@ final class Journal {
         let command: String?
         let files: [PatchSummary]
         let thinkingSeconds: Int?
+        var tabPreview: String?
     }
 
     private func messages(_ id: String) throws -> [Entry] {
@@ -205,6 +206,12 @@ final class Journal {
         try transaction { try insert(scope:scope,title:"新会话") }
     }
 
+    /// An untitled tab in an existing split uses the same auto-rename marker
+    /// as a new primary chat, without changing the primary's active flag.
+    func createDetached(scope: String) throws -> String {
+        try transaction { try insert(scope:scope, title:"新会话", activate:false) }
+    }
+
     private func createDetachedRecord(scope: String, title: String, prompt: String?) throws -> String {
         let validatedTitle = try Self.validateTitle(title)
         if let prompt, prompt.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty {
@@ -244,6 +251,21 @@ final class Journal {
                          turnEndedAt: sqlite3_column_type(row,5) == SQLITE_NULL ? nil : Date(timeIntervalSince1970:sqlite3_column_double(row,5))))
         }
         return rows
+    }
+
+    // Fetch only the first user entry via entry_scope, without loading the
+    // history, changing the active chat, or consuming a pending turn.
+    func chatTabTitle(scope: String, id: String) throws -> ChatTabTitle? {
+        var title: ChatTabTitle?
+        try run("""
+            SELECT body,presentation FROM entries WHERE scope=? AND title='你'
+              AND EXISTS (SELECT 1 FROM conversations WHERE id=? AND scope=?)
+            ORDER BY rowid LIMIT 1
+            """, [id,id,scope]) { row in
+            let meta = try? JSONDecoder().decode(Presentation.self, from: Data(self.text(row,1).utf8))
+            title = ChatTabTitle(firstMessage: self.text(row,0), userPreview: meta?.tabPreview)
+        }
+        return title
     }
 
     func latestEntryPreview(conversationID: String) throws -> (title: String, text: String)? {
@@ -290,9 +312,10 @@ final class Journal {
         }
     }
 
-    func write(_ entry: Entry, id: String) throws {
+    func write(_ entry: Entry, id: String, tabPreview: String? = nil) throws {
         let data = try JSONEncoder().encode(Presentation(kind:entry.kind,failure:entry.failure,reasoningTokens:entry.reasoningTokens,
-                                                        date:entry.created,command:entry.command,files:entry.files,thinkingSeconds:entry.thinkingSeconds))
+                                                        date:entry.created,command:entry.command,files:entry.files,
+                                                        thinkingSeconds:entry.thinkingSeconds,tabPreview:tabPreview))
         try run("INSERT INTO entries(scope,title,body,presentation) VALUES (?,?,?,?)",[id,entry.title,entry.text,String(decoding:data,as:UTF8.self)])
     }
 
@@ -312,7 +335,17 @@ final class Journal {
         }
     }
 
-    func saveDraft(_ draft: String,id: String) throws {
+    func saveDraft(_ draft: String,id: String,preservePendingBotPrompt: Bool = false) throws {
+        if preservePendingBotPrompt && draft.isEmpty {
+            // An empty composer during a Bot request historically restores the
+            // undecorated prompt. New text belongs to the *next* draft instead.
+            try run("""
+                UPDATE conversations SET draft=CASE WHEN pending=1 THEN
+                  COALESCE((SELECT prompt FROM task_recovery WHERE conversation=?),'')
+                  ELSE '' END WHERE id=?
+                """,[id,id])
+            return
+        }
         try run("UPDATE conversations SET draft=? WHERE id=?",[draft,id])
     }
 
@@ -334,7 +367,7 @@ final class Journal {
         }
         guard sqlite3_changes(db) == 1 else { throw Failure("会话不存在或已有任务正在运行") }
         try markPrompt(id,prompt:outbox?.active?.prompt ?? prompt,planning:outbox?.plan?.active == true)
-        try write(Entry("你",prompt),id:id)
+        try write(Entry("你",prompt),id:id,tabPreview:outbox?.active?.tabPreview)
         try run("""
             INSERT OR REPLACE INTO task_recovery(conversation,prompt,reason,checkpoints)
             VALUES(?,?,?,0)
@@ -346,6 +379,8 @@ final class Journal {
             try startPending(prompt,id:id,renameUntitled:true,outbox:outbox,botUserText:botUserText)
             if let outbox {
                 try writeOutbox(outbox,id:id)
+                try saveDraft(draft,id:id)
+            } else if botUserText != nil && !draft.isEmpty {
                 try saveDraft(draft,id:id)
             }
         }
@@ -398,15 +433,67 @@ final class Journal {
 
     func checkpoint(_ history: [Object],id: String,finished: Bool,draft: String = "",
                     outbox: ChatOutbox? = nil, receipts: [Entry] = []) throws {
-        try TaskRecovery.validate(history)
-        let payload = try json(history)
+        try checkpoint(PreparedCheckpoint(history),id:id,finished:finished,draft:draft,outbox:outbox,receipts:receipts)
+    }
+
+    /// Prepare the immutable model history without touching the SQLite handle.
+    /// The caller must read the current outbox revision and draft *after* this
+    /// suspension, then commit on the same executor as all other journal writes.
+    struct PreparedCheckpoint {
+        let history: [Object]
+        fileprivate let payload: String
+
+        fileprivate init(_ history: [Object]) throws {
+            try TaskRecovery.validate(history)
+            self.history = history
+            payload = try json(history)
+        }
+    }
+
+    static func prepareCheckpoint(_ history: [Object]) async throws -> PreparedCheckpoint {
+        try Task.checkCancellation()
+        return try await encodeCheckpoint(history)
+    }
+
+    private static func encodeCheckpoint(_ history: [Object]) async throws -> PreparedCheckpoint {
+        return try await Task.detached(priority: .userInitiated) {
+            try PreparedCheckpoint(history)
+        }.value
+    }
+
+    /// Stop closes admission to new work. A result for an already issued tool
+    /// must still commit with its paired history before the turn is interrupted.
+    @MainActor
+    func checkpointReturnedTool(_ receipt: ChatOutbox.Tool, history: [Object], startedIn original: ChatOutbox,
+                                current: () throws -> ChatOutbox, publish: (ChatOutbox) -> Void) async throws {
+        guard let active = original.active, let marker = original.lastTool,
+              marker.output == nil, marker.failed == nil, receipt.output != nil,
+              marker.id == receipt.id, marker.name == receipt.name, marker.operation == receipt.operation
+        else { throw Failure("工具回执与开始记录不匹配") }
+        let prepared = try await Self.encodeCheckpoint(history)
+        // Queue edits are allowed during encoding. Merge into the latest state
+        // and let writeOutbox compare its exact revision inside the transaction.
+        var box = try current()
+        guard box.scope == original.scope, box.conversation == original.conversation,
+              box.active?.id == active.id, box.revision >= original.revision,
+              box.lastTool == marker else { throw Failure("工具所属任务已变化，未覆盖当前队列") }
+        box.record(receipt)
+        let next = box.nextRevision()
+        try checkpoint(prepared,id:original.conversation,finished:false,outbox:next)
+        publish(next)
+        try Task.checkCancellation()
+    }
+
+    func checkpoint(_ prepared: PreparedCheckpoint,id: String,finished: Bool,draft: String = "",
+                    outbox: ChatOutbox? = nil, receipts: [Entry] = []) throws {
+        let payload = prepared.payload
         try transaction {
             if let outbox {
                 try writeOutbox(outbox,id:id)
                 for entry in receipts { try write(entry,id:id) }
             }
             if finished {
-                try markReply(id,history:history,planning:outbox?.plan?.active == true)
+                try markReply(id,history:prepared.history,planning:outbox?.plan?.active == true)
                 // Updating idle history (manual compression or undo) must
                 // not accidentally dismiss an interrupted task.
                 try run("""

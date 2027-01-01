@@ -1,5 +1,5 @@
 import Foundation
-#if SAUGER_ISH
+#if SAUGER_ARM64
 import DeviceShell
 #if canImport(CryptoKit)
 import CryptoKit
@@ -13,10 +13,9 @@ actor LinuxTerminal {
     static func isSession(_ id: Int) -> Bool { id >= 1_000_000 }
     static func script(_ input: String) -> String? {
         let text = input.drop(while: \.isWhitespace)
-        guard text.prefix(5) == "linux" else { return nil }
-        let rest = text.dropFirst(5)
-        guard rest.isEmpty || rest.first?.isWhitespace == true else { return nil }
-        return String(rest.drop(while: \.isWhitespace))
+        let verb = text.prefix(while: { !$0.isWhitespace })
+        guard verb == "linux" else { return nil }
+        return String(text.dropFirst(verb.count).drop(while: \.isWhitespace))
     }
 
     struct Session: Identifiable, Equatable {
@@ -26,7 +25,7 @@ actor LinuxTerminal {
         let parked: Bool
     }
 
-    #if SAUGER_ISH
+    #if SAUGER_ARM64
     private final class Job {
         let handle: OpaquePointer
         let root: URL
@@ -64,17 +63,18 @@ actor LinuxTerminal {
     private static let resources: URL? = {
         #if os(Linux)
         // Only present in the explicitly opted-in SwiftPM integration harness.
-        return ProcessInfo.processInfo.environment["SAUGER_ISH_TEST_ROOT"].map { URL(fileURLWithPath: $0) }
+        return ProcessInfo.processInfo.environment["SAUGER_ARM64_TEST_ROOT"].map { URL(fileURLWithPath: $0) }
         #else
         return Bundle.main.resourceURL
         #endif
     }()
-    static var available: Bool {
+    private static func bundled(_ name: String) -> Bool {
         guard let resources else { return false }
-        return ["Alpine.gz", "Alpine.sha256"].allSatisfy {
+        return [name + ".gz", name + ".sha256"].allSatisfy {
             FileManager.default.fileExists(atPath: resources.appendingPathComponent($0).path)
         }
     }
+    static let available = bundled("Debian")
 
     private static func digest(_ bytes: Data) -> String {
         #if canImport(CryptoKit)
@@ -85,7 +85,7 @@ actor LinuxTerminal {
     }
 
     private func install(_ fingerprint: String) throws -> URL {
-        guard let resources = Self.resources else { throw Failure("未找到 Alpine 资源") }
+        guard let resources = Self.resources else { throw Failure("未找到 Linux 资源") }
         let fm = FileManager.default
         #if os(Linux)
         let support = resources.appendingPathComponent("test-roots")
@@ -93,7 +93,7 @@ actor LinuxTerminal {
         let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                  appropriateFor: nil, create: true)
         #endif
-        let base = support.appendingPathComponent("SaugerLinux-v1", isDirectory: true)
+        let base = support.appendingPathComponent("SaugerDebian-arm64-v1", isDirectory: true)
         try fm.createDirectory(at: base, withIntermediateDirectories: true)
         let root = base.appendingPathComponent(Self.digest(Data(fingerprint.utf8)), isDirectory: true)
         if fm.fileExists(atPath: root.path) {
@@ -111,14 +111,16 @@ actor LinuxTerminal {
     }
 
     private func unpack(in stage: URL) throws {
-        guard let resources = Self.resources else { throw Failure("未找到 Alpine 资源") }
-        let seed = resources.appendingPathComponent("Alpine.gz")
-        let expected = try String(contentsOf: resources.appendingPathComponent("Alpine.sha256"), encoding: .utf8)
+        guard let resources = Self.resources else { throw Failure("未找到 Linux 资源") }
+        let name = "Debian"
+        let seed = resources.appendingPathComponent(name + ".gz")
+        let expected = try String(contentsOf: resources.appendingPathComponent(name + ".sha256"), encoding: .utf8)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard Self.digest(try Data(contentsOf: seed)) == expected else { throw Failure("Alpine SHA-256 校验失败") }
+        guard Self.digest(try Data(contentsOf: seed)) == expected else { throw Failure("\(name) SHA-256 校验失败") }
         try FileManager.default.createDirectory(at: stage, withIntermediateDirectories: false,
                                                 attributes: [.posixPermissions: 0o700])
-        guard sg_linux_install(seed.path, stage.path) == 0 else { throw Failure("Alpine 部署失败，请检查可用空间") }
+        let status = sg_debian_install(seed.path, stage.path)
+        guard status == 0 else { throw Failure("\(name) 部署失败，请检查可用空间") }
         try Task.checkCancellation()
     }
 
@@ -135,7 +137,7 @@ actor LinuxTerminal {
         try unpack(in: storage)
         try fm.createDirectory(at: projection, withIntermediateDirectories: false)
         try request.input?.write(to: projection.appendingPathComponent("input"), options: .withoutOverwriting)
-        let socket = temp.appendingPathComponent("sgish").path
+        let socket = temp.appendingPathComponent("sgarm").path
         var ptr: OpaquePointer?
         let err = sg_linux_open(storage.path, projection.path, "/workspace", request.script,
                                 socket, Int32(SG_LINUX_RESTRICTED), &ptr)
@@ -183,11 +185,15 @@ actor LinuxTerminal {
         let identity = ProjectLayout.projectID(for: project) + "\0" + fingerprint
         let storage = try install(identity).resolvingSymlinksInPath()
         guard try BotWorkspace.directoryFingerprint(project) == fingerprint else { throw Failure("目录已替换") }
-        let socket = FileManager.default.temporaryDirectory.appendingPathComponent("sgish").path
+        let socket = FileManager.default.temporaryDirectory.appendingPathComponent("sgarm").path
         var handle: OpaquePointer?
         let err = sg_linux_open(storage.path, project.path, "/workspace/" + relative, script, socket,
                                 Int32(user ? SG_LINUX_USER : SG_LINUX_MODEL), &handle)
-        guard err == 0, let handle else { throw Failure("iSH 启动失败（\(err)），请检查工作目录和 Alpine /bin/sh") }
+        if err == -5 {
+            let name = "Debian ARM64"
+            throw Failure("\(name) 无法读写 Linux 根目录或验证 meta.db（\(err)），已保留原环境，未重试命令")
+        }
+        guard err == 0, let handle else { throw Failure("Linux 启动失败（\(err)），请检查工作目录和 /bin/sh") }
         counter += 1
         jobs[counter] = Job(handle, root: project, fingerprint: fingerprint, owner: owner, user: user)
         if !checkingDirectories {
@@ -281,7 +287,7 @@ actor LinuxTerminal {
             try Task.checkCancellation()
             guard job.valid else { finish(id); throw Failure("工作目录已替换，会话已停止") }
             if !chars.isEmpty { try write(id, owner: owner, chars: chars) }
-            // ash can still be registered in poll(2) for the input just sent.
+            // Bash can still be registered in poll(2) for the input just sent.
             // Let the guest consume it before treating a wait as a new prompt.
             var justWrote = !chars.isEmpty
             var bytes = [UInt8](repeating: 0, count: 65536)
@@ -310,15 +316,15 @@ actor LinuxTerminal {
     }
     #else
     static let available = false
-    func runRestricted(_ request: RestrictedLinux, owner: UUID) async throws -> ShellResult { throw Failure("未编入 iSH") }
-    func resize(_ id: Int, owner: UUID, columns: Int, rows: Int) throws { throw Failure("未编入 iSH") }
-    func write(_ id: Int, owner: UUID, chars: String) throws { throw Failure("未编入 iSH") }
-    func start(root: URL, cwd: URL, script: String, owner: UUID, user: Bool) throws -> Int { throw Failure("未编入 iSH") }
+    func runRestricted(_ request: RestrictedLinux, owner: UUID) async throws -> ShellResult { throw Failure("未编入 Debian ARM64") }
+    func resize(_ id: Int, owner: UUID, columns: Int, rows: Int) throws { throw Failure("未编入 Debian ARM64") }
+    func write(_ id: Int, owner: UUID, chars: String) throws { throw Failure("未编入 Debian ARM64") }
+    func start(root: URL, cwd: URL, script: String, owner: UUID, user: Bool) throws -> Int { throw Failure("未编入 Debian ARM64") }
     func list(root: URL, owner: UUID) -> [Session] { [] }
     func services(root: URL) -> [URL] { [] }
-    func take(_ id: Int, root: URL, owner: UUID) throws { throw Failure("未编入 iSH") }
-    func release(_ id: Int, owner: UUID) throws { throw Failure("未编入 iSH") }
+    func take(_ id: Int, root: URL, owner: UUID) throws { throw Failure("未编入 Debian ARM64") }
+    func release(_ id: Int, owner: UUID) throws { throw Failure("未编入 Debian ARM64") }
     func stop(owner: UUID, id: Int?) {}
-    func poll(_ id: Int, owner: UUID, chars: String, wait: Int) throws -> ShellResult { throw Failure("未编入 iSH") }
+    func poll(_ id: Int, owner: UUID, chars: String, wait: Int) throws -> ShellResult { throw Failure("未编入 Debian ARM64") }
     #endif
 }

@@ -317,6 +317,9 @@ struct BotRuntime {
         var retained: ParallelWorkspace.AutoCommitProvenance?
         do {
             var scopedParent = parent
+            // The worker pool and direct follow-ups can receive a parent
+            // without TurnTools. Never infer a merge grant from that omission.
+            if !policy.autoApprove { scopedParent.fullAccess = { false } }
             if let deliveryOrigin {
                 let permit = try store.transaction {
                     try validate()

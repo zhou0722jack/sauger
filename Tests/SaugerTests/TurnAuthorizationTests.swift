@@ -26,6 +26,68 @@ private actor FollowUpRelay: Transport {
     }
 }
 
+// Recreate the transport and host objects for each turn. Only the transcript
+// and real workspace files survive a reopen.
+private actor PaneRelay: Transport {
+    let marker: String
+    let resumed: Bool
+    var step = 0
+    init(_ marker: String, resumed: Bool) {
+        self.marker = marker
+        self.resumed = resumed
+    }
+
+    func send(_ request: URLRequest, delta: @escaping (String) -> Void) async throws -> [Object] {
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with:XCTUnwrap(request.httpBody)) as? Object)
+        let specs = try XCTUnwrap(body["tools"] as? [Object])
+        let names = Set(specs.compactMap { $0["name"] as? String })
+        let input = try XCTUnwrap(body["input"] as? [Object])
+        let prefix = resumed ? "second-" : "first-"
+        func call(_ name: String, _ args: Object) throws -> Object {
+            XCTAssertTrue(names.contains(name),name)
+            return ["type":"function_call","name":name,"call_id":prefix + name,"arguments":try json(args)]
+        }
+        func output(_ name: String) throws -> String {
+            try XCTUnwrap(input.last { $0["call_id"] as? String == prefix + name }?["output"] as? String)
+        }
+        // NativeBuild is process-exclusive. Exercise both panes and swap
+        // roles after reopening without scheduling two simultaneous builds.
+        let plan = (marker == "left") != resumed
+        func inspect() throws -> Object {
+            try plan ? call("native_build",["action":"plan","path":"main.c"])
+                     : call("app_runtime",["action":"signing_check"])
+        }
+        defer { step += 1 }
+        switch step {
+        case 0:
+            XCTAssertEqual(names.contains("native_build"),resumed)
+            if resumed {
+                return try [call("read_file",["path":"copy.txt"]),
+                            call("exec_command",["cmd":"cat copy.txt > resumed.txt"]),
+                            inspect()]
+            }
+            return try [call("load_toolset",["toolset":"ios_build"]),
+                        call("apply_patch",["patch":"*** Begin Patch\n*** Add File: main.c\n+// \(marker)\n*** End Patch"]),
+                        call("exec_command",["cmd":"cat main.c > copy.txt"])]
+        case 1 where !resumed:
+            XCTAssertTrue(try output("apply_patch").contains("main.c"))
+            XCTAssertTrue(try output("exec_command").contains("exit_code=0"))
+            return try [call("read_file",["path":"copy.txt"]),inspect()]
+        default:
+            XCTAssertTrue(try output("read_file").contains(marker))
+            if plan {
+                let build = try output("native_build")
+                XCTAssertTrue(build.contains("exit_code=0"),build)
+            } else {
+                let report = try object(output("app_runtime"))
+                XCTAssertEqual(report["signed"] as? Bool,false)
+                XCTAssertEqual(report["all_requirements_met"] as? Bool,false)
+            }
+            return [["type":"message","role":"assistant","content":[["type":"output_text","text":"done"]]]]
+        }
+    }
+}
+
 final class TurnAuthorizationTests: XCTestCase {
     private func temporaryRoot() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory:true)
@@ -45,6 +107,57 @@ final class TurnAuthorizationTests: XCTestCase {
         XCTAssertNil(policy.permission(for:next))
         XCTAssertFalse(policy.resolve(nil,turn:next))
         XCTAssertFalse(policy.resolve(BotPolicy.TurnReview.thisTurn,turn:next))
+        for answer in ["yes","用户已确认",""] {
+            XCTAssertFalse(policy.resolve(answer,turn:UUID()))
+        }
+    }
+
+    func testIndependentPanesRunToolBatchesAndReopenWithoutPersistingConsent() async throws {
+        let connection = try Connection("https://example.invalid",model:"demo",key:"fixture")
+        let left = try temporaryRoot(), right = try temporaryRoot()
+        @Sendable func run(_ root: URL, _ marker: String, _ resumed: Bool) async throws {
+            let file = root.appendingPathComponent("history.json")
+            let history = resumed ? try XCTUnwrap(JSONSerialization.jsonObject(with:Data(contentsOf:file)) as? [Object]) : []
+            let agent = Agent(connection:connection,relay:PaneRelay(marker,resumed:resumed))
+            var tools = LocalTools(workspace:try Workspace(root),shell:Shell(root:root),
+                review:{ _ in XCTFail("Unexpected consent in \(marker)"); return nil },
+                emit:{ _ in },fullAccess:{ true })
+            tools.dynamicToolLoading = true
+            let result = try await agent.turn("Build plan for \(marker)",history:history,tools:tools)
+            XCTAssertEqual([try XCTUnwrap(result.last)].reply,"done")
+            try JSONSerialization.data(withJSONObject:result).write(to:file)
+            XCTAssertEqual(try tools.workspace.read(resumed ? "resumed.txt" : "copy.txt"),"// \(marker)\n")
+        }
+        for resumed in [false,true] {
+            async let a: Void = run(left,"left",resumed)
+            async let b: Void = run(right,"right",resumed)
+            _ = try await (a,b)
+        }
+        // Neither the peer's grant nor the persisted tool group grants a write.
+        let denied = LocalTools(workspace:try Workspace(right),shell:Shell(root:right),
+            review:{ _ in nil },emit:{ _ in },fullAccess:{ false })
+        do {
+            _ = try await denied.run("exec_command",["cmd":"cat main.c > forbidden.txt"])
+            XCTFail("Reopened workspace inherited a prior grant")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("拒绝")) }
+        XCTAssertThrowsError(try denied.workspace.read("forbidden.txt"))
+    }
+
+    func testMissingArgumentsAndEmptyInputAreNotPermissions() async throws {
+        let spec = try XCTUnwrap(BotMemoryTools.specs.first { $0["name"] as? String == "bot_memory_correct" })
+        XCTAssertThrowsError(try Tools.validate(["text":"new"],against:spec)) { error in
+            XCTAssertTrue(error.localizedDescription.contains("memory_id"))
+            XCTAssertTrue(error.localizedDescription.contains("version"))
+        }
+        let root = try temporaryRoot()
+        let tools = LocalTools(workspace:try Workspace(root),shell:Shell(root:root),
+            review:{ item in XCTAssertTrue(item.needsText); return " \n" },emit:{ _ in },fullAccess:{ true })
+        let question: Object = ["id":"branch","header":"Branch","question":"Which branch?",
+            "options":[["label":"a","description":"first"],["label":"b","description":"second"]]]
+        do {
+            _ = try await tools.run("request_user_input",["questions":[question]])
+            XCTFail("Blank answer returned as a decision")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("branch")) }
     }
 
     func testGrantedWorkAndRealQuestionsAreSeparate() async throws {
@@ -208,13 +321,16 @@ final class TurnAuthorizationTests: XCTestCase {
         let restricted = Tools.specs(customPatch:false,restrictedLinux:true) + ProjectSkills.specs()
         let skill = try XCTUnwrap(ProjectSkills.workflows(for:restricted,restrictedLinux:true)["builtin:files-terminal"])
         XCTAssertTrue(skill.contains("linux check FILE"))
-        XCTAssertFalse(skill.contains("/workspace") || skill.contains("apk add"))
+        XCTAssertFalse(skill.contains("/workspace") || skill.contains("apt-get"))
         for available in [true, false] {
             let specs = Tools.specs(customPatch:false,linuxEnabled:available) + ProjectSkills.specs()
             let help = try XCTUnwrap(specs.first { $0["name"] as? String == "exec_command" }?["description"] as? String)
             let guide = try XCTUnwrap(ProjectSkills.workflows(for:specs,linuxEnabled:available)["builtin:files-terminal"])
-            XCTAssertEqual(help.contains("/workspace"),available)
-            XCTAssertEqual(guide.contains("apk add"),available)
+            for text in [help, guide] {
+                XCTAssertEqual(text.contains("/workspace"), available)
+                XCTAssertEqual(text.contains("apt-get update"), available)
+                XCTAssertEqual(text.contains("apt-get install"), available)
+            }
         }
     }
 
@@ -234,6 +350,38 @@ final class TurnAuthorizationTests: XCTestCase {
     }
 
     #if canImport(SQLite3)
+    @MainActor
+    func testDetachedToolChainReopensFromJournalWithoutChangingActiveChat() async throws {
+        let root = try temporaryRoot(), data = try temporaryRoot(), snapshots = try temporaryRoot()
+        let connection = try Connection("https://example.invalid",model:"demo",key:"fixture")
+        let scope = ProjectChatCommands.ordinaryScope(folderID:root.lastPathComponent,
+            endpoint:connection.endpoint.absoluteString,globalModel:connection.model)
+        let primary: String, split: String
+        do {
+            let db = try Journal(directory:data)
+            primary = try db.create(scope:scope)
+            try db.saveDraft("primary draft",id:primary)
+            split = try db.createDetached(scope:scope,title:"Split")
+        }
+        for resumed in [false,true] {
+            let db = try Journal(directory:data)
+            let state = try db.inspectDetached(scope:scope,id:split)
+            XCTAssertEqual(state.history.isEmpty,!resumed)
+            let prompt = resumed ? "Check signing" : "Make a build plan"
+            try db.begin(prompt,id:split)
+            let agent = Agent(connection:connection,relay:PaneRelay("left",resumed:resumed))
+            let result = try await ProjectChatExecutor(journal:db,snapshotDirectory:snapshots).run(
+                chatID:split,history:state.history,draft:state.draft,prompt:prompt,target:root,agent:agent,
+                review:{ _ in XCTFail("Unexpected consent in detached chat"); return nil })
+            XCTAssertEqual(result.answer,"done")
+            XCTAssertFalse(try db.isPendingTurn(split,prompt:prompt))
+            let active = try db.restore(scope:scope)
+            XCTAssertEqual(active.id,primary)
+            XCTAssertEqual(active.draft,"primary draft")
+        }
+        XCTAssertEqual(try Workspace(root).read("resumed.txt"),"// left\n")
+    }
+
     @MainActor
     func testStandaloneBotCreatesTwoOrdinaryChatsWithOneScopedGrantAndNoReplay() async throws {
         let root = try temporaryRoot()

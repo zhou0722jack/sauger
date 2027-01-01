@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import AVFAudio
 import Speech
 
@@ -22,17 +23,21 @@ final class DictationInput: ObservableObject {
         run = id
         listening = true
         permission = Task { [weak self] in
-            let speech = await withCheckedContinuation { callback in
-                SFSpeechRecognizer.requestAuthorization { callback.resume(returning:$0) }
-            }
-            guard !Task.isCancelled else { return }
-            guard speech == .authorized else {
-                self?.fail("请在系统设置中允许 Sauger 使用语音识别。")
+            await SaugerStartupPermissions.shared.prepare()
+            guard let self, self.run == id, !Task.isCancelled else { return }
+            guard UIApplication.shared.applicationState == .active,
+                  UIApplication.shared.isProtectedDataAvailable else {
+                self.fail("请在解锁并回到前台后重新开始听写。")
                 return
             }
-            let allowed = await AVAudioApplication.requestRecordPermission()
-            guard let self, self.run == id, !Task.isCancelled else { return }
-            guard allowed else { self.fail("请在系统设置中允许 Sauger 使用麦克风。"); return }
+            guard SFSpeechRecognizer.authorizationStatus() == .authorized else {
+                self.fail("请在系统设置中允许 Sauger 使用语音识别。")
+                return
+            }
+            guard AVAudioApplication.shared.recordPermission == .granted else {
+                self.fail("请在系统设置中允许 Sauger 使用麦克风。")
+                return
+            }
             self.begin(id,onText:onText)
         }
     }

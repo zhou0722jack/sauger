@@ -15,16 +15,16 @@
 			productRefGroup = 100000000000000000000003;
 			projectDirPath = "";
 			projectRoot = "";
-			targets = (100000000000000000000007,200000000000000000000001,400000000000000000000001,);
+			targets = (100000000000000000000007,200000000000000000000001,400000000000000000000001,510000000000000000000001,);
 		};
 		100000000000000000000002 = {
 			isa = PBXGroup;
-			children = (100000000000000000000004,100000000000000000000005,400000000000000000000002,200000000000000000000002,300000000000000000000001,100000000000000000000016,100000000000000000000003,);
+			children = (100000000000000000000004,100000000000000000000005,400000000000000000000002,200000000000000000000002,300000000000000000000001,100000000000000000000016,510000000000000000000002,520000000000000000000001,100000000000000000000003,);
 			sourceTree = "<group>";
 		};
 		100000000000000000000003 = {
 			isa = PBXGroup;
-			children = (100000000000000000000006,200000000000000000000003,400000000000000000000003,);
+			children = (100000000000000000000006,200000000000000000000003,400000000000000000000003,510000000000000000000003,);
 			name = Products;
 			sourceTree = "<group>";
 		};
@@ -36,7 +36,7 @@
 			buildConfigurationList = 100000000000000000000011;
 			buildPhases = (100000000000000000000008,100000000000000000000009,10000000000000000000000A,300000000000000000000004,40000000000000000000000C,);
 			buildRules = ();
-			dependencies = (400000000000000000000007,);
+			dependencies = (400000000000000000000007,510000000000000000000007,);
 			fileSystemSynchronizedGroups = (100000000000000000000004,100000000000000000000005,);
 			name = Sauger;
 			productName = Sauger;
@@ -49,7 +49,9 @@
 		300000000000000000000003 = {isa = PBXBuildFile; fileRef = 300000000000000000000001; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy,); }; };
 		300000000000000000000004 = {isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 10; files = (300000000000000000000003,); name = "Embed NodeMobile"; runOnlyForDeploymentPostprocessing = 0; };
 		100000000000000000000009 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (300000000000000000000002,); runOnlyForDeploymentPostprocessing = 0; };
-		10000000000000000000000A = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		520000000000000000000001 = {isa = PBXFileReference; lastKnownFileType = folder; path = Notices; sourceTree = SOURCE_ROOT; };
+		520000000000000000000002 = {isa = PBXBuildFile; fileRef = 520000000000000000000001; };
+		10000000000000000000000A = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (520000000000000000000002,); runOnlyForDeploymentPostprocessing = 0; };
 		100000000000000000000010 = {isa = XCConfigurationList; buildConfigurations = (100000000000000000000012,100000000000000000000013,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 		100000000000000000000011 = {isa = XCConfigurationList; buildConfigurations = (100000000000000000000014,100000000000000000000015,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
 		100000000000000000000012 = {
@@ -173,7 +175,32 @@
 		400000000000000000000007 = {isa = PBXTargetDependency; target = 400000000000000000000001; targetProxy = 40000000000000000000000A; };
 		40000000000000000000000A = {isa = PBXContainerItemProxy; containerPortal = 100000000000000000000001; proxyType = 1; remoteGlobalIDString = 400000000000000000000001; remoteInfo = LiveProcess; };
 		40000000000000000000000B = {isa = PBXBuildFile; fileRef = 400000000000000000000003; settings = {ATTRIBUTES = (RemoveHeadersOnCopy,); }; };
-		40000000000000000000000C = {isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 13; files = (40000000000000000000000B,); name = "Embed Foundation Extensions"; runOnlyForDeploymentPostprocessing = 0; };
+		40000000000000000000000C = {isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 13; files = (40000000000000000000000B,51000000000000000000000B,); name = "Embed Foundation Extensions"; runOnlyForDeploymentPostprocessing = 0; };
+		510000000000000000000001 = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 510000000000000000000004;
+			buildPhases = (510000000000000000000005,510000000000000000000006,);
+			buildRules = ();
+			dependencies = ();
+			name = SkyPhoneActivity;
+			productName = SkyPhoneActivity;
+			productReference = 510000000000000000000003;
+			productType = "com.apple.product-type.app-extension";
+		};
+		510000000000000000000002 = {isa = PBXGroup; children = (510000000000000000000010,510000000000000000000011,); name = SkyPhoneActivity; sourceTree = "<group>"; };
+		510000000000000000000003 = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = SkyPhoneActivity.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		510000000000000000000004 = {isa = XCConfigurationList; buildConfigurations = (510000000000000000000008,510000000000000000000009,); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		510000000000000000000005 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (510000000000000000000012,510000000000000000000013,); runOnlyForDeploymentPostprocessing = 0; };
+		510000000000000000000006 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		510000000000000000000007 = {isa = PBXTargetDependency; target = 510000000000000000000001; targetProxy = 51000000000000000000000A; };
+		510000000000000000000008 = {isa = XCBuildConfiguration; buildSettings = { APPLICATION_EXTENSION_API_ONLY = YES; CURRENT_PROJECT_VERSION = 18; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = SkyPhone/Activity/Info.plist; MARKETING_VERSION = 1.1.0; PRODUCT_BUNDLE_IDENTIFIER = local.sauger.mobile.activity; PRODUCT_NAME = SkyPhoneActivity; SKIP_INSTALL = YES; TARGETED_DEVICE_FAMILY = "1,2"; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"; }; name = Debug; };
+		510000000000000000000009 = {isa = XCBuildConfiguration; buildSettings = { APPLICATION_EXTENSION_API_ONLY = YES; CURRENT_PROJECT_VERSION = 18; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_FILE = SkyPhone/Activity/Info.plist; MARKETING_VERSION = 1.1.0; PRODUCT_BUNDLE_IDENTIFIER = local.sauger.mobile.activity; PRODUCT_NAME = SkyPhoneActivity; SKIP_INSTALL = YES; TARGETED_DEVICE_FAMILY = "1,2"; LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks"; }; name = Release; };
+		51000000000000000000000A = {isa = PBXContainerItemProxy; containerPortal = 100000000000000000000001; proxyType = 1; remoteGlobalIDString = 510000000000000000000001; remoteInfo = SkyPhoneActivity; };
+		51000000000000000000000B = {isa = PBXBuildFile; fileRef = 510000000000000000000003; settings = {ATTRIBUTES = (RemoveHeadersOnCopy,); }; };
+		510000000000000000000010 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SkyPhone/Activity/SkyPhoneWidget.swift; sourceTree = SOURCE_ROOT; };
+		510000000000000000000011 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App/SkyPhoneAttributes.swift; sourceTree = SOURCE_ROOT; };
+		510000000000000000000012 = {isa = PBXBuildFile; fileRef = 510000000000000000000010; };
+		510000000000000000000013 = {isa = PBXBuildFile; fileRef = 510000000000000000000011; };
 		400000000000000000000008 = {
 			isa = XCBuildConfiguration;
 			buildSettings = {

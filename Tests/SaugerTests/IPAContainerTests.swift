@@ -31,11 +31,11 @@ final class IPAContainerTests: XCTestCase {
     }
 
     private func fixture(_ dir: URL, executable: String = "Demo", binary: Data? = nil,
-                         secondApp: Bool = false) throws -> URL {
+                         secondApp: Bool = false, build: String = "2") throws -> URL {
         let url = dir.appendingPathComponent(UUID().uuidString + ".ipa")
         let plist = try PropertyListSerialization.data(fromPropertyList: [
             "CFBundleIdentifier": "local.sauger.demo", "CFBundlePackageType": "APPL",
-            "CFBundleExecutable": executable, "CFBundleVersion": "2", "CFBundleShortVersionString": "1.0"
+            "CFBundleExecutable": executable, "CFBundleVersion": build, "CFBundleShortVersionString": "1.0"
         ], format: .binary, options: 0)
         var zip = try NativeZip(url)
         try zip.add("Payload/Demo.app/Demo", binary ?? image(), executable: true)
@@ -79,7 +79,7 @@ final class IPAContainerTests: XCTestCase {
         _ = try await targets.perform(command, in: ws, turn: turn, grant: nil, store: store, registry: registry) { true }
         let item = try XCTUnwrap(try targets.tests().first)
         XCTAssertNotEqual(item.ipaID, historic.id)
-        XCTAssertNil(item.exportID)
+        XCTAssertTrue(try targets.installs().isEmpty)
         XCTAssertEqual(item.version, "1.0")
         XCTAssertEqual(item.build, "2")
         XCTAssertThrowsError(try item.resolve(in: [historic]))
@@ -117,6 +117,287 @@ final class IPAContainerTests: XCTestCase {
         _ = try await targets.perform(["action":"ipa_test_remove", "name":"Demo"], in: ws, turn: turn, grant: nil) { true }
         XCTAssertTrue(try targets.tests().isEmpty)
         XCTAssertEqual(copies.count, 2)
+    }
+
+    @MainActor func testInstallListPinsExactSignedProjectFileAndExpiresWithoutFallback() async throws {
+        let root = try tempRoot()
+        let ws = try Workspace(root)
+        let folder = "NativeBuild-\(UUID().uuidString)"
+        let output = root.appendingPathComponent(folder)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let targets = SimulatorTargets(root: root, fingerprint: suite, defaults: defaults)
+        let registry = LocalRunSessionRegistry()
+        let store = IPAContainerStore(base: try tempRoot())
+        // Simulate the export service's verified record. The structural fixture
+        // has no trusted signature and must still fail the actual install gate.
+        func makeRecord(_ url: URL, verified: Bool = true, owner: URL? = nil,
+                        bundle: String = "local.sauger.demo", runs: LocalRunSessionRegistry? = nil) throws -> LocalRunRecord {
+            let project = owner ?? ws.root
+            let registry = runs ?? registry
+            let run = registry.create(action: "export_signed_ipa", mode: .signedExport, stage: .completed,
+                workspaceRoot: project, projectName: "Demo", targetPath: ".", bundleID: bundle)
+            let digest = NativeZip.digest(try Data(contentsOf: url))
+            return try XCTUnwrap(registry.update(runID: run.id, workspaceRoot: project) {
+                $0.ok = true
+                $0.signed = true
+                $0.signingVerified = verified
+                $0.artifactPath = folder + "/" + url.lastPathComponent
+                $0.artifactSHA256 = digest
+                $0.cdHashSHA256 = String(repeating: "c", count: 64)
+            })
+        }
+        func upsert(_ run: LocalRunRecord) -> [String: String] {
+            ["action": "ipa_install_upsert", "name": "Demo", "run_id": run.id,
+             "bundle_id": run.bundleID, "sha256": run.artifactSHA256!]
+        }
+        let list = ["action": "ipa_install_list"]
+        func call(_ command: [String: String], using runs: LocalRunSessionRegistry? = nil) async throws -> [Object] {
+            let saved = RuntimePanel.handler
+            defer { RuntimePanel.handler = saved }
+            RuntimePanel.handler = { workspace, args, caller in
+                try await targets.perform(args, in: workspace, turn: caller.turn, grant: nil,
+                                          store: store, registry: runs ?? registry) { true }
+            }
+            let output = try await AppRuntimeTool.run(command, workspace: ws, shellEnabled: true) { _, scope in
+                XCTAssertTrue(scope.contains("独立安装清单"))
+            }
+            let response = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(output.utf8)) as? Object)
+            return try XCTUnwrap(response["installs"] as? [Object])
+        }
+        let url = try fixture(output, binary: image(signatureField: true))
+        let run = try makeRecord(url)
+        let simulated = try makeRecord(url, runs: .shared)
+        do {
+            _ = try await LocalInstallPackage.verified(simulated, in: ws)
+            XCTFail("the signature field alone must not authorize installation")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("复验失败"), error.localizedDescription) }
+        let nextURL = try fixture(output, binary: image(signatureField: true), build: "3")
+        let next = try makeRecord(nextURL)
+        let initial = try await call(list)
+        XCTAssertTrue(initial.isEmpty)
+        var items = try await call(upsert(run))
+        XCTAssertEqual(items.first?["version"] as? String, "1.0")
+        XCTAssertEqual(items.first?["build"] as? String, "2")
+        XCTAssertEqual(items.first?["valid"] as? Bool, true)
+        XCTAssertEqual(items.first?["sha256"] as? String, run.artifactSHA256)
+        XCTAssertTrue(try targets.tests().isEmpty)
+        XCTAssertTrue(try targets.pages().isEmpty)
+        let copies = try await store.list(in: ws)
+        XCTAssertTrue(copies.isEmpty)
+        let reopened = SimulatorTargets(root: root, fingerprint: suite, defaults: defaults)
+        let target = try XCTUnwrap(try reopened.installs().first)
+        XCTAssertEqual(try target.record(in: ws, registry: registry), run)
+        XCTAssertTrue(try SimulatorTargets(root: root, fingerprint: "other", defaults: defaults).installs().isEmpty)
+        let foreign = try tempRoot()
+        let rejected = try [
+            upsert(makeRecord(url, verified: false)), upsert(makeRecord(url, owner: foreign)),
+            upsert(makeRecord(url, bundle: "wrong.bundle")), upsert(makeRecord(fixture(output))),
+            upsert(run).merging(["ipa_id": UUID().uuidString]) { $1 },
+            upsert(run).merging(["sha256": next.artifactSHA256!]) { $1 }
+        ]
+        for command in rejected {
+            do { _ = try await call(command); XCTFail("unexpectedly registered \(command)") }
+            catch { XCTAssertEqual(try targets.installs(), [target]) }
+        }
+        _ = try await targets.perform(upsert(run).merging(["action": "ipa_test_upsert"]) { $1 },
+            in: ws, turn: UUID(), grant: nil, store: store, registry: registry) { true }
+        let test = try XCTUnwrap(try targets.tests().first)
+        try Data(contentsOf: nextURL).write(to: url, options: .atomic)
+        items = try await call(list)
+        XCTAssertEqual(items.first?["valid"] as? Bool, false)
+        XCTAssertEqual(items.first?["build"] as? String, "2")
+        items = try await call(upsert(next))
+        XCTAssertEqual(items.count, 1)
+        XCTAssertEqual(items.first?["build"] as? String, "3")
+        XCTAssertEqual(items.first?["valid"] as? Bool, true)
+        items = try await call(list, using: LocalRunSessionRegistry())
+        XCTAssertEqual(items.first?["valid"] as? Bool, false)
+        _ = registry.update(runID: next.id, workspaceRoot: ws.root) { $0.cdHashSHA256 = String(repeating: "e", count: 64) }
+        items = try await call(list)
+        XCTAssertEqual(items.first?["valid"] as? Bool, false)
+        _ = try await call(upsert(next))
+        for _ in 0..<LocalRunSessionRegistry.maxRetainedRuns {
+            registry.create(action: "preview_run", mode: .interactivePreview, stage: .completed,
+                            workspaceRoot: ws.root, projectName: "Demo", targetPath: ".", bundleID: "")
+        }
+        items = try await call(list)
+        XCTAssertEqual(items.first?["valid"] as? Bool, false)
+        items = try await call(["action": "ipa_install_remove", "name": "Demo"])
+        XCTAssertTrue(items.isEmpty)
+        XCTAssertTrue(try reopened.installs().isEmpty)
+        XCTAssertEqual(try targets.tests(), [test])
+        let checked = try await store.verifiedTest(test, in: ws)
+        XCTAssertEqual(checked.sha256, run.artifactSHA256)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: nextURL.path))
+    }
+
+    @MainActor func testInstallResponseAndRefreshCommitTogetherAcrossCancellationAndSwitches() async throws {
+        let root = try tempRoot()
+        let ws = try Workspace(root)
+        let folder = "NativeBuild-\(UUID().uuidString)"
+        let output = root.appendingPathComponent(folder)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let targets = SimulatorTargets(root: root, fingerprint: suite, defaults: defaults)
+        let reopened = SimulatorTargets(root: root, fingerprint: suite, defaults: defaults)
+        let other = SimulatorTargets(root: root, fingerprint: "other", defaults: defaults)
+        let registry = LocalRunSessionRegistry()
+        let store = IPAContainerStore(base: try tempRoot())
+        func upsert(_ name: String, build: String) throws -> [String: String] {
+            let url = try fixture(output, binary: image(signatureField: true), build: build)
+            let digest = NativeZip.digest(try Data(contentsOf: url))
+            let run = registry.create(action: "export_signed_ipa", mode: .signedExport, stage: .completed,
+                workspaceRoot: ws.root, projectName: "Demo", targetPath: ".", bundleID: "local.sauger.demo")
+            _ = registry.update(runID: run.id, workspaceRoot: ws.root) {
+                $0.ok = true
+                $0.signed = true
+                $0.signingVerified = true
+                $0.artifactPath = folder + "/" + url.lastPathComponent
+                $0.artifactSHA256 = digest
+                $0.cdHashSHA256 = String(repeating: "d", count: 64)
+            }
+            return ["action": "ipa_install_upsert", "name": name, "run_id": run.id,
+                    "sha256": digest, "bundle_id": run.bundleID]
+        }
+        var refreshes = [[String]]()
+        @MainActor func call(_ command: [String: String], invalid: Set<String> = [], afterWrite: () -> Void = {},
+                             current: () -> Bool = { true }) async throws -> [String] {
+            let response = try await targets.perform(command, in: ws, turn: UUID(), grant: nil,
+                store: store, registry: registry, didChange: {
+                    // Read through a second handle at the same instant as the UI revision.
+                    refreshes.append((try? reopened.installs().map(\.runID)) ?? ["read failed"])
+                    afterWrite()
+                }, isCurrent: current)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(response.utf8)) as? Object)
+            let items = try XCTUnwrap(json["installs"] as? [Object])
+            return try items.map {
+                let id = try XCTUnwrap($0["run_id"] as? String)
+                XCTAssertEqual($0["valid"] as? Bool, !invalid.contains(id))
+                return id
+            }
+        }
+        let add = try upsert("A", build: "1")
+        let update = try upsert("A", build: "2")
+        let second = try upsert("B", build: "3")
+        let remove = ["action": "ipa_install_remove", "name": "A"]
+        let list = ["action": "ipa_install_list"]
+        let a = try XCTUnwrap(add["run_id"])
+        let b = try XCTUnwrap(second["run_id"])
+
+        func interrupted(_ command: [String: String]) async throws {
+            let before = try reopened.installs()
+            let count = refreshes.count
+            for boundary in 1...3 {
+                var checks = 0
+                do {
+                    _ = try await call(command, current: { checks += 1; return checks < boundary })
+                    XCTFail("returned a result to an expired session")
+                } catch is Failure { XCTAssertEqual(checks, boundary) }
+                XCTAssertEqual(try reopened.installs(), before)
+                let cancelled = Task { @MainActor in
+                    var n = 0
+                    return try await call(command, current: {
+                        n += 1
+                        if n == boundary { withUnsafeCurrentTask { $0?.cancel() } }
+                        return true
+                    })
+                }
+                do { _ = try await cancelled.value; XCTFail("cancelled call returned a result") }
+                catch is CancellationError {}
+                XCTAssertEqual(try reopened.installs(), before)
+                XCTAssertEqual(refreshes.count, count)
+            }
+        }
+        try await interrupted(add)
+        let first = try await call(add)
+        XCTAssertEqual(first, [a])
+        XCTAssertEqual(refreshes, [[a]])
+        _ = try await call(second)
+        try await interrupted(update)
+        try await interrupted(remove)
+        try await interrupted(list)
+        let snapshot = try await call(list)
+        XCTAssertEqual(snapshot, [a, b])
+        XCTAssertEqual(refreshes, [[a], [a, b]])
+
+        // Once published, a stop cannot turn a committed edit into a failure.
+        for command in [update, remove] {
+            let task = Task { @MainActor in
+                try await call(command, afterWrite: { withUnsafeCurrentTask { $0?.cancel() } })
+            }
+            let response = try await task.value
+            XCTAssertEqual(response, refreshes.last)
+            XCTAssertEqual(response, try reopened.installs().map(\.runID))
+        }
+        XCTAssertEqual(refreshes, [[a], [a, b], [try XCTUnwrap(update["run_id"]), b], [b]])
+        XCTAssertTrue(try other.installs().isEmpty)
+        XCTAssertTrue(try reopened.tests().isEmpty && reopened.pages().isEmpty)
+
+        // Overlapping writes must each return their own committed snapshot.
+        let third = try upsert("C", build: "4")
+        let c = try XCTUnwrap(third["run_id"])
+        let left = Task { @MainActor in try await call(add) }
+        let right = Task { @MainActor in try await call(third) }
+        let results = try await [left.value, right.value]
+        XCTAssertEqual(Set(results), Set(refreshes.suffix(2)))
+        XCTAssertEqual(refreshes.count, 6)
+        XCTAssertEqual(Set(try reopened.installs().map(\.runID)), [a, b, c])
+        let newer = try upsert("C", build: "5")
+        let deleting = Task { @MainActor in try await call(remove) }
+        let replacing = Task { @MainActor in try await call(newer) }
+        let edits = try await [deleting.value, replacing.value]
+        XCTAssertEqual(Set(edits), Set(refreshes.suffix(2)))
+        XCTAssertEqual(refreshes.count, 8)
+        XCTAssertEqual(try reopened.installs().map(\.build), ["3", "5"])
+
+        // Pinpoint a peer replacing C between inspection and commit. A stale
+        // removal must not delete its replacement or notify this controller.
+        let key = try XCTUnwrap(defaults.dictionaryRepresentation().keys.first { $0.hasSuffix(".installs") })
+        let peer = try await store.inspectInstall(name: "C", run: registry.record(runID: c, workspaceRoot: root), in: ws)
+        let peerList = try JSONEncoder().encode([reopened.installs()[0], peer])
+        var checks = 0
+        do {
+            _ = try await call(["action": "ipa_install_remove", "name": "C"], current: {
+                checks += 1
+                if checks == 3 { defaults.set(peerList, forKey: key) }
+                return true
+            })
+            XCTFail("removed a different version of the target")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("同名安装目标")) }
+        XCTAssertEqual(try reopened.installs().map(\.runID), [b, c])
+
+        // Revoke the export after inspecting its bytes but before publication.
+        checks = 0
+        do {
+            _ = try await call(add, current: {
+                checks += 1
+                if checks == 3 {
+                    _ = registry.update(runID: a, workspaceRoot: root) { $0.signingVerified = false }
+                }
+                return true
+            })
+            XCTFail("committed a revoked export")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("签名导出已变化")) }
+        XCTAssertEqual(try reopened.installs().map(\.runID), [b, c])
+        XCTAssertEqual(refreshes.count, 8)
+
+        // A retained entry can expire while the rest of the list is checked.
+        checks = 0
+        let remaining = try await call(["action": "ipa_install_remove", "name": "C"], invalid: [b], current: {
+            checks += 1
+            if checks == 3 {
+                _ = registry.update(runID: b, workspaceRoot: root) { $0.signingVerified = false }
+            }
+            return true
+        })
+        XCTAssertEqual(remaining, [b])
+        XCTAssertEqual(refreshes.last, remaining)
+        XCTAssertEqual(refreshes.count, 9)
     }
 
     func testProjectAliasDigestAndReplacementGuards() async throws {

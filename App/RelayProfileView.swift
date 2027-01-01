@@ -126,6 +126,12 @@ struct RelayProfileView: View {
                 }
             }
             .onAppear { reload() }
+            .onChange(of: session.relayStorage.revision) { _, _ in
+                // A foreground sync may have removed the item being edited.
+                edit = nil
+                deletion = nil
+                reload()
+            }
             .alert("删除连接？", isPresented: Binding(get: { deletion != nil }, set: { if !$0 { deletion = nil } }),
                    presenting: deletion) { item in
                 Button("取消", role: .cancel) {}
@@ -134,7 +140,8 @@ struct RelayProfileView: View {
                 let shared = profiles.contains { $0.id != item.id && $0.endpoint == item.endpoint }
                 Text("\(item.model)\n\(item.endpoint)\n" +
                      (shared ? "该地址仍有其他模型，共用密钥将保留。" : "同时移除此地址的钥匙串密钥。") +
-                     (isCurrent(item) ? "将断开当前连接。" : "") + "本地会话记录会保留。")
+                     (isCurrent(item) ? "将断开当前连接。" : "") + "本地会话记录会保留。" +
+                     (session.relayStorage.sync ? "本次删除将同步到其他已开启同步的设备。" : "仅影响本机。"))
             }
         }
         .settingsTheme()
@@ -142,8 +149,6 @@ struct RelayProfileView: View {
 
     private func reload() {
         do {
-            try RelayProfiles.remember(endpoint: session.endpoint, model: session.model,
-                                       customPatch: session.customPatch)
             profiles = try RelayProfiles.list()
             problem = ""
         } catch { problem = error.localizedDescription }
@@ -159,17 +164,9 @@ struct RelayProfileView: View {
     private func remove(_ item: RelayProfile) {
         guard !session.busy else { return }
         do {
-            try RelayProfiles.remove(item) { address in
-                try Vault.remove(address)
-                session.forgetModels(address)
-            }
-            if isCurrent(item) {
-                for key in ["endpoint", "model", "custom"] { UserDefaults.standard.removeObject(forKey: key) }
-                session.endpoint = ""
-                session.model = ""
-                session.customPatch = false
-                session.probe = ""
-                session.reset()
+            try session.manageRelayStorage { try $0.remove(item) }
+            if !profiles.contains(where: { $0.id != item.id && $0.endpoint == item.endpoint }) {
+                session.forgetModels(try Connection.resolve(item.endpoint))
             }
             reload()
         } catch { problem = error.localizedDescription }
@@ -344,10 +341,8 @@ private struct RelayProfileForm: View {
                 replacing = true
                 return
             }
-            try session.configure(connection)
+            try session.configure(connection, label: profile.label)
             try session.rememberModels(models, address: address, secret: connection.key)
-            try RelayProfiles.remember(endpoint: profile.endpoint, model: profile.model,
-                                       customPatch: profile.customPatch, label: profile.label)
             key = ""
             saved()
         } catch { problem = error.localizedDescription }

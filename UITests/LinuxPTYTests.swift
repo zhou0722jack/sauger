@@ -1,6 +1,6 @@
 import XCTest
 
-/// Run against an iSH-enabled build on a disposable simulator/device.
+/// Run against a full LinuxRunner build on a disposable simulator/device.
 final class LinuxPTYTests: XCTestCase {
     @MainActor
     func testInteractiveTerminalAndSessionIsolation() throws {
@@ -61,11 +61,11 @@ final class LinuxPTYTests: XCTestCase {
         let fallback = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Linux 不可用'")).firstMatch
         if fallback.waitForExistence(timeout: 1) {
             XCTAssertTrue(find("terminal-input").isEnabled)
-            throw XCTSkip("Requires bundled Alpine")
+            throw XCTSkip("Requires bundled Linux")
         }
         find("linux-screen").tap()
         app.typeText("uname -m; cd /tmp; kept=parked\n")
-        output("\ni686")
+        output("\naarch64")
         app.typeText("echo first")
         output("echo first") // PTY echo before Return
         find("linux-key-left").tap()

@@ -1,0 +1,611 @@
+--- a/fs/dev.c
++++ b/fs/dev.c
+@@ -5,30 +5,22 @@
+ #include "fs/tty.h"
+ #include "fs/dyndev.h"
+ #include "fs/devices.h"
+-#include "fs/dmabuf.h"
+-#include "fs/drm.h"
+ 
+-extern struct dev_ops gpu_dev;
+-#include "graphics/guest_gpu.h"
+ 
+ struct dev_ops *block_devs[256] = {
+     // no block devices yet
+ };
+ struct dev_ops *char_devs[256] = {
+     [MEM_MAJOR] = &mem_dev,
+-    [LR_UDMABUF_MAJOR] = &software_udmabuf_dev,
+-    [LR_DRM_MAJOR] = &software_drm_dev,
+-    [LR_GPU_MAJOR] = &gpu_dev,
+     [TTY_CONSOLE_MAJOR] = &tty_dev,
+     [TTY_ALTERNATE_MAJOR] = &tty_dev,
+     [TTY_PSEUDO_MASTER_MAJOR] = &tty_dev,
+     [TTY_PSEUDO_SLAVE_MAJOR] = &tty_dev,
+-    [TTY_BLE_MAJOR] = &tty_dev,
+-    [TTY_MIDI_MAJOR] = &tty_dev,
+     [DYN_DEV_MAJOR] = &dyn_dev_char,
+ };
+ 
+ int dev_open(int major, int minor, int type, struct fd *fd) {
++    if ((unsigned)major >= 256) return _ENXIO;
+     struct dev_ops *dev = (type == DEV_BLOCK ? block_devs : char_devs)[major];
+     if (dev == NULL)
+         return _ENXIO;
+--- a/fs/dmabuf.h
++++ b/fs/dmabuf.h
+@@ -5,7 +5,7 @@
+ #define LR_UDMABUF_MAJOR 10
+ #define LR_UDMABUF_MINOR 254
+ extern struct dev_ops software_udmabuf_dev;
+-bool fd_is_software_dmabuf(const struct fd *fd);
++static inline bool fd_is_software_dmabuf(const struct fd *fd) { return false; }
+ // The memfd range behind a software dmabuf (borrowed reference).
+ bool software_dmabuf_source(const struct fd *fd,struct fd **source,uint64_t *offset,uint64_t *size);
+ // Export a page-aligned range of a shrink-sealed, writable memfd as a new
+--- a/fs/fake.c
++++ b/fs/fake.c
+@@ -1121,9 +1121,7 @@
+     if (err < 0)
+         return err;
+ 
+-    /* Store global reference for bind mount API */
+-    g_fakefs_mount = mount;
+-    memset(g_bind_mounts, 0, sizeof(g_bind_mounts));
++    // Sauger never enables the global host bind-mount API.
+ 
+     return 0;
+ }
+--- a/fs/mount.c
++++ b/fs/mount.c
+@@ -10,7 +10,6 @@
+ static const struct fs_ops *filesystems[MAX_FILESYSTEMS] = {
+     &realfs,
+     &procfs,
+-    &sysfs,
+     &devptsfs,
+     &tmpfs,
+ };
+@@ -74,6 +73,15 @@
+         if (strncmp(path, mount->point, n) == 0 && (path[n] == '/' || path[n] == '\0')) {
+             break;
+         }
++    }
++    // Never cache a per-project mount on a reused Swift executor thread.
++    if (current && current->sg_root && !*mount->point) {
++        mount = current->sg_root;
++        if (!strncmp(path, "/workspace", 10) && (!path[10] || path[10] == '/'))
++            mount = current->sg_workspace;
++        mount->refcount++;
++        unlock(&mounts_lock);
++        return mount;
+     }
+     mount->refcount++;
+ 
+--- a/fs/proc/root.c
++++ b/fs/proc/root.c
+@@ -151,7 +151,7 @@
+         if (point[0] == '\0')
+             point = "/";
+ 
+-        proc_print_escaped(buf, mount->source);
++        proc_print_escaped(buf, mount->fs->name);
+         proc_printf(buf, " ");
+         proc_print_escaped(buf, point);
+         proc_printf(buf, " %s ", mount->fs->name);
+@@ -189,7 +189,7 @@
+         if (mount->flags & MS_NODEV_) proc_printf(buf, ",nodev");
+         if (mount->flags & MS_NOEXEC_) proc_printf(buf, ",noexec");
+         proc_printf(buf, " - %s ", mount->fs->name);
+-        proc_print_escaped(buf, mount->source);
++        proc_print_escaped(buf, mount->fs->name);
+         proc_printf(buf, " %s%s%s\n", mount->flags & MS_READONLY_ ? "ro" : "rw",
+                     strcmp(mount->info, "") != 0 ? "," : "", mount->info);
+     }
+@@ -288,11 +288,9 @@
+     {"cmdline", .show = proc_show_cmdline},
+     {"cpuinfo", .show = proc_show_cpuinfo},
+     {"filesystems", .show = proc_show_filesystems},
+-    {"ish", S_IFDIR, .children = &proc_ish_children},
+     {"loadavg", .show = proc_show_loadavg},
+     {"meminfo", .show = proc_show_meminfo},
+     {"mounts", .show = proc_show_mounts},
+-    {"net", S_IFDIR, .children = &proc_net_children},
+     {"self", S_IFLNK, .readlink = proc_readlink_self},
+     {"stat", .show = proc_show_stat},
+     {"sys", S_IFDIR, .children = &proc_sys_children},
+--- a/fs/proc.c
++++ b/fs/proc.c
+@@ -7,7 +7,7 @@
+ 
+ // procfs and sysfs share this implementation; the mount picks the tree.
+ static struct proc_dir_entry *mount_root(struct mount *mount) {
+-    return mount && mount->fs == &sysfs ? &sys_root : &proc_root;
++    return &proc_root;
+ }
+ 
+ static int proc_lookup(struct proc_dir_entry *root_entry, const char *path, struct proc_entry *entry) {
+--- a/fs/pty.c
++++ b/fs/pty.c
+@@ -144,7 +144,7 @@
+         if (pty_slave.ttys[pty_num] == NULL)
+             break;
+     }
+-    pty_slave.ttys[pty_num] = (void *) 1; // anything non-null to reserve it
++    if (pty_num < MAX_PTYS) pty_slave.ttys[pty_num] = (void *) 1; // anything non-null to reserve it
+     unlock(&ttys_lock);
+     return pty_num;
+ }
+@@ -184,10 +184,11 @@
+ static const struct fd_ops devpts_fdops;
+ 
+ static bool devpts_pty_exists(int pty_num) {
+-    if (pty_num < 0 || pty_num > MAX_PTYS)
++    if (pty_num < 0 || pty_num >= MAX_PTYS)
+         return false;
+     lock(&ttys_lock);
+-    bool exists = pty_slave.ttys[pty_num] != NULL;
++    struct tty *tty = pty_slave.ttys[pty_num];
++    bool exists = tty && tty != (void *)1 && tty->sg_job == current->sg_job;
+     unlock(&ttys_lock);
+     return exists;
+ }
+--- a/fs/sock.c
++++ b/fs/sock.c
+@@ -352,12 +352,10 @@
+ }
+ 
+ int_t sys_socket(dword_t domain, dword_t type, dword_t protocol) {
++    if (current->sg_restricted) return _EACCES;
+     STRACE("socket(%d, %d, %d)", domain, type, protocol);
+-    // Guest device-event IPC is independent of the optional host-route view.
+-    if (domain == AF_NETLINK_ && protocol == NETLINK_KOBJECT_UEVENT_)
+-        return uevent_create(type);
+-    if (domain == AF_NETLINK_ && ish_netlink_stub_enabled())
+-        return netlink_stub_socket(type, protocol);
++    // Netlink and uevent use process-wide registries with no project identity.
++    if (domain == AF_NETLINK_) return _EAFNOSUPPORT;
+     int real_domain = sock_family_to_real(domain);
+     if (real_domain < 0)
+         return _EAFNOSUPPORT;
+@@ -452,7 +450,7 @@
+             lock(&fs->lock);
+             mode &= ~fs->umask;
+             unlock(&fs->lock);
+-            err = mount->fs->mknod(mount, path, S_IFSOCK | mode, 0);
++            err = mount->fs->mknod ? mount->fs->mknod(mount, path, S_IFSOCK | mode, 0) : _EPERM;
+             if (err < 0)
+                 goto out;
+             err = mount->fs->stat(mount, path, &stat);
+@@ -614,6 +612,8 @@
+             break;
+ 
+         case PF_LOCAL: {
++            // Abstract Unix sockets have no filesystem namespace.
++            if (*sockaddr_len <= 2 || !fake_addr->data[0]) return _EACCES;
+             // First pull out the path, being careful to not overflow anything.
+             char path[SOCKADDR_DATA_MAX + 1];
+             size_t path_size = *sockaddr_len - offsetof(struct sockaddr_, data);
+@@ -658,7 +658,10 @@
+ }
+ 
+ static int sockaddr_read(addr_t sockaddr_addr, void *sockaddr, uint_t *sockaddr_len) {
+-    return sockaddr_read_bind(sockaddr_addr, sockaddr, sockaddr_len, NULL);
++    int err = sockaddr_read_bind(sockaddr_addr, sockaddr, sockaddr_len, NULL);
++    extern bool sg_can_connect(const struct sockaddr *);
++    if (!err && !sg_can_connect(sockaddr)) return _EACCES;
++    return err;
+ }
+ 
+ // Linux AF_INET6 datagram sockets accept IPv4 sockaddrs in connect, sendto
+@@ -676,7 +679,11 @@
+     int v6only = 0; socklen_t optlen = sizeof(v6only);
+     if (getsockopt(sock->real_fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &optlen) == 0 && v6only)
+         return v6only_err;
+-    struct sockaddr_in6 mapped = {.sin6_len = sizeof(struct sockaddr_in6), .sin6_family = AF_INET6, .sin6_port = in->sin_port};
++    struct sockaddr_in6 mapped = {
++#ifdef __APPLE__
++                .sin6_len = sizeof(struct sockaddr_in6),
++#endif
++                .sin6_family = AF_INET6, .sin6_port = in->sin_port};
+     mapped.sin6_addr.s6_addr[10] = 0xff;
+     mapped.sin6_addr.s6_addr[11] = 0xff;
+     memcpy(&mapped.sin6_addr.s6_addr[12], &in->sin_addr, 4);
+@@ -734,6 +741,12 @@
+         return err;
+     guest_bind_wildcard_to_loopback(&sockaddr);
+ 
++    // The IDE only publishes guest services to the local browser.
++    struct sockaddr *local = (void *)&sockaddr;
++    if (local->sa_family == AF_INET)
++        ((struct sockaddr_in *)local)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    if (local->sa_family == AF_INET6)
++        ((struct sockaddr_in6 *)local)->sin6_addr = in6addr_loopback;
+     err = bind(sock->real_fd, (void *) &sockaddr, sockaddr_len);
+     if (err < 0) {
+         inode_release_if_exist(sock->socket.unix_name_inode);
+@@ -779,7 +792,11 @@
+         if (user_get(sockaddr_addr, family))
+             return _EFAULT;
+         if (family == 0 /* AF_UNSPEC */) {
+-            struct sockaddr unspec = {.sa_len = sizeof(struct sockaddr), .sa_family = AF_UNSPEC};
++            struct sockaddr unspec = {
++#ifdef __APPLE__
++                .sa_len = sizeof(struct sockaddr),
++#endif
++                .sa_family = AF_UNSPEC};
+             if (connect(sock->real_fd, &unspec, sizeof(unspec)) < 0 &&
+                     errno != EAFNOSUPPORT && errno != EINVAL && errno != ENOTCONN)
+                 return errno_map();
+@@ -848,9 +865,13 @@
+                 return errno_map();
+         }
+     }
++    extern bool sg_can_listen(int);
++    if (!sg_can_listen(sock->real_fd)) return _EACCES;
+     int err = listen(sock->real_fd, backlog);
+     if (err < 0)
+         return errno_map();
++    extern void sg_listener_changed(int, uint64_t);
++    sg_listener_changed(sock->real_fd, current->sg_job);
+     sockrestart_begin_listen(sock);
+     return err;
+ }
+@@ -1041,6 +1062,7 @@
+ }
+ 
+ int_t sys_socketpair(dword_t domain, dword_t type, dword_t protocol, addr_t sockets_addr) {
++    if (current->sg_restricted) return _EACCES;
+     STRACE("socketpair(%d, %d, %d, 0x%x)", domain, type, protocol, sockets_addr);
+     int real_domain = sock_family_to_real(domain);
+     if (real_domain < 0)
+@@ -1439,7 +1461,8 @@
+         if (value_len >= sizeof(on)) memcpy(&on, value, sizeof(on));
+         else if (value_len >= 1) on = value[0];
+         else { ret = _EINVAL; goto out; }
+-        ret = ip_errqueue_set(sock, on != 0);
++        // glibc DNS requires this option. No extra ICMP socket in Sauger.
++        ret = 0;
+         goto out;
+     }
+     // IP_MTU_DISCOVER: Darwin has no per-socket PMTU mode, only the DF bit for
+@@ -2800,6 +2823,8 @@
+     }
+ 
+     ip_errqueue_free(fd);
++    extern void sg_listener_changed(int, uint64_t);
++    sg_listener_changed(fd->real_fd, 0);
+     sockrestart_end_listen(fd);
+     // FIXME next 3 lines should go in a function like release_unix_names
+     inode_release_if_exist(fd->socket.unix_name_inode);
+--- a/fs/tty.c
++++ b/fs/tty.c
+@@ -23,6 +23,8 @@
+     if (tty == NULL)
+         return NULL;
+ 
++    tty->sg_job = current ? current->sg_job : 0;
++    tty->sg_readers = 0;
+     tty->refcount = 0;
+     tty->driver = driver;
+     tty->type = type;
+@@ -183,12 +185,18 @@
+         }
+     } else {
+         struct tty_driver *driver = tty_drivers[major];
+-        assert(driver != NULL);
++        if (!driver || (unsigned) minor >= driver->limit) return _ENXIO;
+         tty = tty_get(driver, major, minor);
+         if (IS_ERR(tty))
+             return PTR_ERR(tty);
+     }
+ 
++    if (current->sg_job != tty->sg_job) {
++        lock(&ttys_lock);
++        tty_release(tty);
++        unlock(&ttys_lock);
++        return _EACCES;
++    }
+     if (tty->driver->ops->open) {
+         int err = tty->driver->ops->open(tty);
+         if (err < 0) {
+@@ -478,6 +486,7 @@
+             goto out;
+     }
+ 
++    bool eof = false;
+     // wait loop(s)
+     if (tty->termios.lflags & ICANON_) {
+         size_t canon_size;
+@@ -488,13 +497,17 @@
+             err = _EAGAIN;
+             if (fd->flags & O_NONBLOCK_)
+                 goto error;
++            tty->sg_readers++;
+             err = wait_for(&tty->produced, &tty->lock, NULL);
++            tty->sg_readers--;
+             if (err < 0)
+                 goto error;
+         }
+         // null byte means eof was typed
+-        if (tty->buf[canon_size-1] == '\0')
++        if (tty->buf[canon_size-1] == '\0') {
+             canon_size--;
++            eof = bufsize >= canon_size;
++        }
+ 
+         if (bufsize > canon_size)
+             bufsize = canon_size;
+@@ -518,7 +531,9 @@
+             if (fd->flags & O_NONBLOCK_)
+                 goto error;
+             // there should be no timeout for the first character read
++            tty->sg_readers++;
+             err = wait_for(&tty->produced, &tty->lock, tty->bufsize == 0 ? NULL : timeout_ptr);
++            tty->sg_readers--;
+             if (err == _ETIMEDOUT)
+                 break;
+             if (err == _EINTR)
+@@ -529,7 +544,8 @@
+     if (bufsize > tty->bufsize)
+         bufsize = tty->bufsize;
+     tty_read_into_buf(tty, buf, bufsize);
+-    if (tty->bufsize > 0 && tty->buf[0] == '\0' && tty->buf_flag[0]) {
++    // Only consume EOF for this record, not an EOF queued after a newline.
++    if (eof && tty->bufsize > 0 && tty->buf[0] == '\0' && tty->buf_flag[0]) {
+         // remove the eof so the next read can succeed
+         char dummy;
+         tty_read_into_buf(tty, &dummy, 1);
+@@ -816,6 +832,12 @@
+             lock(&pids_lock);
+             lock(&tty->lock);
+             pid_t_ sid = current->group->sid;
++            struct task *fg = pid_get_task(*(dword_t *)arg);
++            if (!fg || fg->sg_job != tty->sg_job) {
++                unlock(&pids_lock);
++                err = _ESRCH;
++                break;
++            }
+             unlock(&pids_lock);
+             if (!tty_is_current(tty) || sid != tty->session) {
+                 err = _ENOTTY;
+--- a/fs/tty.h
++++ b/fs/tty.h
+@@ -136,6 +136,8 @@
+ extern struct tty_driver real_tty_driver;
+ 
+ struct tty {
++    uint64_t sg_job;
++    int sg_readers;
+     unsigned refcount;
+     struct tty_driver *driver;
+     bool hung_up;
+--- a/kernel/arch/arm64/calls.c
++++ b/kernel/arch/arm64/calls.c
+@@ -55,8 +55,8 @@
+     [36]  = (syscall_t) sys_symlinkat,
+     [37]  = (syscall_t) sys_linkat,
+     [38]  = (syscall_t) sys_renameat,
+-    [39]  = (syscall_t) sys_umount2,
+-    [40]  = (syscall_t) sys_mount,
++    [39]  = (syscall_t) syscall_silent_stub, // Sauger disables sys_umount2
++    [40]  = (syscall_t) syscall_silent_stub, // Sauger disables sys_mount
+     [41]  = (syscall_t) syscall_stub, // pivot_root
+     [42]  = (syscall_t) syscall_stub, // nfsservctl
+     [43]  = (syscall_t) sys_statfs_arm64,
+@@ -67,7 +67,7 @@
+     [48]  = (syscall_t) sys_faccessat_legacy,
+     [49]  = (syscall_t) sys_chdir,
+     [50]  = (syscall_t) sys_fchdir,
+-    [51]  = (syscall_t) sys_chroot,
++    [51]  = (syscall_t) syscall_silent_stub, // Sauger disables sys_chroot
+     [52]  = (syscall_t) sys_fchmod,
+     [53]  = (syscall_t) sys_fchmodat,
+     [54]  = (syscall_t) sys_fchownat,
+@@ -113,7 +113,7 @@
+     [94]  = (syscall_t) sys_exit_group,
+     [95]  = (syscall_t) sys_waitid,
+     [96]  = (syscall_t) sys_set_tid_address,
+-    [97]  = (syscall_t) sys_unshare,
++    [97]  = (syscall_t) syscall_silent_stub, // Sauger disables sys_unshare
+     [98]  = (syscall_t) sys_futex,
+     [99]  = (syscall_t) sys_set_robust_list,
+     [100] = (syscall_t) sys_get_robust_list,
+@@ -132,8 +132,8 @@
+     [113] = (syscall_t) sys_clock_gettime,
+     [114] = (syscall_t) sys_clock_getres,
+     [115] = (syscall_t) sys_clock_nanosleep,
+-    [116] = (syscall_t) sys_syslog,
+-    [117] = (syscall_t) sys_ptrace,
++    [116] = (syscall_t) syscall_silent_stub, // Sauger disables sys_syslog
++    [117] = (syscall_t) syscall_silent_stub, // Sauger disables sys_ptrace
+     [118] = (syscall_t) sys_sched_setparam,
+     [119] = (syscall_t) sys_sched_setscheduler,
+     [120] = (syscall_t) sys_sched_getscheduler,
+@@ -158,7 +158,7 @@
+     [139] = (syscall_t) sys_rt_sigreturn,
+     [140] = (syscall_t) sys_setpriority,
+     [141] = (syscall_t) sys_getpriority,
+-    [142] = (syscall_t) sys_reboot,
++    [142] = (syscall_t) syscall_silent_stub, // Sauger disables sys_reboot
+     [143] = (syscall_t) sys_setregid,
+     [144] = (syscall_t) sys_setgid,
+     [145] = (syscall_t) sys_setreuid,
+@@ -177,7 +177,7 @@
+     [158] = (syscall_t) sys_getgroups,
+     [159] = (syscall_t) sys_setgroups,
+     [160] = (syscall_t) sys_uname,
+-    [161] = (syscall_t) sys_sethostname,
++    [161] = (syscall_t) syscall_silent_stub, // Sauger disables sys_sethostname
+     [162] = (syscall_t) syscall_stub, // setdomainname
+     [163] = (syscall_t) sys_getrlimit64,
+     [164] = (syscall_t) sys_setrlimit64,
+@@ -196,24 +196,24 @@
+     [177] = (syscall_t) sys_getegid32,
+     [178] = (syscall_t) sys_gettid,
+     [179] = (syscall_t) sys_sysinfo,
+-    [180] = (syscall_t) sys_mq_open,
+-    [181] = (syscall_t) sys_mq_unlink,
+-    [182] = (syscall_t) sys_mq_timedsend,
+-    [183] = (syscall_t) sys_mq_timedreceive,
+-    [184] = (syscall_t) sys_mq_notify,
+-    [185] = (syscall_t) sys_mq_getsetattr,
+-    [186] = (syscall_t) sys_msgget,
+-    [187] = (syscall_t) sys_msgctl,
+-    [188] = (syscall_t) sys_msgrcv,
+-    [189] = (syscall_t) sys_msgsnd,
+-    [190] = (syscall_t) sys_semget,
+-    [191] = (syscall_t) sys_semctl,
+-    [192] = (syscall_t) sys_semtimedop,
+-    [193] = (syscall_t) sys_semop,
+-    [194] = (syscall_t) sys_shmget,
+-    [195] = (syscall_t) sys_shmctl,
+-    [196] = (syscall_t) sys_shmat,
+-    [197] = (syscall_t) sys_shmdt,
++    [180] = (syscall_t) syscall_silent_stub, // Sauger disables sys_mq_open
++    [181] = (syscall_t) syscall_silent_stub, // Sauger disables sys_mq_unlink
++    [182] = (syscall_t) syscall_silent_stub, // Sauger disables sys_mq_timedsend
++    [183] = (syscall_t) syscall_silent_stub, // Sauger disables sys_mq_timedreceive
++    [184] = (syscall_t) syscall_silent_stub, // Sauger disables sys_mq_notify
++    [185] = (syscall_t) syscall_silent_stub, // Sauger disables sys_mq_getsetattr
++    [186] = (syscall_t) syscall_silent_stub, // Sauger disables sys_msgget
++    [187] = (syscall_t) syscall_silent_stub, // Sauger disables sys_msgctl
++    [188] = (syscall_t) syscall_silent_stub, // Sauger disables sys_msgrcv
++    [189] = (syscall_t) syscall_silent_stub, // Sauger disables sys_msgsnd
++    [190] = (syscall_t) syscall_silent_stub, // Sauger disables sys_semget
++    [191] = (syscall_t) syscall_silent_stub, // Sauger disables sys_semctl
++    [192] = (syscall_t) syscall_silent_stub, // Sauger disables sys_semtimedop
++    [193] = (syscall_t) syscall_silent_stub, // Sauger disables sys_semop
++    [194] = (syscall_t) syscall_silent_stub, // Sauger disables sys_shmget
++    [195] = (syscall_t) syscall_silent_stub, // Sauger disables sys_shmctl
++    [196] = (syscall_t) syscall_silent_stub, // Sauger disables sys_shmat
++    [197] = (syscall_t) syscall_silent_stub, // Sauger disables sys_shmdt
+     // Socket syscalls (no multiplexer on arm64)
+     [198] = (syscall_t) sys_socket,
+     [199] = (syscall_t) sys_socketpair,
+@@ -271,8 +271,8 @@
+     [267] = (syscall_t) sys_syncfs,
+     [268] = (syscall_t) syscall_stub, // setns
+     [269] = (syscall_t) sys_sendmmsg,
+-    [270] = (syscall_t) sys_process_vm_readv,
+-    [271] = (syscall_t) sys_process_vm_writev,
++    [270] = (syscall_t) syscall_silent_stub, // Sauger disables sys_process_vm_readv
++    [271] = (syscall_t) syscall_silent_stub, // Sauger disables sys_process_vm_writev
+     [272] = (syscall_t) syscall_stub, // kcmp
+     [273] = (syscall_t) syscall_stub, // finit_module
+     [274] = (syscall_t) syscall_stub, // sched_setattr
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -65,7 +65,7 @@
+     struct task *ns_init = ns ? pidns_init_task(ns) : NULL;
+     if (ns_init && ns_init->group != task->group && !ns_init->exiting)
+         return ns_init;
+-    return pid_get_task(1);
++    return pid_get_task_zombie(1);
+ }
+ 
+ noreturn void do_exit(int status) {
+@@ -214,7 +214,7 @@
+         if (parent == NULL && leader->pid != 1) {
+             // Non-init process with no parent - try to find one
+             // This can happen during reparenting or if parent exited first
+-            parent = pid_get_task(1); // Reparent to init
++            parent = pid_get_task_zombie(1); // Reparent to init
+             if (parent != NULL)
+                 leader->parent = parent;
+         }
+--- a/kernel/init.c
++++ b/kernel/init.c
+@@ -207,7 +207,7 @@
+ 
+ int create_stdio(const char *file, int major, int minor) {
+     struct fd *fd = generic_open(file, O_RDWR_, 0);
+-    if (!IS_ERR(fd) && !S_ISCHR(fd->stat.mode)) {
++    if (!IS_ERR(fd) && !S_ISCHR(fd->type)) {
+         // opened a regular file instead of a char device (e.g. realfs
+         // can't create device nodes), so close it and use fallback
+         fd_close(fd);
+--- a/kernel/native_offload.c
++++ b/kernel/native_offload.c
+@@ -56,7 +56,7 @@
+ }
+ 
+ // The Linux adapter compiles the real portable path only in test fixtures.
+-#if !defined(__APPLE__) && !defined(ISH_NATIVE_OFFLOAD_TEST_HANDLERS)
++#if 1 // Sauger: always use the no-offload stubs.
+ int native_offload_add_handler(const char *name, native_handler_func handler) {
+     (void)name; (void)handler; return -1;
+ }
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -223,7 +223,8 @@
+     }
+     struct tgroup *tgroup;
+     list_for_each_entry(&pid->pgroup, tgroup, pgroup) {
+-        send_signal(process_signal_target(tgroup->leader, sig), sig, info);
++        if (!current || !current->sg_job || tgroup->leader->sg_job == current->sg_job)
++            send_signal(process_signal_target(tgroup->leader, sig), sig, info);
+     }
+     unlock(&pids_lock);
+     return 0;
+@@ -1365,6 +1366,7 @@
+ }
+ 
+ static int kill_task(struct task *task, dword_t sig, int code) {
++    if (task->sg_job != current->sg_job || task->pid == 1) return _EPERM;
+     if (!superuser() &&
+             current->uid != task->uid &&
+             current->uid != task->suid &&
+--- a/kernel/task.c
++++ b/kernel/task.c
+@@ -1,5 +1,6 @@
+ #define _GNU_SOURCE
+ #include <pthread.h>
++#include <signal.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <time.h>
+@@ -44,6 +45,8 @@
+ 
+ struct task *pid_get_task(dword_t id) {
+     struct task *task = pid_get_task_zombie(id);
++    if (task && current && current->sg_job && task->sg_job != current->sg_job)
++        return NULL;
+     if (task != NULL && task->zombie)
+         return NULL;
+     return task;
+@@ -197,6 +200,7 @@
+         task->cap_effective = task->cap_permitted = CAP_FULL_SET_;
+         task->cap_bounding = CAP_FULL_SET_;
+     }
++    task->sg_started = false;
+     task->pid = pid->id;
+     task->capture_shm = NULL; // explicitly retained by clone(CLONE_THREAD) only
+     task->start_ticks = get_uptime().uptime_ticks * 100;
+@@ -414,6 +418,13 @@
+ 
+ static void *task_thread(void *vtask) {
+     current = vtask;
++    sigset_t wake;
++    sigemptyset(&wake);
++    sigaddset(&wake, SIGUSR1);
++    pthread_sigmask(SIG_UNBLOCK, &wake, NULL);
++    lock(&pids_lock);
++    current->sg_started = true;
++    unlock(&pids_lock);
+     update_thread_name();
+     task_run_current();
+     die("task_thread returned"); // above function call should never return
+--- a/kernel/task.h
++++ b/kernel/task.h
+@@ -20,6 +20,10 @@
+     struct mem *mem; // pointer to mm.mem, for convenience
+     pthread_t thread;
+     uint64_t threadid;
++    // Per-job capabilities inherited by guest children.
++    struct mount *sg_root, *sg_workspace;
++    uint64_t sg_job;
++    bool sg_started, sg_restricted;
+     uint64_t start_ticks; // USER_HZ=100 since host uptime origin; preserved by exec
+     // Numeric-only, bounded diagnostics. Written by this host thread and read
+     // with relaxed atomics by the explicit /proc/ish/tasks snapshot.

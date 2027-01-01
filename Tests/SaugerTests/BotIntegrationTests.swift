@@ -30,6 +30,33 @@ private actor BotScript: Transport {
 }
 
 final class BotIntegrationTests: XCTestCase {
+    func testRestrictedWorkerCannotUseHostGrantBeforeFeaturesAreAttached() async throws {
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at:base) }
+        let root = base.appendingPathComponent("demo")
+        try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
+        let store = BotStore(directory:base)
+        let bot = BotIdentity(name:"Restricted")
+        try store.upsert(bot)
+        try BotGates.save(.init(mode:.review),botID:bot.id,store:store)
+        let agent = Agent(connection:try Connection("https://example.invalid",model:"demo",key:"mock"),relay:BotScript())
+        let runtime = try BotRuntime(bot:bot,agent:agent,root:root,store:store,documentsDirectory:base)
+        var reviews = 0
+        let captured = LocalTools(workspace:try Workspace(root),shell:Shell(root:root),review:{ item in
+            XCTAssertFalse(item.needsText)
+            reviews += 1
+            return "拒绝"
+        },emit:{_ in},fullAccess:{ true })
+        let request = AgentPool.Request(id:"restricted",taskName:"writer",message:"write-source",
+                                        model:nil,history:[],writable:true)
+        do {
+            _ = try await runtime.worker(request,parent:captured)
+            XCTFail("The captured parent bypassed the Bot's review policy")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("未批准合并")) }
+        XCTAssertEqual(reviews,1)
+        XCTAssertThrowsError(try captured.workspace.read("answer.txt"))
+    }
+
     func testFromPlanToMergedFileAndFollowUp() async throws {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at:base) }
@@ -41,7 +68,9 @@ final class BotIntegrationTests: XCTestCase {
         let config = try Connection("https://example.invalid",model:"demo",key:"mock")
         let agent = Agent(connection:config,relay:BotScript())
         let runtime = try BotRuntime(bot:bot,agent:agent,root:root,store:store,documentsDirectory:base)
-        var parent = LocalTools(workspace:try Workspace(root),shell:Shell(root:root),review:{_ in "yes"},emit:{_ in})
+        var parent = LocalTools(workspace:try Workspace(root),shell:Shell(root:root),review:{_ in
+            XCTFail("Unexpected consent for an authorized Bot run or follow-up"); return nil
+        },emit:{_ in},fullAccess:{ true })
         parent.features = try TurnTools(agent:agent,tools:parent,autonomous:true,botRuntime:runtime,memoryDirectory:base) {
             XCTFail("credential read"); return ""
         }

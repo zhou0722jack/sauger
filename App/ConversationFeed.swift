@@ -9,12 +9,40 @@ struct ConversationFeed: View {
     }
 }
 
+private struct StreamingHeight: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) { value += nextValue() }
+}
+
+private struct StreamingText: View {
+    let presentation: ChatPresentation
+    var thinking = false
+
+    var body: some View {
+        let text = thinking ? presentation.summary : presentation.reply
+        if !text.isEmpty {
+            ChatMarkdownView(source: text)
+                .background {
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: StreamingHeight.self, value: proxy.size.height)
+                    }
+                }
+        } else if thinking {
+            Text("等待公开摘要…").foregroundStyle(muted)
+        }
+    }
+}
+
 private struct ConversationFeedContent: View {
     @EnvironmentObject private var app: Session
     @ObservedObject var history: ChatHistoryController
     private var entries: [Entry] { app.workerChat == nil ? app.entries : app.workerEntries }
     private var preview: Entry? { app.workerChat == nil ? app.activityPreview : nil }
-    private var live: String { app.workerChat == nil ? app.live : "" }
+    private struct Revision: Equatable {
+        let count: Int
+        let last: UUID?
+        let preview: UUID?
+    }
     private var busy: Bool { app.workerChat?.isRunning ?? app.busy }
     @State private var blocks = [TimelineBlock]()
     @State private var pending = [PatchSummary]()
@@ -33,14 +61,14 @@ private struct ConversationFeedContent: View {
                     }
                     ForEach(blocks) { block in
                         if block.commands {
-                            ActivityGroup(block:block,previewID:preview?.id,
+                            ActivityGroup(block:block,previewID:preview?.id,presentation:app.chatPresentation,
                                           thinkingSince:app.workerChat == nil ? app.thinkingSince : nil,inspect:{ detail = $0 })
                         } else {
                             message(block)
                         }
                     }
-                    if !live.isEmpty {
-                        ChatMarkdownView(source:live)
+                    if app.workerChat == nil {
+                        StreamingText(presentation: app.chatPresentation)
                     }
                     if app.workerChat == nil && (app.compacting || app.compactionFeedback.phase == .running) {
                         let runningFeedback = app.compactionFeedback.phase == .running
@@ -66,17 +94,21 @@ private struct ConversationFeedContent: View {
                 .padding(.horizontal,15).padding(.top,7).padding(.bottom,1)
             }
             .scrollDismissesKeyboard(.interactively)
-            .onChange(of:entries.last?.id,initial:true) { old,_ in
-                let scroll = (following || old == nil || entries.last?.title == "你") && history.jumpTarget == nil
-                app.syncChatHistoryContext()
-                refreshReplies()
+            .onChange(of:Revision(count: entries.count, last: entries.last?.id, preview: preview?.id),initial:true) { old,new in
+                let changed = old.last != new.last || old.count != new.count
+                let scroll = (following || old.last == nil || (changed && entries.last?.title == "你")) && history.jumpTarget == nil
+                if changed || old == new {
+                    app.syncChatHistoryContext()
+                    if !busy || old == new || entries.last?.title == "你" { refreshReplies() }
+                    pending = TimelineBlock.pendingFiles(entries)
+                }
                 refreshBlocks()
-                pending = TimelineBlock.pendingFiles(entries)
-                if scroll { Task { @MainActor in reader.scrollTo("bottom",anchor:.bottom) } }
-            }
-            .onChange(of:entries.count) { _,_ in
-                app.syncChatHistoryContext()
-                refreshBlocks()
+                if scroll {
+                    Task { @MainActor in
+                        guard history.jumpTarget == nil else { return }
+                        reader.scrollTo("bottom",anchor:.bottom)
+                    }
+                }
             }
             .onChange(of:history.jumpTarget?.nonce) { _,_ in
                 guard let target = history.jumpTarget else { return }
@@ -95,17 +127,19 @@ private struct ConversationFeedContent: View {
                     }
                 }
             }
-            .onChange(of:preview?.id) { _,_ in refreshBlocks() }
-            .onChange(of:preview?.text) { _,_ in
-                refreshBlocks()
-                if following { reader.scrollTo("bottom",anchor:.bottom) }
-            }
-            .onChange(of:live) { _,_ in
-                if following { reader.scrollTo("bottom",anchor:.bottom) }
+            .onPreferenceChange(StreamingHeight.self) { height in
+                if height > 0 && following && history.jumpTarget == nil {
+                    reader.scrollTo("bottom",anchor:.bottom)
+                }
             }
             .overlay(alignment:.bottom) {
                 if !following && !blocks.isEmpty {
-                    Button { withAnimation { reader.scrollTo("bottom",anchor:.bottom) } } label: {
+                    Button {
+                        jumpSettleTask?.cancel()
+                        history.resumeFollowing()
+                        following = true
+                        withAnimation { reader.scrollTo("bottom",anchor:.bottom) }
+                    } label: {
                         Image(systemName:"arrow.down")
                             .frame(width:34,height:34)
                             .background(.white,in:Circle())
@@ -368,6 +402,7 @@ private struct MessageActions: View {
 private struct ActivityGroup: View {
     let block: TimelineBlock
     let previewID: UUID?
+    let presentation: ChatPresentation
     let thinkingSince: Date?
     let inspect: (Entry) -> Void
     @State private var expanded = false
@@ -380,14 +415,10 @@ private struct ActivityGroup: View {
                 withAnimation(.easeInOut(duration:0.14)) { expanded = !open }
             } label: {
                 HStack(spacing:8) {
-                    Image(systemName:failed > 0 ? "exclamationmark.circle" : block.toolCount == 0 && block.first.kind == .thinking ? "brain" : "terminal")
+                    Image(systemName:failed > 0 ? "exclamationmark.circle" : "terminal")
                         .foregroundStyle(failed > 0 ? .red : muted)
                     if block.entries.last?.id == previewID { ProgressView().controlSize(.mini) }
-                    ViewThatFits(in:.horizontal) {
-                        Text(summary).fixedSize()
-                        Text(compactSummary).fixedSize(horizontal:false,vertical:true)
-                    }.foregroundStyle(muted)
-                    if failed > 0 { Text("·  失败 \(failed) 个").foregroundStyle(.red).fixedSize() }
+                    Text(verbatim:block.commandSummary).foregroundStyle(muted)
                     Spacer()
                     Image(systemName:open ? "chevron.down" : "chevron.right").font(.system(size:10)).foregroundStyle(muted)
                 }.frame(maxWidth:.infinity,minHeight:44,alignment:.leading).contentShape(Rectangle())
@@ -403,8 +434,11 @@ private struct ActivityGroup: View {
                                         Text(thinkingSince,style:.timer).monospacedDigit()
                                     }
                                 }.foregroundStyle(muted)
-                                if item.text.isEmpty {
-                                    Text(item.id == previewID ? "等待公开摘要…" : "服务未提供公开思考摘要。").foregroundStyle(muted).padding(.leading,20)
+                                if item.id == previewID {
+                                    StreamingText(presentation: presentation, thinking: true)
+                                        .font(.system(size:13.5)).foregroundStyle(.primary).padding(.leading,20)
+                                } else if item.text.isEmpty {
+                                    Text("服务未提供公开思考摘要。").foregroundStyle(muted).padding(.leading,20)
                                 } else {
                                     ChatMarkdownView(source:item.text)
                                         .font(.system(size:13.5)).foregroundStyle(.primary).padding(.leading,20)
@@ -454,65 +488,6 @@ private struct ActivityGroup: View {
         return labels.joined(separator:" · ")
     }
 
-    private var summary: String {
-        if let active = block.entries.last(where: { $0.id == previewID }) {
-            if let skill = active.skillActivity {
-                return block.toolCount <= 1 ? skill.label : "\(skill.label) · 工具 \(block.toolCount) 次"
-            }
-            if active.isCommand {
-                let cmd = String(active.commandLabel.prefix(48))
-                return block.toolCount <= 1 ? "执行命令 · \(cmd)" : "执行命令 · \(cmd) · 工具 \(block.toolCount) 次"
-            }
-        }
-        if block.entries.count == 1, let skill = block.first.skillActivity {
-            return skill.label
-        }
-        var labels = [String]()
-        if block.toolCount > 0 { labels.append("调用 \(block.toolCount) 次工具") }
-        if block.commandCount > 0 { labels.append("命令 \(block.commandCount) 条") }
-        if block.fileCount > 0 { labels.append("编辑 \(block.fileCount) 个文件") }
-        let readSkillNames = namedSkillsRead
-        if !readSkillNames.isEmpty {
-            labels.append("技能：\(readSkillNames.joined(separator: "、"))")
-        }
-        let thinking = block.entries.filter { $0.kind == .thinking }
-        if !thinking.isEmpty {
-            if block.entries.count == 1 { return reasoningTitle(block.first) }
-            labels.append(thinkingSince != nil && thinking.contains { $0.id == previewID } ? "思考中" : "思考")
-        }
-        return labels.isEmpty ? "活动 \(block.entries.count) 项" : labels.joined(separator:" · ")
-    }
-
-    private var namedSkillsRead: [String] {
-        let skillTools: Set<String> = [DynamicToolsets.toolName, OrchestrationGuide.toolName, "read_skill", "list_skills", "read_agents"]
-        var names = [String]()
-        for item in block.entries where skillTools.contains(item.title) {
-            if let detail = item.skillActivity?.detail, !detail.isEmpty, !names.contains(detail) {
-                names.append(detail)
-                if names.count >= 2 { break }
-            }
-        }
-        return names
-    }
-
-    private var compactSummary: String {
-        if let active = block.entries.last(where: { $0.id == previewID }),
-           let skill = active.skillActivity {
-            return skill.label
-        }
-        if block.entries.count == 1, let skill = block.first.skillActivity {
-            return skill.label
-        }
-        guard block.toolCount > 0 else { return summary }
-        var labels = ["工具 \(block.toolCount) 次"]
-        if block.fileCount > 0 { labels.append("文件 \(block.fileCount) 个") }
-        let readSkillNames = namedSkillsRead
-        if !readSkillNames.isEmpty {
-            labels.append("技能：\(readSkillNames.joined(separator: "、"))")
-        }
-        if block.entries.contains(where:{ $0.kind == .thinking }) { labels.append("思考") }
-        return labels.joined(separator:" · ")
-    }
 }
 
 private struct ToolOutput: View {

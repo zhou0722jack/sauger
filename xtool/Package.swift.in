@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "Sauger",
-    platforms: [.iOS(.v17)],
+    platforms: [.iOS(@IOS_MIN@)],
     products: [
         .library(name: "Sauger", targets: ["Sauger"])
     ],
@@ -19,7 +19,7 @@ let package = Package(
             path: "XtoolSources/DeviceShell",
             cSettings: [
                 @LITE_C@
-                @ISH_C@
+                @LINUX_C@
                 @LIVEPROCESS_C@
                 .define("SAUGER_NATIVE_GIT", to: "1"),
                 .headerSearchPath("../../.vendor/libgit2.xcframework/ios-arm64_arm64e/libgit2.framework/Headers")
@@ -32,9 +32,10 @@ let package = Package(
             swiftSettings: [
                 .unsafeFlags(["-file-prefix-map", "@STAGE@=/Sauger"]),
                 @LITE_SWIFT@
-                @ISH_SWIFT@
+                @LINUX_SWIFT@
                 @NYXIAN_SWIFT@
                 @LIVEPROCESS_SWIFT@
+                @SKYPHONE_SWIFT@
                 .define("SAUGER_NATIVE_GIT"),
                 .define("SAUGER_WASI")
             ],
@@ -42,13 +43,19 @@ let package = Package(
                 .unsafeFlags(["-Xlinker", "-S"]),
                 @NYXIAN_LINK@
                 @LIVEPROCESS_LINK@
-                @ISH_LINK@
+                @SKYPHONE_LINK@
+                @LINUX_LINK@
                 .unsafeFlags(["-Xlinker", "@ENGINE@"]),
                 .linkedLibrary("sqlite3"),
                 .linkedLibrary("z"),
                 .linkedLibrary("iconv"),
                 .linkedLibrary("resolv"),
                 .linkedFramework("CoreFoundation"),
+                .linkedFramework("AppIntents"),
+                .linkedFramework("Metal"),
+                .linkedFramework("MetalKit"),
+                .linkedFramework("AVFAudio"),
+                .linkedFramework("Speech"),
                 .linkedFramework("Security"),
                 .linkedFramework("SystemConfiguration")
             ]

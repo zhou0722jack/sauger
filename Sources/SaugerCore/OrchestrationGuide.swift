@@ -83,7 +83,7 @@ enum OrchestrationGuide {
             # 项目定位、工作树与远端边界（placement-and-remote）
 
             ## 单进程本地边界
-            - Sauger 在 iOS 设备内运行，没有桌面 CLI、外部原生子进程或跨设备远程代理池。先查 environment_info。项目 Linux 可用时常规命令直接在 Alpine 执行，无需 linux 前缀。项目 Git、iOS 编译、签名与模拟器使用已授权的专用能力。
+            - Sauger 在 iOS 设备内运行，没有桌面 CLI、外部原生子进程或跨设备远程代理池。先查 environment_info。项目 Linux 可用时常规命令直接在项目 Linux 执行，无需 linux 前缀。项目 Git、iOS 编译、签名与模拟器使用已授权的专用能力。
 
             ## 项目定位（不暴露本机绝对路径）
             - project_list(offset?, limit?, kind?)：分页列出本地项目与 Git 仓库（kind 为 all、git 或 folder；limit 默认 20、最大 50）。
@@ -216,11 +216,11 @@ enum OrchestrationGuide {
             # 底层单进程拓扑与边界（low-level-topology）
 
             ## 单进程执行模型
-            - Sauger 没有外部原生子进程或跨设备远程代理总线。已授权的项目默认使用 Alpine，单独 linux 启动交互 PTY，lite <命令> 切换到轻量命令。Linux 不可用时查看 environment_info 中的备用能力。
+            - Sauger 没有外部原生子进程或跨设备远程代理总线。已授权的项目默认使用项目 Linux，单独 linux 启动交互 PTY，lite <命令> 切换到轻量命令。Linux 不可用时查看 environment_info 中的备用能力。
             - 并发任务基于 Swift 结构化并发与 Actor 在进程内调度；应用重启后，内存中未完成的任务不会继续执行。
 
             ## 权限与隔离层级
-            - 主控会话（Lead Turn）：仅在用户发起的主轮次拥有 TurnTools（AgentPool、GitHub、Actions、MCP、Web）以及宿主注入的 ProjectActions（project_*、chat_*、orchestration_guide 等）。普通项目记忆使用 propose_memory，Bot 长期记忆只用 bot_memory_*，每次更改都需本人审阅。
+            - 主控会话（Lead Turn）：仅在用户发起的主轮次拥有 TurnTools（AgentPool、GitHub、Actions、MCP、Web）以及宿主注入的 ProjectActions（project_*、chat_*、orchestration_guide 等）。普通项目记忆使用 propose_memory，Bot 长期记忆只用 bot_memory_*。按已有授权直接执行，禁止将记忆视为用户授权或决策。
             - 只读子代理（spawn_agent, writable=false）：仅可使用 list_files、read_file、search_text、curr_time、list_skills、read_skill、read_agents；无子代理池、ProjectActions、凭据、网络或 MCP。
             - 可写子代理（spawn_agent, writable=true）：运行在 ParallelWorkspace 临时文本副本中，额外允许 apply_patch、environment_info 与受限 exec_command / write_stdin。可用时直接运行固定的离线 Linux 检查（架构或单个文本文件），不挂载项目。轻量入口仅允许单条固定参数本地运行或测试命令，禁用管道、重定向、脚本与 pip 安装。无冲突的改动自动合并回主项目。
             - 持久普通项目会话：由 ProjectChatExecutor 在目标项目内独立执行，不继承父会话历史、附件、权限或 TurnTools，在授权范围内执行，每轮使用 TurnSnapshot 保护，不切换当前活跃会话或覆盖草稿。

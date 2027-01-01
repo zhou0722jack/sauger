@@ -39,7 +39,7 @@ final class LinuxTerminalTests: XCTestCase {
         }
     }
 
-    #if SAUGER_ISH
+    #if SAUGER_ARM64
     func testModelToolsUseSameBackendAndConfineContainerToMain() async throws {
         for dir in ["git/objects", "main"] {
             try fm.createDirectory(at: root.appendingPathComponent(dir), withIntermediateDirectories: true)
@@ -78,8 +78,8 @@ final class LinuxTerminalTests: XCTestCase {
         XCTAssertFalse(tools.linuxEnabled)
         XCTAssertTrue(tools.restrictedLinux)
         let result = try await tools.run("exec_command", ["cmd": "linux uname -m"]) as? String
-        XCTAssertEqual(result, "exit_code=0\ni686\n")
-        do { _ = try await tools.run("exec_command", ["cmd": "linux apk add git"]); XCTFail() } catch {}
+        XCTAssertEqual(result, "exit_code=0\naarch64\n")
+        do { _ = try await tools.run("exec_command", ["cmd": "linux apt-get install git"]); XCTFail() } catch {}
         tools.readOnly = true
         XCTAssertFalse(tools.restrictedLinux)
         do { _ = try await tools.run("exec_command", ["cmd": "linux uname -m"]); XCTFail() } catch {}
@@ -110,13 +110,15 @@ final class LinuxTerminalTests: XCTestCase {
         try fm.linkItem(at: work.appendingPathComponent(".env"), to: work.appendingPathComponent("alias"))
         let a = Shell(root: work), b = Shell(root: other), user = Shell(root: work, userTerminal: true)
         let first = try await a.start("""
-            linux set -e; uname -m; tty; cat /etc/alpine-release; pwd; cat visible
+            linux set -e; uname -m; tty; cat /etc/debian_version; pwd; cat visible
             for f in .env key.pem .git .netrc outside alias; do if test -e "$f"; then exit 2; fi; done
             echo edited > result; echo persists > /root/dependency; mkdir nested; echo nested > nested/file
             """, cwd: work, wait: 1000)
         let output = try await drain(first, a)
-        XCTAssertTrue(output.contains("i686\n/dev/pts/"), output)
-        XCTAssertTrue(output.contains("3.22.8\n/workspace\nvisible"), output)
+        let arch = "aarch64"
+        let release = "13.8"
+        XCTAssertTrue(output.contains("\(arch)\n/dev/pts/"), output)
+        XCTAssertTrue(output.contains("\(release)\n/workspace\nvisible"), output)
         XCTAssertEqual(try String(contentsOf: work.appendingPathComponent("result"), encoding: .utf8), "edited\n")
         try "native".write(to: work.appendingPathComponent("nested/file"), atomically: true, encoding: .utf8)
         let back = try await user.start("linux cat /root/dependency; cat file", cwd: work.appendingPathComponent("nested"))
@@ -215,7 +217,15 @@ final class LinuxTerminalTests: XCTestCase {
             XCTAssertEqual(check.exitCode, 0, check.text)
             XCTAssertNil(check.sessionID)
             let version = try await shell.start("linux uname -m", cwd: path, allowLinux: false, restrictedLinux: true)
-            XCTAssertEqual(version.output, "i686\n")
+            XCTAssertEqual(version.output, "aarch64\n")
+            let sum = try await shell.start("linux sha256sum sample", cwd: path, allowLinux: false, restrictedLinux: true)
+            XCTAssertEqual(sum.output, "4726de74e6ad02ddb5decee701960c06c6fd91a871f95238350941eed7dbb22a  /workspace/input\n")
+            let exists = try await shell.start("linux test -s sample", cwd: path, allowLinux: false, restrictedLinux: true)
+            XCTAssertEqual(exists.exitCode, 0)
+            try "if then\n".write(to: source, atomically: true, encoding: .utf8)
+            let invalid = try await shell.start("linux check sample", cwd: path, allowLinux: false, restrictedLinux: true)
+            XCTAssertEqual(invalid.exitCode, 2, invalid.output)
+            XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "if then\n")
             try fm.linkItem(at: source, to: path.appendingPathComponent("hard"))
             for cmd in ["linux", "linux id", "linux cat sample", "linux check ../sample", "linux test -s link",
                         "linux wc -l hard", "linux check .env", "linux check sample; id", "linux check sample | cat",
@@ -239,10 +249,11 @@ final class LinuxTerminalTests: XCTestCase {
     func testLoopbackServerAndStop() async throws {
         let shell = Shell(root: root)
         try "guest-http".write(to: root.appendingPathComponent("index.html"), atomically: true, encoding: .utf8)
-        // Alpine minirootfs includes BusyBox nc, but not busybox-extras/httpd.
-        let server = try await shell.start(#"""
-            linux { printf 'HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n'; cat index.html; sleep 10; } | busybox nc -l -s 127.0.0.1 -p 0
-            """#, cwd: root, wait: 200)
+        // A standalone AArch64 test binary keeps this test offline on Debian slim.
+        let resources = try XCTUnwrap(ProcessInfo.processInfo.environment["SAUGER_ARM64_TEST_ROOT"])
+        try fm.copyItem(at: URL(fileURLWithPath: resources).appendingPathComponent("arm64-probe"),
+                        to: root.appendingPathComponent("probe"))
+        let server = try await shell.start("linux exec ./probe http", cwd: root, wait: 200)
         let id = try XCTUnwrap(server.sessionID, server.text)
         var urls = await Shell.linuxServiceURLs(root: root)
         for _ in 0..<20 where urls.isEmpty {

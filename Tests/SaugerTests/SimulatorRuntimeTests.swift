@@ -483,10 +483,12 @@ final class SimulatorRuntimeTests: XCTestCase {
         XCTAssertEqual(narrowMetrics.eachSplitPaneWidth, 390, accuracy: 0.001)
 
         // Repeated click focuses existing simulator without resetting.
-        XCTAssertEqual(
-            SplitPaneTransition.decideOpenSimulator(target: projectA, brokenBindingReason: nil, currentRightPane: simIdleA),
-            .focusExisting(dismissRightPanels: true, hideBrowser: true)
-        )
+        for pane in [simIdleA, simBuildingA] {
+            XCTAssertEqual(
+                SplitPaneTransition.decideOpenSimulator(target: projectA, brokenBindingReason: nil, currentRightPane: pane),
+                .focusExisting(dismissRightPanels: true, hideBrowser: true)
+            )
+        }
 
         // Running terminal / busy split chat blocks opening simulator; idle ones are replaced cleanly.
         let runningTerm = SplitRightPaneState.terminal(rootPath: "/p/A", fingerprint: "fpA", mode: .project, scopeTitle: "A", running: true)

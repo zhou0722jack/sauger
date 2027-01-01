@@ -415,13 +415,16 @@ struct Agent {
                     }
                 } catch is CancellationError { throw CancellationError() }
                 catch { failed = true; result = "error: " + error.localizedDescription }
-                try Task.checkCancellation()
+                // Once a tool has returned, the foreground outbox must receive
+                // its result even if Stop races the hop back to MainActor.
+                if control == nil { try Task.checkCancellation() }
                 tools.emit(.tool(name,display ?? result as? String ?? "已读取图片",failed:failed))
                 input.append(["type":custom ? "custom_tool_call_output" : "function_call_output",
                               "call_id":id,"output":result])
                 if let control {
                     let complete = input + ChatTurnControl.placeholders(calls[(offset + 1)...])
                     try await control.checkpoint(marker?.returned(result,failed:failed,shellOutput:display),complete)
+                    try Task.checkCancellation()
                 }
             }
             if !tools.readOnly && control == nil { tools.emit(.checkpoint(input)) }

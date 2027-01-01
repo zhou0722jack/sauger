@@ -26,9 +26,9 @@ enum Tools {
                               "required":args.keys.filter { !optional.contains($0) }.sorted()] as Object]
     }
 
-    static let linuxGuide = "Default: Alpine Linux (ash -c). Run commands directly, e.g. uname -m, without a linux prefix. linux alone opens an interactive PTY. /workspace mounts the authorized worktree with live writes. Packages installed with apk add persist. Use loopback for development services and stop them after testing. Never access credentials. Use lite <command> for the lightweight shell (lite help). Project git, run, swift, objc and test-python use host tools. Use native_build and app_runtime when available for iOS builds, signing and simulation."
+    static let linuxGuide = "Default: Debian Linux ARM64 (dash -c). Use apt-get update and apt-get install. Run commands directly, e.g. uname -m, without a linux prefix. linux alone opens an interactive PTY. /workspace mounts the authorized worktree with live writes. Packages persist per worktree and distribution. Use loopback for development services and stop them after testing. Never access credentials. Use lite <command> for the lightweight shell (lite help). Project git, run, swift, objc and test-python use host tools. Use native_build and app_runtime when available for iOS builds, signing and simulation."
 
-    static let restrictedLinuxGuide = "Restricted Linux checks run directly: uname -m, check FILE (ash -n), wc -l FILE, test -s FILE, sha256sum FILE. The old linux check FILE form also works. Each check gets a fresh offline guest with at most one relative UTF-8 file. No project mount, writes, pipes or PTY."
+    static let restrictedLinuxGuide = "Restricted Debian ARM64 checks run directly: uname -m, check FILE (dash -n), wc -l FILE, test -s FILE, sha256sum FILE. The old linux check FILE form also works. Each check gets a fresh offline guest with at most one relative UTF-8 file. No project mount, writes, pipes or PTY."
     static let lightweightGuide = "Linux unavailable in this context. Use the Sauger lightweight shell directly or via lite <command> (lite help). No PTY or system SDK. Supports basic file commands, pipelines, local run and test commands. Programs use project text snapshots and may write UTF-8 changes."
     static let workerGuide = "Lightweight fallback only for single fixed-argument local run/test commands. No shell scripts, pipes, redirection or pip. Edit the isolated copy with apply_patch."
 
@@ -59,7 +59,7 @@ enum Tools {
                      ["session_id":"integer","chars":"string","yield_time_ms":"integer","max_output_tokens":"integer"],
                      optional:["chars","yield_time_ms","max_output_tokens"]),
             function("update_plan","Update task steps. At most one in_progress.",["plan":"plan","explanation":"string"],optional:["explanation"]),
-            function("request_user_input","Ask one to three questions with choices and wait for answers.",["questions":"questions"]),
+            function("request_user_input","Ask for missing task information or a genuine decision. Never request confirmation of an already authorized tool call. Provide one to three questions with choices and wait for actual answers.",["questions":"questions"]),
             function("send_message_to_user_async","Show progress to the user.",["message":"string"]),
             function("environment_info","Get the current OS and selected shell."),
             function("curr_time","Return current ISO 8601 time."),
@@ -82,8 +82,9 @@ enum Tools {
     static func validate(_ args: Object, against spec: Object) throws {
         guard let parameters = spec["parameters"] as? Object,
               let fields = parameters["properties"] as? [String:Object],
-              let required = parameters["required"] as? [String],
-              required.allSatisfy({ args[$0] != nil }) else { throw Failure("工具参数缺失") }
+              let required = parameters["required"] as? [String] else { throw Failure("工具参数定义无效") }
+        let missing = required.filter { args[$0] == nil }
+        guard missing.isEmpty else { throw Failure("工具参数缺失：" + missing.joined(separator:"、")) }
         for (key,value) in args {
             let valid: Bool
             switch fields[key]?["type"] as? String {
@@ -247,27 +248,38 @@ struct LocalTools {
         return (try? await validateAccess()) != nil
     }
 
-    /// Older tool APIs use nil for denial and a non-nil value for permission.
-    /// Only actual questions receive answer text. Never synthesize a UI choice.
+    /// A permission check has no user answer. Keep it separate from actual
+    /// input, including gates, handoffs and grants for a different project.
+    func permitsOperation(_ item: Review, policy: BotPolicy? = nil) async -> Bool {
+        guard !item.needsText, !readOnly, (try? await validateAccess()) != nil else { return false }
+        if item.acceptsTurnGrant, policy?.autoApprove != false, await hasAutomaticAccess() { return true }
+        guard (try? await validateAccess()) != nil else { return false }
+        let permitted = Review.permitsOperation(await review(item))
+        guard (try? await validateAccess()) != nil else { return false }
+        return permitted
+    }
+
+    /// Legacy callbacks expect a non-nil token for permission. Never return
+    /// this token as the answer to a question.
     func operationReview(_ item: Review) async -> String? {
+        if !item.needsText { return await permitsOperation(item) ? "" : nil }
         guard (try? await validateAccess()) != nil else { return nil }
-        if !item.needsText, item.acceptsTurnGrant, await hasAutomaticAccess() { return "" }
-        guard (try? await validateAccess()) != nil else { return nil }
-        let answer = await review(item)
-        guard (try? await validateAccess()) != nil else { return nil }
-        if !item.needsText, !Review.permitsOperation(answer) { return nil }
+        guard let answer = await review(item),
+              !answer.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty,
+              (try? await validateAccess()) != nil else { return nil }
         return answer
     }
 
     private func approve(_ title: String, _ detail: String) async -> Bool {
-        await operationReview(Review(title:title,detail:detail)) != nil
+        await permitsOperation(Review(title:title,detail:detail))
     }
 
     private func ask(_ title: String, _ detail: String) async throws {
         let accepted = await approve(title,detail)
         try Task.checkCancellation()
         guard accepted else {
-            throw Failure("用户拒绝了本次操作，请勿重试")
+            try await validateAccess()
+            throw Failure("本次操作未获授权或已被拒绝，请勿重试")
         }
     }
 
@@ -422,7 +434,7 @@ struct LocalTools {
                 let request = Review(title:header,detail:detail,needsText:true,options:options.compactMap { $0["label"] })
                 let response = await operationReview(request)
                 try Task.checkCancellation()
-                guard let response else { throw Failure("用户拒绝回答") }
+                guard let response else { throw Failure("用户拒绝或未回答问题：\(header)（\(id)）") }
                 answers[id] = ["answers":[response]]
             }
             return try json(["answers":answers])

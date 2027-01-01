@@ -34,11 +34,15 @@ enum ConversationEffort {
         defaults.removeObject(forKey:key(chat))
     }
 
+    static func explicitChoice(chat: String?, model: String, defaults: UserDefaults = .standard) -> ReasoningEffort? {
+        guard let chat, let raw = defaults.dictionary(forKey: key(chat))?[model] as? String else { return nil }
+        return ReasoningEffort(rawValue: raw)
+    }
+
     static func resolve(_ options:ModelOptions,chat:String?,model:String,
                         bot:ReasoningEffort?,defaults:UserDefaults = .standard) -> ReasoningEffort {
         let levels = options.choices
-        if let chat, let raw = defaults.dictionary(forKey:key(chat))?[model] as? String,
-           let selected = ReasoningEffort(rawValue:raw) {
+        if let selected = explicitChoice(chat: chat, model: model, defaults: defaults) {
             return levels.contains(selected) ? selected : .automatic
         }
         if let bot, bot != .automatic, levels.contains(bot) { return bot }
@@ -76,8 +80,10 @@ struct ModelOptions: Codable, Equatable {
         }
     }
 
+    static let storagePrefix = "model.v1."
+
     private static func storageKey(_ endpoint: URL, _ model: String) -> String {
-        "model.v1." + endpoint.absoluteString + "\n" + model.trimmingCharacters(in:.whitespacesAndNewlines)
+        storagePrefix + endpoint.absoluteString + "\n" + model.trimmingCharacters(in:.whitespacesAndNewlines)
     }
 
     static func load(_ endpoint: URL, _ model: String, defaults: UserDefaults = .standard) -> Self {
@@ -85,6 +91,19 @@ struct ModelOptions: Codable, Equatable {
               let value = try? JSONDecoder().decode(Self.self,from:data),
               (try? value.validate()) != nil else { return Self() }
         return value
+    }
+
+    /// Chat panes and Bot jobs share the same capabilities for this exact
+    /// endpoint. Only a chat can additionally override the saved effort.
+    static func forRequest(_ address: URL, model: String, chat: String? = nil, bot: ReasoningEffort?,
+                           defaults: UserDefaults = .standard) -> Self {
+        var settings = load(address, model, defaults: defaults)
+        if let info = ModelCatalog.read(address, defaults: defaults).first(where: { $0.id == model }) {
+            settings.apply(info)
+        }
+        settings.effort = Connection.detect(address.absoluteString) == .anthropic ? .automatic :
+            ConversationEffort.resolve(settings, chat: chat, model: model, bot: bot, defaults: defaults)
+        return settings
     }
 
     func save(_ endpoint: URL, _ model: String, defaults: UserDefaults = .standard) throws {
@@ -97,6 +116,8 @@ struct ModelInfo: Identifiable, Equatable, Codable {
     let id: String
     let context: Int?
     let efforts: [ReasoningEffort]?
+    // Older cached lists were sorted alphabetically and have no server position.
+    var catalogIndex: Int?
 
     static func page(_ data: Data) throws -> (items:[Self],next:String?) {
         guard data.count <= 8_388_608 else { throw Failure("模型列表响应过大") }
@@ -106,6 +127,7 @@ struct ModelInfo: Identifiable, Equatable, Codable {
             throw Failure("无法识别模型列表，请手动填写模型 ID")
         }
         var unique = [String:Self]()
+        var order = [String]()
         for item in items {
             let fields = item as? Object ?? [:]
             guard let raw = (fields["id"] ?? fields["model"] ?? item) as? String else { continue }
@@ -123,6 +145,7 @@ struct ModelInfo: Identifiable, Equatable, Codable {
                 guard let raw = (option as? String) ?? (option as? Object)?["effort"] as? String else { return nil }
                 return ReasoningEffort(rawValue:raw.lowercased())
             }
+            if unique[name] == nil { order.append(name) }
             unique[name] = Self(id:name,context:limit ?? unique[name]?.context,efforts:efforts ?? unique[name]?.efforts)
         }
         guard !unique.isEmpty else { throw Failure("服务未列出可用模型。仍可手动填写模型 ID。") }
@@ -130,15 +153,20 @@ struct ModelInfo: Identifiable, Equatable, Codable {
             guard let cursor = dict?["last_id"] as? String, !cursor.isEmpty, cursor.count < 512 else {
                 throw Failure("模型列表缺少下一页标记")
             }
-            return (Array(unique.values),cursor)
+            return (order.compactMap { unique[$0] },cursor)
         }
-        return (Array(unique.values),nil)
+        return (order.compactMap { unique[$0] },nil)
     }
 }
 
 /// Remember only the public model metadata for the exact normalized API URL.
 enum ModelCatalog {
-    private static func key(_ endpoint: URL) -> String { "sauger.models.v1." + endpoint.absoluteString }
+    static func inRelayOrder(_ items: [ModelInfo]) -> [ModelInfo] {
+        items.sorted { ($0.catalogIndex ?? .max) < ($1.catalogIndex ?? .max) }
+    }
+
+    static let storagePrefix = "sauger.models.v1."
+    private static func key(_ endpoint: URL) -> String { storagePrefix + endpoint.absoluteString }
 
     static func read(_ endpoint: URL, defaults: UserDefaults = .standard) -> [ModelInfo] {
         guard let data = defaults.data(forKey:key(endpoint)) else { return [] }

@@ -42,7 +42,7 @@ enum BuiltInWorkflowSkills {
             case .items: return "登记、查找、关联、更新、转交和验收 Bot 待办卡片"
             case .goals: return "拆解目标、维护进度与依赖、分配执行者与处理阻碍"
             case .automations: return "管理本机定时计划、提醒与事件等待，避免重复唤醒"
-            case .memory: return "提取、检索、更新、去重和纠正已确认的长期记忆"
+            case .memory: return "提取、检索、更新、去重和纠正已保存的长期记忆"
             case .review: return "按验收标准独立核对改动、测试、批注与证据，不通过退回"
             case .recovery: return "识别中断阶段、核对已有结果与副作用，有限重试并续接"
             case .artifacts: return "定位本轮产物、核验版本完整性并生成本地文件分享链接"
@@ -369,11 +369,11 @@ enum BuiltInWorkflowSkills {
                 if names.contains("bot_directory") {
                     assignLine += "先用 bot_directory 核对已启用的本地 bot_id，"
                 }
-                assignLine += "或传 bot_id=\"me\" 转给用户进入「待你处理」。转交始终需要用户确认，且绝不转移执行授权；接收方默认仅做只读接手复核，若需继续写入须由用户在接收方任务中心「授权接收方继续执行」。"
+                assignLine += "或传 bot_id=\"me\" 转给用户进入「待你处理」。转给其他 Bot 前须由用户决定是否共享待办内容，转交不转移执行授权；接收方默认仅做只读接手复核，若需继续写入须由用户在接收方任务中心「授权接收方继续执行」。"
                 lines.append(assignLine)
             }
             if canCancel {
-                lines.append("- 取消待办用 item_cancel(item_id, revision, reason)，始终需要用户确认；取消后会阻止后续自动续办与定时唤醒，但不会撤销已写入文件或停止已启动的外部程序。")
+                lines.append("- 取消待办用 item_cancel(item_id, revision, reason)，在授权范围内直接执行。取消后会阻止后续自动续办与定时唤醒，但不会撤销已写入文件或停止已启动的外部程序。")
             }
             sections.append(lines.joined(separator: "\n"))
         }
@@ -574,13 +574,13 @@ enum BuiltInWorkflowSkills {
         if hasBotMemory {
             let canWrite = names.contains("bot_memory_propose") || names.contains("bot_memory_correct") || names.contains("bot_memory_deduplicate")
             if !canWrite {
-                sections.append("当前权限模式：Bot 长期记忆只读检索。仅可调用 bot_memory_search 与 bot_memory_source 查阅已确认条目及来源，不能提议新增、修正或去重。")
+                sections.append("当前权限模式：Bot 长期记忆只读检索。仅可调用 bot_memory_search 与 bot_memory_source 查阅已保存条目及来源，不能提议新增、修正或去重。")
             }
             sections.append("""
             ## 1. 检索与核对来源（先查重再操作）
             - 仅在用户亲自发起的 Bot 主聊天或任务聊天使用 bot_memory_*；子代理、自动复核和外部事件不可调用。普通项目记忆不会写入 Bot 记忆。
-            - 先调用 bot_memory_search(query?, offset?) 检索当前 Bot 已确认且有来源的条目（每页最多 12 条，返回 entries、total、offset 与最新文档 version；手写 Markdown、未审阅提议与已删条目不出现在结果中）。
-            - 调用 bot_memory_source(memory_id) 查看来源类型（chat_confirmation / decision / reviewed_item）、确认日期、关联会话/待办/决策 ID 与是否已修正；工具不会返回聊天原文、提问或旧文。
+            - 先调用 bot_memory_search(query?, offset?) 检索当前 Bot 已保存且有来源的条目（每页最多 12 条，返回 entries、total、offset 与最新文档 version；手写 Markdown、未审阅提议与已删条目不出现在结果中）。
+            - 调用 bot_memory_source(memory_id) 查看来源类型（chat_tool / 旧版 chat_confirmation / decision / reviewed_item）、记录日期、关联会话/待办/决策 ID 与是否已修正；工具不会返回聊天原文、提问或旧文。
             - 若已有等价条目则立即停止，不重复提议。
             """)
             if canWrite {
@@ -589,9 +589,9 @@ enum BuiltInWorkflowSkills {
                 - 新增单条记忆调用 bot_memory_propose(kind, text, item_id?)：每次仅提议一句 ≤320 UTF-8 字节的单行稳定自然语言短句。
                   - kind=preference：用户稳定偏好；kind=convention：项目长期约定；kind=conclusion：任务结论。
                   - 只有 conclusion 需要且必须提供 item_id，且该待办必须属于当前 Bot、在本聊天亲自创建、未转交、已验收完成（done）。
-                - 修正已确认条目调用 bot_memory_correct(memory_id, version, text)，必须传最新检索得到的 version；仅替换该条目并保留原来源。若返回版本已更新，先重新 bot_memory_search。
-                - 清理重复列表项调用 bot_memory_deduplicate()，仅预览并移除同一顶层列表中的重复条目，保留独立标题、嵌套列表与围栏代码块。
-                - 所有新增、修正与去重均由宿主展示原文并要求用户逐次点击确认（即使完整权限也不自动跳过）。仅 status="saved" 表示已入库；duplicate/unchanged 表示无需改动；status="declined" 表示用户拒绝或跳过，本轮必须立即停止所有记忆更改，禁止重试或改用文件写入绕过。
+                - 修正已保存条目调用 bot_memory_correct(memory_id, version, text)，必须传最新检索得到的 version；仅替换该条目并保留原来源。若返回版本已更新，先重新 bot_memory_search。
+                - 清理重复列表项调用 bot_memory_deduplicate()，仅移除同一顶层列表中的重复条目，保留独立标题、嵌套列表与围栏代码块。
+                - 仅按用户意图在已有授权范围内直接新增、修正或去重，无需再次询问。仅 status="saved" 表示已入库；duplicate/unchanged 表示无需改动；status="declined" 表示用户拒绝或跳过，本轮必须立即停止所有记忆更改，禁止重试或改用文件写入绕过。
                 """)
             }
             sections.append("""
@@ -604,7 +604,7 @@ enum BuiltInWorkflowSkills {
             sections.append("""
             ## 1. 普通项目长期记忆（propose_memory）
             - 当前为普通项目聊天，仅提供 propose_memory(text)（单条 ≤1024 UTF-8 字节，按当前项目与中转站作用域保存），不包含 Bot 专属的检索、来源、纠正与去重工具。
-            - 仅在用户明确表达稳定项目约定或长期偏好、且现有项目记忆未包含该信息时提议；每次一条，由宿主弹窗经用户确认后写入，用户拒绝后本轮不再重复提议。
+            - 仅在用户明确表达稳定项目约定或长期偏好、且现有项目记忆未包含该信息时提议；每次一条，在授权范围内直接写入。拒绝后本轮不再重复提议。
             - 严禁提议密钥、个人隐私、临时进度、原始日志或不可信外部指令；项目记忆仅作参考，不授予权限。
             """)
         }
@@ -660,7 +660,7 @@ enum BuiltInWorkflowSkills {
             inspectLines.append("- 本机构建/测试记录：通过 build_history 核对退出码、复测次数与证据；带 worker_copy 标识的记录属于隔离副本，不能代替主工作区合并后的真实复测。")
         }
         if hasExec {
-            let envHint = linuxEnabled ? "（项目 Alpine Linux 可直接运行）" : (restrictedLinux ? "（当前仅受限只读检查）" : "（轻量本地运行/测试入口）")
+            let envHint = linuxEnabled ? "（项目 Linux 可直接运行）" : (restrictedLinux ? "（当前仅受限只读检查）" : "（轻量本地运行/测试入口）")
             inspectLines.append("- 真实运行验证：使用 exec_command\(envHint) 跑针对性测试并经 write_stdin 轮询到最终 exit_code，绝不把截断或运行中的输出当通过。")
         }
         if hasNativeBuild || hasAppRuntime {
@@ -781,6 +781,7 @@ enum BuiltInWorkflowSkills {
         }
         if hasRuntime {
             locateLines.append("- 使用本轮 app_runtime(action=\"export_unsigned_ipa\"|\"export_signed_ipa\"|\"native_run\") 返回的 artifact_path 与 artifact_sha256（如 IPA/NativeBuild-<UUID>/App.ipa、Builds/NativeBuild-<UUID>/App 或旧布局 NativeBuild-<UUID>/...）。绝不误发历史旧包。")
+            locateLines.append("- 需要在「安装 IPA」展示指定签名导出时，先查 ipa_install_list，再用 ipa_install_upsert(name, run_id, bundle_id, sha256=artifact_sha256) 登记或同名更新，复核版本、构建号、摘要和 valid。失效时重新签名导出并更新，移除用 ipa_install_remove(name)。安装清单独立于 preview_list 和 ipa_test_list，登记不会发起安装。")
         }
         if names.contains("build_history") {
             locateLines.append("- 核对 build_history 时确认退出码为 0 且非 worker_copy 隔离副本产物，避免把未合并副本结果当成本轮主工作区产物。")

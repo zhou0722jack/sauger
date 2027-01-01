@@ -166,8 +166,14 @@ enum BotItemTools {
             guard let response = await parent.operationReview(request), ["转交","yes"].contains(response) else {
                 throw Failure("未确认转交")
             }
-        } else if !runtime.policy.autoApprove || name == "item_assign" || name == "item_cancel" {
-            guard await parent.operationReview(Review(title:"修改待办 · " + title,detail:name + "\n" + (try json(args)))) != nil else {
+        } else if let claim = runtime.followUp {
+            // A foreground review has a revocable grant for this one card.
+            // It does not need or inherit an interactive lead's full access.
+            guard !parent.readOnly, !parent.isolated else { throw Failure("此会话不可更改待办") }
+            try claim.authorize(name,args:args,store:store)
+        } else {
+            let operation = Review(title:"修改待办 · " + title,detail:name + "\n" + (try json(args)))
+            guard await parent.permitsOperation(operation,policy:runtime.policy) else {
                 throw Failure("未获批准，未修改待办")
             }
         }

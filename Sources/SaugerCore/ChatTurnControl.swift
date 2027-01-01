@@ -12,13 +12,13 @@ struct ChatTurnControl {
 
     /// When ending is true, returning an empty batch must also close admission.
     let take: @MainActor (_ ending: Bool) throws -> [Input]
-    let received: @MainActor ([UUID], [Object]) throws -> Void
+    let received: @MainActor ([UUID], [Object]) async throws -> Void
     let before: @MainActor (ChatOutbox.Tool) throws -> Bool
-    let checkpoint: @MainActor (ChatOutbox.Tool?, [Object]) throws -> Void
+    let checkpoint: @MainActor (ChatOutbox.Tool?, [Object]) async throws -> Void
     var completedCalls = Set<String>()
     var planning = false
     var goal: ChatGoal?
-    var advanceGoal: (@MainActor (ChatGoal, [Object]) throws -> Void)?
+    var advanceGoal: (@MainActor (ChatGoal, [Object]) async throws -> Void)?
 
     var receipts = [String:ChatOutbox.Tool]()
     let legacy = ChatLegacyReceipts()

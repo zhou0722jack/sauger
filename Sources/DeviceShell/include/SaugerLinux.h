@@ -5,7 +5,7 @@
 // External calls are serialized. A handle owns its PTY until sg_linux_close.
 // Negative return values are errors. Status -1 means the guest is still running.
 typedef struct sg_linux sg_linux;
-int sg_linux_install(const char *seed, const char *empty_directory);
+int sg_debian_install(const char *seed, const char *empty_directory);
 int sg_linux_open(const char *root, const char *workspace, const char *cwd,
                   const char *command, const char *socket_prefix, int mode, sg_linux **result);
 enum { SG_LINUX_MODEL = 0, SG_LINUX_RESTRICTED = 1, SG_LINUX_USER = 2 };

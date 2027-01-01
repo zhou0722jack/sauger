@@ -50,8 +50,9 @@ enum BotAutomationTools {
               parent.workspace.mode == runtime.workspaceMode else { throw Failure("定时工具范围无效") }
         try Tools.validate(args,against:spec)
         try runtime.validate()
-        if !reads.contains(name), !runtime.policy.autoApprove {
-            guard await parent.operationReview(Review(title:"本机自动化 · " + name,detail:try json(args))) != nil else {
+        if !reads.contains(name) {
+            let operation = Review(title:"本机自动化 · " + name,detail:try json(args))
+            guard await parent.permitsOperation(operation,policy:runtime.policy) else {
                 throw Failure("未批准本机自动化")
             }
         }

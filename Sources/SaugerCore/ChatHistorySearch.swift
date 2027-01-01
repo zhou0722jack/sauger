@@ -884,6 +884,12 @@ struct ChatHistorySearchState: Equatable, Sendable {
         return resolution
     }
 
+    /// Returning to the bottom consumes the navigation request without
+    /// discarding the highlighted quote or the user's position in search.
+    mutating func resumeFollowing() {
+        jumpTarget = nil
+    }
+
     mutating func clearQuoteHighlight() {
         activeQuoteHighlight = nil
         if jumpTarget?.kind == .quoteAnchor {

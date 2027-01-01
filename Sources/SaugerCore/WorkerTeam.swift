@@ -21,7 +21,7 @@ final class WorkerTeam {
     init(parent:LocalTools,bot:BotRuntime?) throws {
         channel = WorkerChannel(rootID:id)
         validate = { try bot?.validate() }
-        questions = WorkerQuestions(review:parent.review,forwarding:.manual)
+        questions = WorkerQuestions(review:parent.operationReview,forwarding:.manual)
         approvals = try WorkerApprovals(project:WorkerApprovals.projectID(for:parent.workspace.root),
             fallbackDelay:.seconds(25),policy:{
                 let enabled = await parent.allowCoordinatorReview()

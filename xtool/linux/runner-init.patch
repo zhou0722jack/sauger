@@ -1,0 +1,207 @@
+--- a/fs/fake-db.c
++++ b/fs/fake-db.c
+@@ -551,10 +551,44 @@
+     sqlite3_result_blob(context, out_blob, out_size, sqlite3_free);
+ }
+ 
+-extern int fakefs_rebuild(struct fakefs_db *fs, int root_fd);
+-extern int fakefs_migrate(struct fakefs_db *fs, int root_fd);
+-
+-int fake_db_init(struct fakefs_db *fs, const char *db_path, int root_fd) {
++extern int fakefs_migrate(struct fakefs_db *fs, int version);
++
++// A valid SQLite header is insufficient: fakefs reads fixed-size stat blobs
++// and assumes the schema can accept writes without extra constraints/triggers.
++static bool single_value(sqlite3 *db, const char *sql, const char *expected) {
++    sqlite3_stmt *stmt = NULL;
++    bool ok = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
++        sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_text(stmt, 0) &&
++        !strcmp((const char *)sqlite3_column_text(stmt, 0), expected) &&
++        sqlite3_step(stmt) == SQLITE_DONE;
++    return sqlite3_finalize(stmt) == SQLITE_OK && ok;
++}
++
++static bool valid_metadata(sqlite3 *db, int version) {
++    if (version < 0 || version > 3 ||
++        !single_value(db, "pragma integrity_check(1)", "ok"))
++        return false;
++
++    // Accept both the portable seed and migrated v3 databases. SQLite
++    // quotes the new paths name after ALTER TABLE ... RENAME.
++    const char *schema =
++        "select count(*) from sqlite_master where sql is not null and "
++        "replace(replace(lower(sql), ' ', ''), char(34), '') not in ("
++        "'createtablemeta(db_inodeinteger)',"
++        "'createtablestats(inodeintegerprimarykey,statblob)',"
++        "'createtablepaths(pathblobprimarykey,inodeinteger)',"
++        "'createtablepaths(pathblobprimarykey,inodeintegerreferencesstats(inode))',"
++        "'createindexinode_to_pathonpaths(inode,path)') "
++        "and not (type='trigger' and name='delete_path' and (select user_version from pragma_user_version)=2)";
++    return single_value(db, schema, "0") &&
++        single_value(db, "select typeof(db_inode) from meta", "integer") &&
++        single_value(db, "select count(*) from stats where typeof(stat) != 'blob' or length(stat) != 16 or inode <= 0", "0") &&
++        single_value(db, "select count(*) from paths p left join stats s on p.inode=s.inode "
++                         "where typeof(p.path) != 'blob' or typeof(p.inode) != 'integer' or s.inode is null", "0") &&
++        single_value(db, "select count(*) from paths where path=x''", "1");
++}
++
++int fake_db_init(struct fakefs_db *fs, const char *db_path, int UNUSED(root_fd)) {
+     fs->read_pending = fs->in_txn = false;
+     // Group-commit state is read by the first db_begin_*: start with no batch.
+     fs->batching = fs->batch_open = fs->op_write = false;
+@@ -568,20 +602,35 @@
+     memset(&fs->file_token, 0, sizeof(fs->file_token));
+     fs->shm_header = NULL;
+     memset(fs->shm_token, 0, sizeof(fs->shm_token));
+-    int err = sqlite3_open_v2(db_path, &fs->db, SQLITE_OPEN_READWRITE, NULL);
+-    if (err != SQLITE_OK) {
+-        printk("error opening database: %s\n", sqlite3_errmsg(fs->db));
+-        sqlite3_close(fs->db);
+-        return _EINVAL;
+-    }
+-    sqlite3_busy_timeout(fs->db, 5000);
+-    sqlite3_create_function(fs->db, "change_prefix", 3, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sqlite_func_change_prefix, NULL, NULL);
+-
+-    // [T-fakefs-db-init-no-die] Every prepare/step below now fails the mount
+-    // (return _EIO) instead of die()-ing the whole app on a SQLite error. The
+-    // caller (fakefs mount) already handles a negative return gracefully.
+-    if (db_exec_oneshot(fs, "pragma journal_mode=wal") != SQLITE_OK) goto init_fail;
+-    if (db_exec_oneshot(fs, "pragma foreign_keys=true") != SQLITE_OK) goto init_fail;
++    struct stat st;
++    sqlite3_stmt *version_stmt = NULL;
++    if (!fs->db_path || stat(db_path, &st) || !st.st_size ||
++        sqlite3_open_v2(db_path, &fs->db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK ||
++        sqlite3_busy_timeout(fs->db, 1000) != SQLITE_OK ||
++        sqlite3_create_function(fs->db, "change_prefix", 3, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
++                                NULL, sqlite_func_change_prefix, NULL, NULL) != SQLITE_OK ||
++        db_exec_oneshot(fs, "pragma foreign_keys=true") != SQLITE_OK ||
++        db_exec_oneshot(fs, "begin immediate") != SQLITE_OK)
++        goto init_fail;
++    if (db_prepare_checked(fs, "pragma user_version", &version_stmt) != SQLITE_OK ||
++        sqlite3_step(version_stmt) != SQLITE_ROW)
++        goto init_fail;
++    int version = sqlite3_column_int(version_stmt, 0);
++    int rc = sqlite3_finalize(version_stmt);
++    version_stmt = NULL;
++    if (rc != SQLITE_OK || !valid_metadata(fs->db, version) ||
++        (version != 3 && fakefs_migrate(fs, version) != 0))
++        goto init_fail;
++
++    // Both the seed and installed roots use logical inode ids. Never unlink
++    // and recreate host files based on an inode mismatch in a copied db.
++    sqlite3_stmt *update = NULL;
++    if (db_prepare_checked(fs, "update meta set db_inode=? where db_inode != ?", &update) != SQLITE_OK)
++        goto init_fail;
++    bool updated = sqlite3_bind_int64(update, 1, st.st_ino) == SQLITE_OK &&
++                   sqlite3_bind_int64(update, 2, st.st_ino) == SQLITE_OK &&
++                   sqlite3_step(update) == SQLITE_DONE;
++    if (sqlite3_finalize(update) != SQLITE_OK || !updated) goto init_fail;
+ 
+     // N18: Apple-friendly sqlite tuning. The fakefs db is read-mostly
+     // during normal use (writes happen for chmod / chown / mknod / new
+@@ -610,58 +659,12 @@
+         // with synchronous=NORMAL, checkpoints still flush, only less often.
+         "pragma wal_autocheckpoint=16384",
+     };
+-    for (size_t ti = 0; ti < sizeof(tuning)/sizeof(tuning[0]); ti++) {
+-        // Tuning pragmas are best-effort: a failure here only loses a perf knob,
+-        // not correctness, so log and continue rather than fail the mount.
+-        if (db_exec_oneshot(fs, tuning[ti]) != SQLITE_OK)
+-            printk("fakefs db init: tuning pragma failed (continuing): %s\n", tuning[ti]);
+-    }
+-
+-#if DEBUG_sql
+-    sqlite3_trace_v2(mount->db, SQLITE_TRACE_STMT, trace_callback, NULL);
+-#endif
+-
+-    err = fakefs_migrate(fs, root_fd);
+-    if (err < 0)
+-        return err;
+-
+-    // after the filesystem is compressed, transmitted, and uncompressed, the
+-    // inode numbers will be different. to detect this, the inode of the
+-    // database file is stored inside the database and compared with the actual
+-    // database file inode, and if they're different we rebuild the database.
+-    struct stat statbuf;
+-    if (stat(db_path, &statbuf) < 0) ERRNO_DIE("stat database");
+-    ino_t db_inode = statbuf.st_ino;
+-    sqlite3_stmt *statement = NULL;
+-    if (db_prepare_checked(fs, "select db_inode from meta", &statement) != SQLITE_OK) goto init_fail;
+-    if (db_step_checked(fs, statement, "select db_inode from meta") == SQLITE_ROW) {
+-        if ((uint64_t) sqlite3_column_int64(statement, 0) != db_inode) {
+-            sqlite3_finalize(statement);
+-            statement = NULL;
+-            int err = fakefs_rebuild(fs, root_fd);
+-            if (err < 0) {
+-                return err;
+-            }
+-        }
+-    }
+-    if (statement != NULL)
+-        sqlite3_finalize(statement);
+-
+-    // save current inode
+-    if (db_prepare_checked(fs, "update meta set db_inode = ?", &statement) != SQLITE_OK) goto init_fail;
+-    sqlite3_bind_int64(statement, 1, (int64_t) db_inode);
+-    int meta_rc = db_step_checked(fs, statement, "update meta set db_inode = ?");
+-    if (meta_rc != SQLITE_DONE && meta_rc != SQLITE_ROW && meta_rc != SQLITE_OK) {
+-        sqlite3_finalize(statement);
+-        goto init_fail;
+-    }
+-    sqlite3_finalize(statement);
+-
+     // delete orphaned stats
+     if (db_exec_oneshot(fs, "delete from stats where not exists (select 1 from paths where inode = stats.inode)") != SQLITE_OK)
+         goto init_fail;
+ 
+     fs->lock = sqlite3_mutex_alloc(SQLITE_MUTEX_FAST);
++    if (!fs->lock) goto init_fail;
+     // [T-fakefs-db-init-no-die] Each cached statement must prepare successfully;
+     // a NULL would crash later at runtime. On any failure, fail the mount.
+ #define PREPARE_OR_FAIL(field, sql) \
+@@ -670,10 +673,10 @@
+     PREPARE_OR_FAIL(begin_immediate, "begin immediate");
+     PREPARE_OR_FAIL(commit, "commit");
+     PREPARE_OR_FAIL(rollback, "rollback");
+-    if (sqlite3_prepare_v2(fs->db, "savepoint lr_op", -1, &fs->sp_begin, NULL) == SQLITE_OK &&
+-        sqlite3_prepare_v2(fs->db, "release lr_op", -1, &fs->sp_release, NULL) == SQLITE_OK &&
+-        sqlite3_prepare_v2(fs->db, "rollback to lr_op", -1, &fs->sp_rollback, NULL) == SQLITE_OK)
+-        batch_register(fs);
++    if (db_prepare_checked(fs, "savepoint lr_op", &fs->sp_begin) != SQLITE_OK ||
++        db_prepare_checked(fs, "release lr_op", &fs->sp_release) != SQLITE_OK ||
++        db_prepare_checked(fs, "rollback to lr_op", &fs->sp_rollback) != SQLITE_OK)
++        goto init_fail;
+     PREPARE_OR_FAIL(path_get_inode, "select inode from paths where path = ?");
+     PREPARE_OR_FAIL(path_read_stat, "select inode, stat from stats natural join paths where path = ?");
+     PREPARE_OR_FAIL(path_create_stat, "insert into stats (stat) values (?)");
+@@ -687,17 +690,22 @@
+     PREPARE_OR_FAIL(path_from_inode, "select path from paths where inode = ?");
+     PREPARE_OR_FAIL(try_cleanup_inode, "delete from stats where inode = ? and not exists (select 1 from paths where inode = stats.inode)");
+ #undef PREPARE_OR_FAIL
++    if (db_exec_oneshot(fs, "commit") != SQLITE_OK ||
++        !single_value(fs->db, "pragma journal_mode=wal", "wal"))
++        goto init_fail;
++    for (size_t ti = 0; ti < sizeof(tuning)/sizeof(tuning[0]); ti++)
++        db_exec_oneshot(fs, tuning[ti]); // performance hints only
++    batch_register(fs);
+     return 0;
+ 
+ init_fail:
+-    // [T-fakefs-db-init-no-die] A SQLite error during init no longer aborts the
+-    // whole app. Close the half-open db and return an error so the fakefs mount
+-    // fails gracefully (the caller handles a negative return).
+-    printk("fakefs db init: FAILED for %s — mount aborted (app kept alive)\n", db_path);
+-    if (fs->db) {
+-        sqlite3_close(fs->db);
+-        fs->db = NULL;
+-    }
++    sqlite3_finalize(version_stmt);
++    if (fs->db && !sqlite3_get_autocommit(fs->db))
++        sqlite3_exec(fs->db, "rollback", NULL, NULL, NULL);
++    fake_db_deinit(fs);
++    if (fs->lock) sqlite3_mutex_free(fs->lock);
++    fs->lock = NULL;
++    fs->db = NULL;
+     return _EIO;
+ }
+ 

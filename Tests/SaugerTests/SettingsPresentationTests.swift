@@ -3,6 +3,121 @@ import XCTest
 @testable import SaugerCore
 
 final class SettingsPresentationTests: XCTestCase {
+    private func withCatalog(_ body: (UserDefaults, URL) throws -> Void) throws {
+        let suite = "sauger.settings." + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let address = try Connection.resolve("https://relay.invalid/a/v1")
+        try ModelOptions(effort: .high, limit: 96_000).save(address, "shared", defaults: defaults)
+        try body(defaults, address)
+    }
+
+    private func state(_ draft: SettingsModelDraft, baseline: ModelOptions, savedKey: Bool = true,
+                       locked: Bool = false, enteredKey: String = "") -> SettingsConnectionState {
+        SettingsPresentation.connectionOverview(
+            api: .responses, url: "https://relay.invalid/a/v1", key: enteredKey, model: "shared",
+            customPatch: false, options: draft.options, limitText: draft.limitText,
+            savedEndpoint: "https://relay.invalid/a/v1/responses", savedModel: "shared",
+            savedCustomPatch: false, savedOptions: baseline, hasSavedKey: savedKey, keyReadFailed: locked
+        ).state
+    }
+
+    func testFirstOpenWithCachedCapabilitiesAndCredentialTransitions() throws {
+        try withCatalog { db, address in
+            func baseline() -> ModelOptions {
+                SettingsModelDraft.resolved(address, model: "shared", defaults: db)
+            }
+            for (size, effort) in [(96_000, ReasoningEffort.high), (4096, .low)] {
+                try ModelCatalog.save([ModelInfo(id: "shared", context: size, efforts: [effort])],
+                                      for: address, defaults: db)
+                var draft = SettingsModelDraft()
+                draft.refresh(baseline())
+                XCTAssertEqual(draft.limitText, String(size))
+                XCTAssertEqual(draft.options.reportedLimit, size)
+                XCTAssertEqual(draft.options.effort, size == 4096 ? .automatic : .high)
+                XCTAssertEqual(state(draft, baseline: baseline()), .configured)
+                XCTAssertEqual(state(draft, baseline: baseline(), savedKey: false, locked: true), .keyUnavailable)
+                XCTAssertEqual(state(draft, baseline: baseline()), .configured)
+                ModelCatalog.clear(address, defaults: db)
+                draft.refresh(baseline())
+                XCTAssertEqual(state(draft, baseline: baseline(), savedKey: false), .missingKey)
+                XCTAssertEqual(draft.limitText, "96000")
+                XCTAssertEqual(draft.options.effort, .high)
+                XCTAssertNil(draft.options.reportedLimit)
+                XCTAssertEqual(state(draft, baseline: baseline(), enteredKey: "test-replacement"), .unsaved)
+                XCTAssertEqual(state(draft, baseline: baseline()), .configured)
+            }
+        }
+    }
+
+    func testCapabilitiesAreScopedByExactAddressModelAndLookupCredential() throws {
+        try withCatalog { db, a in
+            let b = try Connection.resolve("https://relay.invalid/b/v1")
+            let other = try Connection.resolve("https://relay.invalid/a/v1/messages")
+            let lookup = [ModelInfo(id: "shared", context: 8192, efforts: [.low])]
+            try ModelCatalog.save([ModelInfo(id: "shared", context: 4096, efforts: [.low]),
+                                   ModelInfo(id: "second", context: 16_384, efforts: nil)], for: a, defaults: db)
+            try ModelCatalog.save([ModelInfo(id: "shared", context: 32_768, efforts: [.high])], for: b, defaults: db)
+            func value(_ url: URL, _ model: String = "shared", saved: Bool = true) -> ModelOptions {
+                SettingsModelDraft.resolved(url, model: model, usingSavedKey: saved, fetchedAt: a,
+                                            fetched: lookup, defaults: db)
+            }
+            XCTAssertEqual(value(a, " shared ").limit, 4096)
+            XCTAssertEqual(value(a, "second").limit, 16_384)
+            XCTAssertEqual(value(b).limit, 32_768)
+            XCTAssertNil(value(other).reportedLimit)
+            XCTAssertEqual(value(a, saved: false).limit, 8192)
+            XCTAssertNil(value(b, saved: false).reportedLimit)
+            XCTAssertNil(value(a, "second", saved: false).reportedLimit)
+            XCTAssertEqual(value(a).limit, 4096)
+        }
+    }
+
+    func testRefreshingOrRevokingRetainsEditsUntilCancelled() throws {
+        try withCatalog { db, address in
+            let stored = SettingsModelDraft.resolved(address, model: "shared", defaults: db)
+            var draft = SettingsModelDraft(stored)
+            draft.options.autoCompact = false
+            draft.options.threshold = 65
+            draft.options.effort = .medium
+            draft.limitText = "23456"
+            try ModelCatalog.save([ModelInfo(id: "shared", context: 4096, efforts: [.low])],
+                                  for: address, defaults: db)
+            let restricted = SettingsModelDraft.resolved(address, model: "shared", defaults: db)
+            draft.refresh(restricted)
+            XCTAssertEqual(draft.limitText, "23456")
+            XCTAssertEqual(draft.options.reportedLimit, 4096)
+            XCTAssertEqual(draft.options.effort, .medium)
+            XCTAssertFalse(draft.options.autoCompact)
+            XCTAssertEqual(draft.options.threshold, 65)
+            XCTAssertEqual(state(draft, baseline: restricted, locked: true), .unsaved)
+            draft.limitText = ""
+            ModelCatalog.clear(address, defaults: db)
+            draft.refresh(stored)
+            XCTAssertEqual(draft.limitText, "")
+            XCTAssertEqual(state(draft, baseline: stored, savedKey: false), .unsaved)
+            draft = SettingsModelDraft(stored)
+            XCTAssertEqual(state(draft, baseline: stored, savedKey: false), .missingKey)
+            draft.options.threshold = 70
+            draft.refresh(restricted)
+            XCTAssertEqual(draft.limitText, "4096")
+            XCTAssertEqual(draft.options.threshold, 70)
+            draft.options.threshold = restricted.threshold
+            XCTAssertEqual(state(draft, baseline: restricted), .configured)
+        }
+    }
+
+    func testCapabilityMetadataAloneIsNeverAnEdit() {
+        let stored = ModelOptions(effort: .high, limit: 96_000)
+        var draft = SettingsModelDraft(stored)
+        draft.options.reportedLimit = 96_000
+        draft.options.supported = [.high, .low]
+        XCTAssertEqual(state(draft, baseline: stored), .configured)
+        XCTAssertEqual(state(draft, baseline: stored, savedKey: false), .missingKey)
+        draft.options.effort = .low
+        XCTAssertEqual(state(draft, baseline: stored), .unsaved)
+    }
+
     func testUnsavedModelDetectionRespectsNormalizationAndOptions() {
         let baseOptions = ModelOptions(effort: .high, limit: 128_000, autoCompact: true, threshold: 80)
 
@@ -94,7 +209,7 @@ final class SettingsPresentationTests: XCTestCase {
             savedEndpoint: "",
             savedModel: "",
             savedCustomPatch: false,
-            savedOptions: ModelOptions()
+            savedOptions: ModelOptions(), hasSavedKey: false
         )
         XCTAssertEqual(empty.state, .unconfigured)
         XCTAssertEqual(empty.state.badgeTitle, "未配置")
@@ -114,9 +229,10 @@ final class SettingsPresentationTests: XCTestCase {
             savedEndpoint: "https://relay.example/v1/responses",
             savedModel: "gemini-4",
             savedCustomPatch: false,
-            savedOptions: configuredOptions
+            savedOptions: configuredOptions, hasSavedKey: true
         )
         XCTAssertEqual(configured.state, .configured)
+        XCTAssertEqual(configured.state.badgeTitle, "已保存")
         XCTAssertEqual(configured.modelTitle, "gemini-4")
         XCTAssertEqual(configured.protocolShortTitle, "Responses")
         XCTAssertEqual(configured.hostSummary, "relay.example")
@@ -133,11 +249,29 @@ final class SettingsPresentationTests: XCTestCase {
             savedEndpoint: "https://relay.example/v1/responses",
             savedModel: "gemini-4",
             savedCustomPatch: false,
-            savedOptions: configuredOptions
+            savedOptions: configuredOptions, hasSavedKey: false
         )
         XCTAssertEqual(unsaved.state, .unsaved)
         XCTAssertEqual(unsaved.state.badgeTitle, "未保存")
         XCTAssertEqual(unsaved.protocolShortTitle, "Chat")
+    }
+
+    func testCredentialStateDoesNotClaimNetworkConnectivity() {
+        let endpoint = "https://example.invalid/a/v1/responses"
+        func state(_ available: Bool, failed: Bool = false, key: String = "") -> SettingsConnectionState {
+            SettingsPresentation.connectionOverview(
+                api: .responses, url: endpoint, key: key, model: "shared", customPatch: false,
+                options: ModelOptions(), limitText: "128000", savedEndpoint: endpoint,
+                savedModel: "shared", savedCustomPatch: false, savedOptions: ModelOptions(),
+                hasSavedKey: available, keyReadFailed: failed
+            ).state
+        }
+        XCTAssertEqual(state(false), .missingKey)
+        XCTAssertEqual(state(false).badgeTitle, "缺少密钥")
+        XCTAssertEqual(state(false, failed: true), .keyUnavailable)
+        XCTAssertEqual(state(true, failed: true).badgeTitle, "密钥不可读")
+        XCTAssertEqual(state(false, key: "fixture-replacement"), .unsaved)
+        XCTAssertEqual(state(true).badgeTitle, "已保存")
     }
 
     func testSubSectionSummariesAndContextHelpers() {

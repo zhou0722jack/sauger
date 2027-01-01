@@ -191,7 +191,7 @@ actor Shell {
                   !workspace.root.pathComponents.contains("SaugerWorkerCopies-v1") else {
                 throw Failure("此工作空间未授权 Linux，仍可使用轻量命令")
             }
-            guard Self.linuxAvailable else { throw Failure("此构建未包含 iSH 和 Alpine，请使用轻量命令") }
+            guard Self.linuxAvailable else { throw Failure("此构建未包含 Linux，请使用轻量命令") }
             guard let authorizedDirectory, let project,
                   try BotWorkspace.directoryFingerprint(project) == authorizedDirectory else {
                 throw Failure("授权目录已变化，无法启动 Linux")

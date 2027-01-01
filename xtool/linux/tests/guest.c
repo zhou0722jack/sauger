@@ -1,4 +1,4 @@
-// Host-side integration driver. All commands run under the embedded x86 guest.
+// Host-side integration driver. All commands run under the embedded guest.
 #include "SaugerLinux.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -8,7 +8,7 @@
 
 int main(int argc, char **argv) {
     if (argc < 5) return 125;
-    if (!mkdir(argv[2], 0700) && sg_linux_install(argv[1], argv[2])) {
+    if (!mkdir(argv[2], 0700) && sg_debian_install(argv[1], argv[2])) {
         fprintf(stderr, "install failed\n");
         return 125;
     }

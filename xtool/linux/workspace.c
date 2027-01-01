@@ -83,6 +83,8 @@ static int visible_entry(struct fd *fd, struct dir_entry *entry) {
 }
 
 static struct fd *project_open(struct mount *mnt, const char *path, int flags, int mode) {
+    if (current->sg_restricted && (flags & (O_WRONLY_ | O_RDWR_ | O_CREAT_ | O_TRUNC_)))
+        return ERR_PTR(_EROFS);
     char leaf[256];
     int dir = parent(mnt, path, leaf);
     if (dir < 0) return ERR_PTR(dir);
@@ -119,6 +121,7 @@ static int project_stat(struct mount *mnt, const char *path, struct statbuf *buf
 }
 
 static int change(struct mount *mnt, const char *path, const char *new_path, int mode) {
+    if (current->sg_restricted) return _EROFS;
     if (!*path || (new_path && !*new_path)) return _EBUSY;
     char from[256], to[256];
     int dir = parent(mnt, path, from);
@@ -142,6 +145,7 @@ static int project_rmdir(struct mount *m, const char *p) { return change(m, p, N
 static int project_rename(struct mount *m, const char *p, const char *q) { return change(m, p, q, 0); }
 
 static int set_fd_attr(struct fd *fd, struct attr attr) {
+    if (current->sg_restricted) return _EROFS;
     struct stat st, root;
     if (!fd->mount || fstat(fd->real_fd, &st) || fstat(fd->mount->root_fd, &root) ||
         (st.st_dev == root.st_dev && st.st_ino == root.st_ino)) return _EPERM;
@@ -161,7 +165,8 @@ static int set_attr(struct mount *m, const char *p, struct attr attr) {
     return err;
 }
 
-static int set_time(struct mount *m, const char *p, struct timespec atime, struct timespec mtime) {
+static int set_time(struct mount *m, const char *p, struct timespec atime, struct timespec mtime, bool follow) {
+    if (current->sg_restricted) return _EROFS;
     if (!*p) return _EPERM;
     struct fd *fd = project_open(m, p, O_RDONLY_, 0);
     if (IS_ERR(fd)) return PTR_ERR(fd);

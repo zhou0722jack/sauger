@@ -83,20 +83,16 @@ final class BotMemoryToolsTests: XCTestCase {
         catch {}
     }
 
-    func testDynamicLeadLoadsAndConfirmsEvenWithFullAccess() async throws {
-        var reviews = 0
-        let parent = try tools { review in
-            reviews += 1
-            XCTAssertTrue(review.needsText)
-            XCTAssertFalse(review.acceptsTurnGrant)
-            XCTAssertTrue(review.detail.contains("用简体中文回答"))
-            return review.options.first
+    func testDynamicLeadSavesWithLiveGrantWithoutInventingConfirmation() async throws {
+        let parent = try tools { _ in
+            XCTFail("An authorized memory write is not a user question")
+            return nil
         }
         let runtime = try XCTUnwrap(parent.features?.botRuntime)
         let history = try await runtime.agent.turn("我希望你以后用简体中文回答",tools:parent)
         XCTAssertEqual(history.reply,"confirmed")
-        XCTAssertEqual(reviews,1)
         let fact = try XCTUnwrap(docs.read().sources.first)
+        XCTAssertEqual(fact.source.fromTool, true)
         XCTAssertEqual(fact.source.chatID,chat)
         XCTAssertEqual(fact.source.turnID,turn)
         XCTAssertTrue(try docs.guidance().contains("用简体中文回答"))
@@ -106,7 +102,8 @@ final class BotMemoryToolsTests: XCTestCase {
 
     func testSkipDenialAndForgedConfirmationCannotWriteOrRetry() async throws {
         let baseline = try docs.read()
-        for response: String? in [nil,"","yes","拒绝","本轮已启用的操作","用户已确认"] {
+        try BotGates.save(.init(mode:.review),botID:bot.id,store:store)
+        for response: String? in [nil,"拒绝","取消","deny"] {
             var requests = 0
             let parent = try tools { _ in requests += 1; return response }
             let result = try await call(parent,"propose",proposal)
@@ -114,6 +111,7 @@ final class BotMemoryToolsTests: XCTestCase {
             await denied(parent,"propose",proposal)
             XCTAssertEqual(requests,1)
         }
+        try BotGates.save(.init(mode:.fullAccess),botID:bot.id,store:store)
         let parent = try tools { _ in XCTFail("invalid inputs must not prompt"); return nil }
         for field in ["confirmed","bot_id","chat_id","source","review","approval","message_id"] {
             var args = proposal
@@ -128,6 +126,25 @@ final class BotMemoryToolsTests: XCTestCase {
         XCTAssertTrue(try docs.history().isEmpty)
     }
 
+    func testReopenedStorePreservesOldSourcesAndRechecksCurrentPolicy() async throws {
+        let previous = try docs.read()
+        let legacy = BotMemory(botID:bot.id,source:.init(id:UUID().uuidString,revision:0,chatID:chat,turnID:turn),
+                               date:Date(),kind:.preference,text:"先列风险")
+        try docs.save(soul:previous.soul,memory:legacy.bullet,replacing:previous,adding:[legacy])
+        let active = try tools { _ in XCTFail("No prompt for authorized access"); return nil }
+        let result = try await call(active,"propose",proposal)
+        let id = try XCTUnwrap(result["memory_id"] as? String)
+        try BotGates.save(.init(mode:.readOnly),botID:bot.id,store:store)
+        await denied(active,"deduplicate")
+        let reopened = try tools { _ in XCTFail("A read-only Bot cannot ask to write"); return nil }
+        let old = try await call(reopened,"source",["memory_id":legacy.source.id])
+        let new = try await call(reopened,"source",["memory_id":id])
+        XCTAssertEqual(old["origin"] as? String,"chat_confirmation")
+        XCTAssertEqual(new["origin"] as? String,"chat_tool")
+        await denied(reopened,"correct",["memory_id":id,"version":try docs.read().versionID,"text":"只列风险"])
+        XCTAssertEqual(try docs.read().sources.map(\.text),[legacy.text,proposal["text"] as? String ?? ""])
+    }
+
     func testSearchSourceCorrectionDuplicateIsolationAndRestore() async throws {
         var reviews = 0
         let parent = try tools { request in reviews += 1; return request.options.first }
@@ -139,7 +156,7 @@ final class BotMemoryToolsTests: XCTestCase {
         let duplicate = try await call(parent,"propose",["kind":"preference","text":"用简体中文回答。"])
         XCTAssertEqual(duplicate["status"] as? String,"duplicate")
         let source = try await call(parent,"source",["memory_id":id])
-        XCTAssertEqual(source["origin"] as? String,"chat_confirmation")
+        XCTAssertEqual(source["origin"] as? String,"chat_tool")
         XCTAssertEqual(source["chat_id"] as? String,chat.uuidString)
         let correction: Object = ["memory_id":id,"version":version,"text":"先概括结论"]
         let peer = try tools(owner:other)
@@ -150,7 +167,7 @@ final class BotMemoryToolsTests: XCTestCase {
         await denied(parent,"correct",["memory_id":id,"version":version,"text":"密码=abc"])
         try await call(parent,"correct",correction)
         await denied(parent,"correct",correction)
-        XCTAssertEqual(reviews,2)
+        XCTAssertEqual(reviews,0)
         let after = try await call(parent,"source",["memory_id":id])
         XCTAssertEqual(after["corrected"] as? Bool,true)
         XCTAssertFalse(try json(after).contains("简体"))
@@ -174,16 +191,17 @@ final class BotMemoryToolsTests: XCTestCase {
         worker.workerID = "child"
         await denied(worker,"search")
         do { _ = try await worker.run("propose_memory",["text":"bypass"]); XCTFail() } catch {}
+        try BotGates.save(.init(mode:.review),botID:bot.id,store:store)
         let stale = try tools { request in
             do { try self.docs.save(soul:"",memory:"同时手写",replacing:self.docs.read()) }
             catch { XCTFail(error.localizedDescription) }
-            return request.options.first
+            return ""
         }
         await denied(stale,"propose",proposal)
         let revoked = try tools { request in
             do { try BotGates.save(BotPolicy(mode:.readOnly),botID:self.bot.id,store:self.store) }
             catch { XCTFail(error.localizedDescription) }
-            return request.options.first
+            return ""
         }
         await denied(revoked,"propose",proposal)
         let reader = try tools()
@@ -206,13 +224,15 @@ final class BotMemoryToolsTests: XCTestCase {
         for card in [wrong,foreign,open] { await denied(parent,"propose",args(card.id)) }
         await denied(parent,"propose",["kind":"conclusion","text":"没有来源"])
         let card = try BotItems.create(BotItem(botID:bot.id,title:"已验收",status:.done,chatID:chat.uuidString),store:store)
+        try BotGates.save(.init(mode:.review),botID:bot.id,store:store)
         let stale = try tools { review in
             do { try BotItems.comment(card,text:"新内容",store:self.store) } catch { XCTFail() }
-            return review.options.first
+            return ""
         }
         await denied(stale,"propose",args(card.id))
         XCTAssertTrue(try docs.read().memory.isEmpty)
-        let saved = try await call(parent,"propose",args(card.id))
+        try BotGates.save(.init(mode:.fullAccess),botID:bot.id,store:store)
+        let saved = try await call(tools(),"propose",args(card.id))
         let id = try XCTUnwrap(saved["memory_id"] as? String)
         let source = try await call(parent,"source",["memory_id":id])
         XCTAssertEqual(source["item_id"] as? String,card.id)
@@ -234,22 +254,26 @@ final class BotMemoryToolsTests: XCTestCase {
         let original = "- plain\n- plain\n" + protected
         let expected = "- plain\n" + protected
         try docs.save(soul:"",memory:original,replacing:docs.read())
-        let parent = try tools { review in
-            XCTAssertTrue(review.detail.hasSuffix(expected))
-            return review.options.first
-        }
+        let parent = try tools { _ in XCTFail("No deduplication confirmation"); return nil }
         let saved = try await call(parent,"deduplicate")
         XCTAssertEqual(saved["removed"] as? Int,1)
         XCTAssertEqual(try docs.read().memory,expected)
         XCTAssertEqual(try docs.history().first?.content.memory,original)
     }
 
-    func testDeduplicationNeedsExplicitReviewAndPreservesMarkdown() async throws {
+    func testDeduplicationRespectsRestrictedDenialAndPreservesMarkdown() async throws {
         let original = "- 规则\n- 规则\n# 说明\n- 规则\n~~~\n- A\n- A\n~~~"
         try docs.save(soul:"人格",memory:original,replacing:docs.read())
-        let declined = try await call(tools { _ in nil },"deduplicate")
+        try BotGates.save(.init(mode:.review),botID:bot.id,store:store)
+        let declined = try await call(tools { review in
+            XCTAssertFalse(review.needsText)
+            XCTAssertTrue(review.acceptsTurnGrant)
+            XCTAssertTrue(review.detail.contains(original))
+            return nil
+        },"deduplicate")
         XCTAssertEqual(declined["status"] as? String,"declined")
         XCTAssertEqual(try docs.read().memory,original)
+        try BotGates.save(.init(mode:.fullAccess),botID:bot.id,store:store)
         let parent = try tools()
         let saved = try await call(parent,"deduplicate")
         XCTAssertEqual(saved["removed"] as? Int,1)
@@ -293,9 +317,10 @@ final class BotMemoryToolsTests: XCTestCase {
             func validate() throws { if !active { throw Failure("用户已切换聊天") } }
         }
         let host = await MainActor.run { Host() }
+        try BotGates.save(.init(mode:.review),botID:bot.id,store:store)
         var parent = try tools { review in
             await MainActor.run { host.active = false }
-            return review.options.first
+            return ""
         }
         parent.validateTarget = { try host.validate() }
         await denied(parent,"propose",proposal)

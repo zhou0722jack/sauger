@@ -2,12 +2,62 @@ import SwiftUI
 
 @MainActor
 final class Session: ObservableObject {
+    @Published private(set) var relayStorage = RelayVaultStatus()
     @Published var endpoint = UserDefaults.standard.string(forKey:"endpoint") ?? ""
     @Published var model = UserDefaults.standard.string(forKey:"model") ?? ""
     @Published private(set) var availableModels = [ModelInfo]()
     @Published private(set) var selectedModel: String?
+    // Settings and Bot jobs keep using endpoint/model/customPatch. A pane
+    // override exists only for ordinary conversations in this Session.
+    @Published private var paneRelay: RelayProfile?
+    @Published private var paneCatalog = [ModelInfo]()
+    var chatEndpoint: String { paneRelay?.endpoint ?? endpoint }
+    var chatProfileModel: String { paneRelay?.model ?? model }
+    private var chatCustomPatch: Bool { paneRelay?.customPatch ?? customPatch }
+    var chatModels: [ModelInfo] { paneRelay == nil ? availableModels : paneCatalog }
+
+    private func relayHistory(for project: String) throws -> ComposerRelayHistory {
+        let global = try RelayProfile(endpoint: endpoint, model: model, customPatch: customPatch)
+        return ComposerRelayHistory(project: project, secondary: isSecondary, configured: global)
+    }
+
+    // Read only public metadata for history navigation. The exact account is
+    // checked in connection() before use, even if the Keychain was locked at launch.
+    private func rememberedRelay(for project: String, profiles: [RelayProfile]) -> RelayProfile? {
+        (try? relayHistory(for: project))?.restoredPrimary(profiles: profiles)
+    }
+
+    func composerStations() -> [ComposerRelay] {
+        var profiles = (try? RelayProfiles.list()) ?? []
+        if let global = try? RelayProfile(endpoint: endpoint, model: model, customPatch: customPatch),
+           !profiles.contains(where: { $0.id == global.id }) { profiles.append(global) }
+        if currentBot != nil || outbox?.sideQuestion == true {
+            profiles.removeAll { $0.endpoint != chatEndpoint }
+        }
+        return ComposerRelay.stations(current: chatEndpoint, profiles: profiles)
+    }
+
+    @Published private var fastTarget: UsageKey?
+    var composerFast: Bool {
+        fastTarget == UsageKey(endpoint: chatEndpoint, model: composerModel)
+    }
+
+    func setComposerFast(_ enabled: Bool) {
+        guard !busy, currentID != nil, Connection.detect(chatEndpoint) != .anthropic else { return }
+        fastTarget = enabled ? UsageKey(endpoint: chatEndpoint, model: activeModel) : nil
+    }
+
     var activeProjectID: String? {
         folder.map { ProjectLayout.projectID(for: $0) }
+    }
+
+    // restoreModels resolves chat, worktree and project overrides on selection
+    // and sidebar refresh. Rendering should not probe .git on each keystroke.
+    // Connection, execution and authorization still use activeModel below.
+    var composerModel: String {
+        if let bot = currentBot { return selectedModel ?? (bot.model.isEmpty ? model : bot.model) }
+        if let selectedModel, !selectedModel.isEmpty { return selectedModel }
+        return chatProfileModel
     }
 
     var activeModel: String {
@@ -20,7 +70,7 @@ final class Session: ObservableObject {
         if let folderID = activeProjectID {
             return workspaceDefaultModel(folderID: folderID)
         }
-        return model
+        return chatProfileModel
     }
     @Published var showBots = false
     @Published var focusedBotID: String?
@@ -286,10 +336,6 @@ final class Session: ObservableObject {
             self.error = reason
             return false
         case .focusExisting:
-            splitSimulator?.refreshCapabilities()
-            if splitSimulator?.entries.isEmpty == true {
-                splitSimulator?.scanEntries()
-            }
             return true
         case .openNew(let replaceIdleChat, let replaceIdleTerminal, _, _):
             guard let target else { return false }
@@ -431,7 +477,7 @@ final class Session: ObservableObject {
 
     private func restoreModels() {
         selectedModel = nil
-        availableModels = []
+        paneCatalog = []
         let explicitChatModel = currentID.flatMap { WorkspaceModelDefaults.chatModelOverride(chatID: $0) }
         if let explicitChatModel {
             selectedModel = explicitChatModel
@@ -439,53 +485,124 @@ final class Session: ObservableObject {
             selectedModel = WorkspaceModelDefaults.explicitDefaultModel(
                 folderID: folderID,
                 projectID: parentProjectID(for: folderID),
-                endpoint: endpoint
+                endpoint: chatEndpoint
             )
         }
-        guard let address = try? Connection.resolve(endpoint) else { options = ModelOptions(); return }
-        availableModels = ModelCatalog.read(address)
+        guard let address = try? Connection.resolve(chatEndpoint) else {
+            availableModels = []
+            options = ModelOptions()
+            return
+        }
+        // Settings still reads the global catalog while this pane overrides it.
+        availableModels = (try? Connection.resolve(endpoint)).map { ModelCatalog.read($0) } ?? []
+        if paneRelay != nil { paneCatalog = ModelCatalog.read(address) }
         restoreModelOptions(address)
     }
 
     private func restoreModelOptions(_ address:URL) {
-        var settings = ModelOptions.load(address,activeModel)
-        if let info = availableModels.first(where:{ $0.id == activeModel }) { settings.apply(info) }
-        settings.effort = Connection.detect(endpoint) == .anthropic ? .automatic :
-            ConversationEffort.resolve(settings,chat:currentID,model:activeModel,bot:currentBot?.effort)
-        options = settings
+        options = .forRequest(address, model: activeModel, chat: currentID, bot: currentBot?.effort)
     }
 
     func rememberModels(_ list:[ModelInfo],address:URL,secret:String) throws {
         guard !list.isEmpty, try Vault.read(address) == secret else { return }
-        try ModelCatalog.save(list,for:address)
-        if endpoint == address.absoluteString {
-            availableModels = list
-            restoreModelOptions(address)
-        }
+        let ordered = ModelCatalog.inRelayOrder(list)
+        try ModelCatalog.save(ordered,for:address)
+        updateRelayCatalog(ordered, for: address)
     }
 
     func forgetModels(_ address:URL) {
         ModelCatalog.clear(address)
-        if endpoint == address.absoluteString { availableModels = [] }
+        updateRelayCatalog([], for: address)
+    }
+
+    private func updateRelayCatalog(_ models: [ModelInfo], for address: URL) {
+        let main = parentSession ?? self
+        for pane in [main, main.splitSession].compactMap({ $0 }) {
+            if pane.endpoint == address.absoluteString { pane.availableModels = models }
+            if pane.paneRelay?.endpoint == address.absoluteString { pane.paneCatalog = models }
+            if pane.chatEndpoint == address.absoluteString { pane.restoreModelOptions(address) }
+        }
     }
 
     func refreshModels() async throws {
-        let config = try connection()
-        let values = try await Relay().models(config.endpoint.absoluteString,key:config.key)
+        let address = try Connection.resolve(endpoint)
+        let secret = try Vault.read(address)
+        let values = try await Relay().models(address.absoluteString,key:secret)
         try Task.checkCancellation()
-        guard endpoint == config.endpoint.absoluteString else { return }
-        try rememberModels(values,address:config.endpoint,secret:config.key)
+        guard endpoint == address.absoluteString else { return }
+        try rememberModels(values,address:address,secret:secret)
+    }
+
+    func refreshComposerRelay(_ station: ComposerRelay) async throws -> [ModelInfo] {
+        let address = try Connection.resolve(station.id)
+        let secret = try Vault.read(address)
+        let values = try await Relay().models(station.id, key: secret)
+        try Task.checkCancellation()
+        try rememberModels(values, address: address, secret: secret)
+        return ModelCatalog.read(address)
+    }
+
+    func chooseComposerModel(_ item: ModelInfo, at station: ComposerRelay) throws {
+        guard !busy, !closing, let currentID else { throw Failure("请先选择空闲会话") }
+        if station.id == chatEndpoint { return try chooseModel(item) }
+        guard currentBot == nil, workerChat == nil, editingQueuedMessage == nil,
+              let project = activeProjectID, let journal, let folder, let store,
+              try store.open(project).standardizedFileURL == folder.standardizedFileURL,
+              !isSecondary || parentSession?.splitSession === self else {
+            throw Failure("请在空闲的普通项目聊天中切换中转站")
+        }
+        let source = try checkedOutbox()
+        guard source.sideQuestion != true else { throw Failure("只读旁支不能切换中转站") }
+        let routes = try relayHistory(for: project)
+        let profiles = try RelayProfiles.list()
+        let target = try routes.destination(at: station, model: item.id, profiles: profiles)
+        let address = try Connection.resolve(target.endpoint)
+        let info = ModelCatalog.read(address).first { $0.id == item.id }
+        guard info != nil || target.model == item.id ||
+                profiles.contains(where: { $0.endpoint == target.endpoint && $0.model == item.id }) else {
+            throw Failure("本站模型列表已变化，请刷新后重试")
+        }
+        var settings = ModelOptions.load(address, item.id)
+        if let info { settings.apply(info) }
+        _ = try Connection(target.endpoint, model: item.id, key: Vault.read(address),
+                           customPatch: target.customPatch, options: settings)
+        try saveRelayOptions(settings, address: address, model: item.id)
+        // Commit draft state under the old identity first. Never transport
+        // its attachments, quotes, queue or history to the destination.
+        guard source.draftFiles == attachments.map(\.id), source.draftSkills == selectedChatSkills else {
+            throw Failure("当前草稿附件或技能尚未保存，请重试")
+        }
+        try journal.saveDraft(draft, id: currentID)
+        // A shared tab strip uses the left list. Before separating scopes,
+        // refresh the list the right pane will use from the live journal.
+        if let split = splitSession, split.outbox?.scope == source.scope {
+            split.conversations = try journal.list(scope: source.scope)
+        }
+        let peer = isSecondary ? parentSession : splitSession
+        let state = try routes.open(target, journal: journal, peer: peer?.currentID) { id in
+            ProjectChatStatus.shared.isRunning(chatID: id, project: project)
+        }
+        let rows = try journal.list(scope: routes.scope(for: target))
+        routes.remember(paneRelay ?? routes.configured, conversation: currentID)
+        paneRelay = target.id == routes.configured.id ? nil : target
+        WorkspaceModelDefaults.setChatModelOverride(item.id, chatID: state.id)
+        autoSplitTitle = nil
+        loadConversation(state)
+        conversations = rows
+        routes.remember(target, conversation: state.id)
+        parentSession?.refreshConversationList(for: scope, project: project)
     }
 
     // The profile owns the history. A model override changes the next request
     // without moving this conversation to another profile or touching its draft.
     func chooseModel(_ item:ModelInfo) throws {
         guard !busy,let currentID else { throw Failure("请先选择空闲会话") }
-        let address = try Connection.resolve(endpoint)
+        let address = try Connection.resolve(chatEndpoint)
         var next = ModelOptions.load(address,item.id)
-        if availableModels.contains(where:{ $0.id == item.id }) { next.apply(item) }
-        try next.save(address,item.id)
+        if let info = chatModels.first(where:{ $0.id == item.id }) { next.apply(info) }
+        try saveRelayOptions(next, address: address, model: item.id)
         if activeModel != item.id {
+            fastTarget = nil
             lastUsage = nil
             contextNote = ""
         }
@@ -527,12 +644,15 @@ final class Session: ObservableObject {
     var slashCommandHandlers = ChatSlashCommandHandlers()
     @Published var attachments: [ChatAttachment] = [] { didSet { persistComposerSelection() } }
     @Published private(set) var sentImages = [UUID:[Data]]()
-    @Published var draft = "" {
-        didSet {
+    let chatPresentation = ChatPresentation()
+    var draft: String {
+        get { chatPresentation.draft }
+        set {
+            chatPresentation.draft = newValue
             // Also rotate on an empty-to-empty submission (attachment-only).
             if draft.isEmpty { attachmentDraftID = UUID() }
             draftJob?.cancel()
-            guard !loading, let id = currentID, !inFlight || outbox != nil else { return }
+            guard !loading, let id = currentID else { return }
             draftJob = Task { [weak self] in
                 try? await Task.sleep(for:.milliseconds(300))
                 guard !Task.isCancelled, self?.currentID == id else { return }
@@ -574,7 +694,7 @@ final class Session: ObservableObject {
                     guard let bot = bots.first(where: { $0.id == botID }) else { throw Failure("所属 Bot 不存在") }
                     try openBot(bot, chatID: route.origin)
                 } else {
-                    let key = ProjectChatCommands.ordinaryScope(folderID: route.project, endpoint: endpoint, globalModel: model)
+                    let key = sidebarScope(project: route.project)
                     guard try journal?.list(scope: key).contains(where: { $0.id == route.origin }) == true else {
                         throw Failure("请切回原项目和中转站")
                     }
@@ -603,7 +723,7 @@ final class Session: ObservableObject {
     private func restoreWorkerChat() {
         guard let data = UserDefaults.standard.data(forKey: Self.workerRouteKey),
               let route = try? JSONDecoder().decode(SubagentRoute.self, from: data),
-              route.endpoint == endpoint else { return }
+              route.endpoint == chatEndpoint else { return }
         let candidates = route.botID.map { subagents(forBotID: $0)[route.origin] ?? [] }
             ?? subagents(forProjectConversationID: route.origin)
         if let item = route.resolve(in: candidates) { openWorkerChat(item) }
@@ -617,7 +737,7 @@ final class Session: ObservableObject {
             refreshSubagentBindings()
             guard let item = route.resolve(in: currentConversationSubagents), !item.isRunning,
                   let root = activeWorkspaceRoot, let origin = currentID,
-                  route.permitsSend(origin: origin, botID: currentBot?.id, project: activeWorkspaceScopeID, endpoint: endpoint)
+                  route.permitsSend(origin: origin, botID: currentBot?.id, project: activeWorkspaceScopeID, endpoint: chatEndpoint)
             else { throw Failure("请等待该子代理结束，并切回原工作空间和中转站") }
             let config = try connection()
             let mode = activeWorkspaceMode
@@ -667,11 +787,12 @@ final class Session: ObservableObject {
                     parent.validateTarget = {
                         guard self.turnID == token, self.currentID == origin, self.workerChat?.route == route,
                               route.permitsSend(origin: origin, botID: self.currentBot?.id,
-                                                project: self.activeWorkspaceScopeID, endpoint: self.endpoint),
+                                                project: self.activeWorkspaceScopeID, endpoint: self.chatEndpoint),
                               let active = self.activeWorkspaceRoot,
                               try BotWorkspace.directoryFingerprint(active) == fingerprint else {
                             throw Failure("子代理所属会话或项目已变化")
                         }
+                        try self.validateChatCredential(config)
                         try runtime?.validate()
                     }
                     parent.validateWorkerMerge = {
@@ -796,6 +917,7 @@ final class Session: ObservableObject {
     @Published private(set) var activityPreview: Entry?
     private var patchSummary = [PatchSummary]()
     @Published private(set) var otherConversations = [String:[Conversation]]()
+    private var otherRelays = [String: RelayProfile]()
     @Published private(set) var branches = [String:String]()
     private var sidebarScanTask: Task<Void,Never>?
     var branch: String? { activeProjectID.flatMap { branches[$0] } }
@@ -817,31 +939,42 @@ final class Session: ObservableObject {
         return WorkspaceModelDefaults.cachedParentProject(for: folderID) ?? folderID
     }
 
+    // The loaded outbox identifies the current worktree. Other rows use the
+    // profile cached with their conversation list, without a filesystem read.
+    private func displayedRelay(for folderID: String) -> RelayProfile? {
+        if isSecondary || outbox?.scope.hasPrefix(folderID + "\n") == true { return paneRelay }
+        return otherRelays[folderID]
+    }
+
     func workspaceDefaultModel(folderID: String, projectID: String? = nil) -> String {
-        WorkspaceModelDefaults.defaultModel(
+        let profile = projectID == nil ? paneRelay : displayedRelay(for: folderID)
+        return WorkspaceModelDefaults.defaultModel(
             folderID: folderID,
             projectID: projectID ?? parentProjectID(for: folderID),
-            endpoint: endpoint,
-            globalModel: model
+            endpoint: profile?.endpoint ?? endpoint,
+            globalModel: profile?.model ?? model
         )
     }
 
     func effectiveModel(forChatID chatID: String?, folderID: String, projectID: String) -> String {
-        WorkspaceModelDefaults.effectiveModel(
+        let profile = displayedRelay(for: folderID)
+        return WorkspaceModelDefaults.effectiveModel(
             chatID: chatID,
             folderID: folderID,
             projectID: projectID,
-            endpoint: endpoint,
-            globalModel: model,
+            endpoint: profile?.endpoint ?? endpoint,
+            globalModel: profile?.model ?? model,
             isBot: false,
             botModel: nil
         )
     }
 
-    func catalogModelChoices() -> [ModelInfo] {
+    func catalogModelChoices(forChat: Bool = false) -> [ModelInfo] {
         let profiles = (try? RelayProfiles.list()) ?? []
-        let saved = profiles.filter { $0.endpoint == endpoint }.map(\.model)
-        return ModelCatalog.choices(availableModels, current: model, saved: saved + [model])
+        let address = forChat ? chatEndpoint : endpoint
+        let saved = profiles.filter { $0.endpoint == address }.map(\.model)
+        return ModelCatalog.choices(forChat ? chatModels : availableModels,
+                                    current: forChat ? chatProfileModel : model, saved: saved)
     }
 
     func sourceWorktree(for group: SidebarProjectGroup) -> SidebarWorktreeNode {
@@ -855,8 +988,13 @@ final class Session: ObservableObject {
     func updateSidebar() {
         guard !isSecondary, !busy else { return }
         var groups = [String:[Conversation]]()
+        let profiles = (try? RelayProfiles.list()) ?? []
+        otherRelays = [:]
         for project in projects where project.url != folder || currentBot != nil {
-            let key = ProjectChatCommands.ordinaryScope(folderID: project.id, endpoint: endpoint, globalModel: model)
+            let profile = rememberedRelay(for: project.id, profiles: profiles)
+            otherRelays[project.id] = profile
+            let key = ProjectChatCommands.ordinaryScope(folderID: project.id, endpoint: profile?.endpoint ?? endpoint,
+                                                        globalModel: profile?.model ?? model)
             groups[project.id] = (try? journal?.list(scope:key)) ?? []
         }
         otherConversations = groups
@@ -907,7 +1045,7 @@ final class Session: ObservableObject {
     func openThread(project:String,id:String?) {
         guard !isSecondary, !busy else { return }
         if let id {
-            let targetScope = ProjectChatCommands.ordinaryScope(folderID: project, endpoint: endpoint, globalModel: model)
+            let targetScope = sidebarScope(project: project)
             if isOpenInSplit(id:id,scope:targetScope) {
                 error = "该会话已在分屏中打开，请先关闭分屏后再切换。"
                 return
@@ -958,14 +1096,13 @@ final class Session: ObservableObject {
     private var autoSplitTitle: String?
     private var activeStatusRunID: UUID?
     @Published var legacy = false
-    private var inFlight = false
     private var loading = false
     private var draftJob: Task<Void,Never>?
     var currentTitle: String { conversations.first { $0.id == currentID }?.title ?? "新会话" }
     @Published private(set) var autoReview = false
     private var wakeOrigin:CoordinatorWake.Origin? {
         guard let currentID, let projectScope = activeWorkspaceScopeID else { return nil }
-        return .init(conversationID:currentID,project:projectScope,endpoint:endpoint,model:activeModel)
+        return .init(conversationID:currentID,project:projectScope,endpoint:chatEndpoint,model:activeModel)
     }
     func setAutoReview(_ enabled:Bool) {
         guard !busy,let origin = wakeOrigin else { return }
@@ -977,9 +1114,17 @@ final class Session: ObservableObject {
     private func loadCoordinatorSettings() {
         autoReview = wakeOrigin.flatMap { try? CoordinatorWake().isEnabled(for:$0) } ?? false
     }
-    @Published var live = ""
     @Published var task: Task<Void,Never>? {
-        didSet { if task == nil { restoreDiffReviewModel() } }
+        didSet {
+            if task == nil {
+                restoreDiffReviewModel()
+                if !isSecondary {
+                    resumeRelayRestoreIfIdle()
+                } else if let parentSession, parentSession.splitSession === self {
+                    parentSession.resumeRelayRestoreIfIdle()
+                }
+            }
+        }
     }
     private var beforeDiffReview: (chat: String, model: String?, options: ModelOptions)?
 
@@ -999,12 +1144,12 @@ final class Session: ObservableObject {
               currentBot == nil, workerChat == nil, recovery == nil, editingQueuedMessage == nil else {
             throw Failure("请回到本工作树的空闲普通会话发送批注")
         }
-        guard !target.isEmpty, activeModel == target || catalogModelChoices().contains(where: { $0.id == target }) else {
+        guard !target.isEmpty, activeModel == target || catalogModelChoices(forChat:true).contains(where: { $0.id == target }) else {
             throw Failure("所选模型已不可用")
         }
         let prepared = try notes.prepare(in: checkedOutbox())
         if target != activeModel {
-            let address = try Connection.resolve(endpoint)
+            let address = try Connection.resolve(chatEndpoint)
             beforeDiffReview = (chat, selectedModel, options)
             selectedModel = target
             restoreModelOptions(address)
@@ -1036,7 +1181,14 @@ final class Session: ObservableObject {
     private var store: ProjectStore?
     private var turnID = UUID()
     var busy: Bool { task != nil }
-    var baseScope: String { ProjectChatCommands.ordinaryScope(folderID: activeProjectID ?? "", endpoint: endpoint, globalModel: model) }
+    var baseScope: String { ProjectChatCommands.ordinaryScope(folderID: activeProjectID ?? "", endpoint: chatEndpoint, globalModel: chatProfileModel) }
+
+    private func sidebarScope(project: String) -> String {
+        if currentBot == nil, project == activeProjectID { return baseScope }
+        let profile = otherRelays[project]
+        return ProjectChatCommands.ordinaryScope(folderID: project, endpoint: profile?.endpoint ?? endpoint,
+                                                globalModel: profile?.model ?? model)
+    }
 
     var scope:String { currentBot.map { BotChats.workspaceTaskScope(botID:$0.id) } ?? baseScope }
     private var activeConversationScope: String {
@@ -1045,6 +1197,8 @@ final class Session: ObservableObject {
     }
 
     init() {
+        // Resolve the global identity before restoring journals, workers or Bots.
+        restoreRelayStorage(initial: true)
         if !Self.recoveredBots {
             Self.recoveredBots = true
             let protectedReplicas = BotWorkers.allProtectedReplicaIDs()
@@ -1057,7 +1211,10 @@ final class Session: ObservableObject {
             } catch { botIssue = error.localizedDescription }
         }
         refreshBots()
-        if let url = try? Connection.resolve(endpoint) { options = .load(url,model) }
+        if let url = try? Connection.resolve(endpoint) {
+            options = .load(url,model)
+            availableModels = ModelCatalog.read(url)
+        }
         do { journal = try Journal() } catch { self.error = error.localizedDescription }
         refreshProjects()
         refreshSubagentBindings()
@@ -1107,6 +1264,7 @@ final class Session: ObservableObject {
         autoSplitTitle = autoTitle
         endpoint = parent.endpoint
         model = parent.model
+        paneRelay = parent.paneRelay
         authorName = parent.authorName
         authorEmail = parent.authorEmail
         customPatch = parent.customPatch
@@ -1117,12 +1275,13 @@ final class Session: ObservableObject {
         journal = parent.journal
         branches = parent.branches
         conversations = existing
-        let catalog = (try? Connection.resolve(parent.endpoint)).map { ModelCatalog.read($0) } ?? []
-        let inheritedCatalog = catalog.isEmpty ? parent.availableModels : catalog
         loadConversation(state)
-        if availableModels.isEmpty { availableModels = inheritedCatalog }
-        let parentDefault = parent.activeProjectID.map { parent.workspaceDefaultModel(folderID: $0) } ?? parent.model
-        if !inheritedModel.isEmpty && (inheritedModel != model || inheritedModel != parentDefault) {
+        if chatModels.isEmpty {
+            if paneRelay == nil { availableModels = parent.chatModels }
+            else { paneCatalog = parent.chatModels }
+        }
+        let parentDefault = parent.activeProjectID.map { parent.workspaceDefaultModel(folderID: $0) } ?? parent.chatProfileModel
+        if !inheritedModel.isEmpty && (inheritedModel != chatProfileModel || inheritedModel != parentDefault) {
             selectedModel = inheritedModel
             WorkspaceModelDefaults.setChatModelOverride(inheritedModel, chatID: state.id)
         } else {
@@ -1130,7 +1289,14 @@ final class Session: ObservableObject {
             WorkspaceModelDefaults.setChatModelOverride(nil, chatID: state.id)
         }
         options = inheritedOptions
-        ConversationEffort.save(inheritedOptions.effort,chat:state.id,model:inheritedModel)
+        // An inherited model default must follow future settings changes.
+        // Copy only a user choice, including an explicit "automatic".
+        if outbox?.sideQuestion != true {
+            let choice = ConversationEffort.explicitChoice(chat: parent.currentID, model: inheritedModel)
+            ConversationEffort.save(choice, chat: state.id, model: inheritedModel)
+        } else {
+            ConversationEffort.save(inheritedOptions.effort, chat: state.id, model: inheritedModel)
+        }
         updateContext()
     }
 
@@ -1161,7 +1327,7 @@ final class Session: ObservableObject {
             error = "本地会话存储不可用。"
             return
         }
-        guard !endpoint.isEmpty, !model.isEmpty else {
+        guard !chatEndpoint.isEmpty, !chatProfileModel.isEmpty else {
             error = "请先配置模型接口再打开分屏会话。"
             return
         }
@@ -1199,7 +1365,7 @@ final class Session: ObservableObject {
                 inheritedModel = configured.model
                 inheritedOptions = configured.options
             } else {
-                inheritedModel = activeModel.isEmpty ? model : activeModel
+                inheritedModel = activeModel.isEmpty ? chatProfileModel : activeModel
                 inheritedOptions = options
             }
             let secondary = Session(
@@ -1246,6 +1412,7 @@ final class Session: ObservableObject {
         let targetProject = secondary.activeProjectID
         secondary.shutdownForClose()
         splitSession = nil
+        resumeRelayRestoreIfIdle()
         if let targetProject {
             refreshConversationList(for:targetScope,project:targetProject)
         }
@@ -1257,9 +1424,7 @@ final class Session: ObservableObject {
         draftJob = nil
         sidebarScanTask?.cancel()
         sidebarScanTask = nil
-        if (!inFlight || outbox != nil) && !loading {
-            flushDraft()
-        }
+        flushDraft()
         stop()
         #if canImport(WebKit) && os(iOS)
         closeBrowser()
@@ -1270,7 +1435,11 @@ final class Session: ObservableObject {
         guard !isSecondary, let journal, let rows = try? journal.list(scope:targetScope) else { return }
         if targetScope == scope {
             conversations = rows
-        } else if targetScope == ProjectChatCommands.ordinaryScope(folderID: project, endpoint: endpoint, globalModel: model) {
+        } else if project == activeProjectID && currentBot == nil {
+            // A detached pane on another station has its own tab rows. Publish
+            // the change without replacing any of the primary pane's history.
+            objectWillChange.send()
+        } else if targetScope == sidebarScope(project: project) {
             otherConversations[project] = rows
         }
     }
@@ -1681,13 +1850,14 @@ final class Session: ObservableObject {
     func flushDraft() {
         draftJob?.cancel()
         draftJob = nil
-        guard !inFlight || outbox != nil, !loading, let id = currentID else { return }
-        do { try journal?.saveDraft(draft,id:id) }
+        guard !loading, let id = currentID else { return }
+        do { try journal?.saveDraft(draft,id:id,preservePendingBotPrompt:currentBot != nil) }
         catch { self.error = error.localizedDescription }
     }
 
     private func loadConversation(_ state: ConversationState?) {
         leaveWorkerChat()
+        fastTarget = nil
         loading = true
         defer { loading = false }
         #if canImport(WebKit) && os(iOS)
@@ -1731,7 +1901,8 @@ final class Session: ObservableObject {
         contextNote = ""
         canCompact = false
         draft = state?.draft ?? ""
-        live = ""
+        chatPresentation.reply = ""
+        chatPresentation.summary = ""
         sentImages.removeAll()
         entries = state?.entries ?? []
         deliverReceipts()
@@ -1742,7 +1913,8 @@ final class Session: ObservableObject {
 
     func reset() {
         guard !isSecondary else { return }
-        if let split = splitSession, split.folder != folder || split.baseScope != baseScope {
+        if endpoint.isEmpty || model.isEmpty { paneRelay = nil }
+        if let split = splitSession, split.folder != folder || split.endpoint != endpoint || split.model != model {
             closeSplitChat()
         }
         if let term = splitTerminal, !term.isRunning {
@@ -1767,6 +1939,11 @@ final class Session: ObservableObject {
         let preferredID = currentID
         currentBot = nil
         botWorkspaceResolution = nil
+        // Cold launch, a worktree switch, and returning from a Bot must
+        // resolve the same profile before the journal restores its active ID.
+        paneRelay = activeProjectID.flatMap {
+            rememberedRelay(for: $0, profiles: (try? RelayProfiles.list()) ?? [])
+        }
         loadConversation(nil)
         conversations = []
         guard let folder, let journal else { return }
@@ -1798,12 +1975,40 @@ final class Session: ObservableObject {
                let explicitDefault = WorkspaceModelDefaults.explicitDefaultModel(
                 folderID: project,
                 projectID: parentProjectID(for: project),
-                endpoint: endpoint
+                endpoint: chatEndpoint
                ) {
                 WorkspaceModelDefaults.setChatModelOverride(explicitDefault, chatID: state.id)
             }
             loadConversation(state)
             conversations = try journal.list(scope:targetScope)
+        } catch { self.error = error.localizedDescription }
+    }
+
+    // The right pane can browse its own tabs, but must never take over the
+    // journal's active (left) conversation or recover an in-flight turn.
+    func openSplitTab(_ existingID: String? = nil) {
+        guard isSecondary, !closing, !busy, editingQueuedMessage == nil,
+              let parent = parentSession, parent.splitSession === self,
+              let project = activeProjectID, parent.folder == folder, let journal,
+              outbox?.sideQuestion != true else { return }
+        do {
+            let id: String
+            if let existingID {
+                guard existingID != currentID, !isOpenInPeer(id: existingID, scope: scope),
+                      !ProjectChatStatus.shared.isRunning(chatID: existingID, project: project) else { return }
+                id = existingID
+            } else {
+                id = try journal.createDetached(scope: scope)
+                WorkspaceModelDefaults.setChatModelOverride(composerModel, chatID: id)
+                let choice = ConversationEffort.explicitChoice(chat: currentID, model: composerModel)
+                ConversationEffort.save(choice, chat: id, model: composerModel)
+            }
+            let state = try journal.inspectDetached(scope: scope, id: id)
+            guard !state.interrupted else { throw Failure("该会话有未完成的任务。") }
+            flushDraft()
+            loadConversation(state)
+            refreshTitleList()
+            parent.refreshConversationList(for: scope, project: project)
         } catch { self.error = error.localizedDescription }
     }
 
@@ -1821,7 +2026,7 @@ final class Session: ObservableObject {
             if let explicitDefault = WorkspaceModelDefaults.explicitDefaultModel(
                 folderID: folderID,
                 projectID: parentProjectID(for: folderID),
-                endpoint: endpoint
+                endpoint: chatEndpoint
             ) {
                 WorkspaceModelDefaults.setChatModelOverride(explicitDefault, chatID: id)
             }
@@ -1854,7 +2059,7 @@ final class Session: ObservableObject {
 
     func manage(_ id: String, project: String, rename: String? = nil, delete: Bool = false) {
         guard !isSecondary, !busy, let journal else { return }
-        let key = ProjectChatCommands.ordinaryScope(folderID: project, endpoint: endpoint, globalModel: model)
+        let key = sidebarScope(project: project)
         let openInSplit = isOpenInSplit(id:id,scope:key)
         let running = ProjectChatStatus.shared.isRunning(chatID:id,project:project)
         if delete && openInSplit {
@@ -1891,7 +2096,10 @@ final class Session: ObservableObject {
                 try journal.pin(id)
                 if openInSplit { splitSession?.refreshTitleList() }
             }
-            if key == scope { conversations = try journal.list(scope:key) }
+            if key == scope {
+                conversations = try journal.list(scope:key)
+                if let split = splitSession, split.outbox?.scope == key { split.conversations = conversations }
+            }
             else { otherConversations[project] = try journal.list(scope:key) }
         } catch { self.error = error.localizedDescription }
     }
@@ -1934,31 +2142,109 @@ final class Session: ObservableObject {
         UserDefaults.standard.set(email,forKey:"authorEmail")
     }
 
-    func configure(_ config: Connection) throws {
+    private func saveRelayOptions(_ options: ModelOptions, address: URL, model: String) throws {
+        try Vault.store.saveOptions(options, for: address, model: model)
+        (parentSession ?? self).relayStorage = Vault.store.status
+    }
+
+    private let relayRestores = RelayRestoreQueue()
+
+    private func resumeRelayRestoreIfIdle() {
+        relayRestores.resumeIfIdle { [weak self] in
+            guard let self else { return false }
+            return !self.busy && self.splitSession?.busy != true
+        }
+    }
+
+    func restoreRelayStorage(initial: Bool = false) {
+        guard !isSecondary else { return }
+        relayRestores.request(busy: busy || splitSession?.busy == true) { [weak self] in
+            guard let self else { return }
+            do {
+                try Vault.store.restore()
+                self.applyRelayStorage(initial: initial)
+            } catch {
+                // Keep the current UI and journal scope until protected data returns.
+                self.relayStorage.message = error.localizedDescription
+            }
+        }
+    }
+
+    func manageRelayStorage(_ action: (RelayVaultStore) throws -> Void) throws {
+        guard !isSecondary, !busy, splitSession?.busy != true else {
+            throw Failure("请先停止两个会话的任务，再从主会话管理钥匙串。")
+        }
+        // A failed action on a locked store must not apply its unverified
+        // initial status. A partial success (e.g. disabling sync) still counts.
+        let before = Vault.store.status
+        defer { if Vault.store.status != before { applyRelayStorage(initial: false) } }
+        try action(Vault.store)
+    }
+
+    private func applyRelayStorage(initial: Bool) {
+        let previous = relayStorage
+        relayStorage = Vault.store.status
+        guard initial || relayStorage.requiresApplication(previous: previous, endpoint: endpoint,
+                                                         model: model, customPatch: customPatch) else { return }
+        let active = relayStorage.active
+        let newEndpoint = active?.endpoint ?? ""
+        let newModel = active?.model ?? ""
+        let changed = endpoint != newEndpoint || model != newModel
+        let profiles = (try? RelayProfiles.list()) ?? []
+        let invalidPane = paneRelay.map { !profiles.contains($0) } ?? false
+        if !initial {
+            if changed || splitSession?.paneRelay.map({ !profiles.contains($0) }) == true { closeSplitChat() }
+            if changed || invalidPane { flushDraft() }
+            diagnostics = ""
+            probe = ""
+            if changed || invalidPane { fastTarget = nil }
+        }
+        endpoint = newEndpoint
+        model = newModel
+        customPatch = active?.customPatch ?? false
+        guard !initial else { return }
+        if let split = splitSession {
+            split.customPatch = customPatch
+            split.restoreModels()
+            split.updateContext()
+        }
+        if currentBot == nil && (changed || invalidPane) {
+            paneRelay = nil
+            reset()
+        } else {
+            restoreModels()
+            loadCoordinatorSettings()
+            updateContext()
+        }
+        refreshBotSummaries()
+    }
+
+    func configure(_ config: Connection, label: String? = nil) throws {
         guard !isSecondary else { throw Failure("请在主会话中修改模型接口设置") }
         guard !busy else { throw Failure("请先停止当前任务") }
         let keyChanged = try Vault.read(config.endpoint) != config.key
-        let changed = endpoint != config.endpoint.absoluteString || model != config.model
+        let changed = paneRelay != nil || endpoint != config.endpoint.absoluteString || model != config.model
         if (changed || keyChanged), let split = splitSession, split.busy {
             throw Failure("分屏会话正在运行，请先停止或关闭分屏后再切换模型配置。")
         }
-        try RelayProfiles.remember(endpoint:endpoint,model:model,customPatch:customPatch)
         let initialDraft = endpoint.isEmpty || model.isEmpty ? draft : ""
-        try Vault.save(config.key,for:config.endpoint)
+        try Vault.store.save(config, label: label)
+        relayStorage = Vault.store.status
         if keyChanged { forgetModels(config.endpoint) }
-        try config.options.save(config.endpoint,config.model)
-        try RelayProfiles.remember(endpoint:config.endpoint.absoluteString,model:config.model,customPatch:config.customPatch)
+        paneRelay = nil
         options = config.options
         endpoint = config.endpoint.absoluteString
         model = config.model
         customPatch = config.customPatch
-        let defaults = UserDefaults.standard
-        defaults.set(endpoint,forKey:"endpoint")
-        defaults.set(model,forKey:"model")
-        defaults.set(customPatch,forKey:"custom")
+        if let split = splitSession, !changed && !keyChanged && !split.busy {
+            split.customPatch = customPatch
+            split.restoreModels()
+        }
+        if let project = activeProjectID { (try? relayHistory(for: project))?.clearPrimary() }
         diagnostics = ""
         probe = ""
         if changed || keyChanged {
+            fastTarget = nil
             if splitSession != nil { closeSplitChat() }
             if currentBot != nil {
                 // Keep the Bot's independent workspace, chat, and draft intact when global relay/model changes.
@@ -1978,21 +2264,36 @@ final class Session: ObservableObject {
     }
 
     func setEffort(_ effort: ReasoningEffort) {
-        guard !busy, let currentID, !activeModel.isEmpty, Connection.detect(endpoint) != .anthropic,
+        guard !busy, let currentID, !activeModel.isEmpty, Connection.detect(chatEndpoint) != .anthropic,
               options.choices.contains(effort) else { return }
         ConversationEffort.save(effort,chat:currentID,model:activeModel)
         options.effort = effort
     }
 
     func connection() throws -> Connection {
+        let selected = activeModel
+        let fast = fastTarget == UsageKey(endpoint:chatEndpoint,model:selected)
+        if currentBot == nil, currentID != nil {
+            _ = try checkedOutbox()
+        }
+        if let paneRelay {
+            guard currentBot == nil else { throw Failure("聊天与中转站不匹配，请重新打开会话") }
+            return try paneRelay.chatConnection(model:selected, options:options, fast:fast,
+                                                profiles:RelayProfiles.list(), key:Vault.read)
+        }
         let url = try Connection.resolve(endpoint)
-        return try Connection(endpoint,model:activeModel,key:Vault.read(url),customPatch:customPatch,options:options)
+        return try Connection(endpoint,model:selected,key:Vault.read(url),customPatch:customPatch,options:options,fast:fast)
+    }
+
+    private func validateChatCredential(_ config: Connection) throws {
+        try config.validateChatCredential(currentEndpoint: chatEndpoint, key: Vault.read)
+        if let paneRelay { try paneRelay.requireSavedProfile(in: RelayProfiles.list()) }
     }
 
     private func contextEstimate(_ items: [Object]) -> Int {
         guard !items.isEmpty else { return 0 }
         let projectKey = currentBot == nil ? activeProjectID : botWorkspaceResolution?.binding?.folderID
-        let allSpecs = Tools.specs(customPatch:customPatch) + ProjectSkills.specs() + TurnTools.specs(autonomous:workerCount == 4, projectKey: projectKey, botID: currentBot?.id)
+        let allSpecs = Tools.specs(customPatch:chatCustomPatch) + ProjectSkills.specs() + TurnTools.specs(autonomous:workerCount == 4, projectKey: projectKey, botID: currentBot?.id)
         let active = DynamicToolsets.previouslyActivated(in: items)
         let specs = outbox?.plan?.active == true
             ? allSpecs.filter { LocalTools.workerTools.contains($0["name"] as? String ?? "") }
@@ -2058,6 +2359,7 @@ final class Session: ObservableObject {
                 try Task.checkCancellation()
                 guard self.currentID == currentID, activeConversationScope == originalScope,
                       activeModel == config.model else { throw CancellationError() }
+                try validateChatCredential(config)
                 let fb = ChatCompactionFeedback.completed(
                     beforeTokens: beforeEstimate,
                     afterTokens: contextEstimate(packed.items),
@@ -2115,21 +2417,25 @@ final class Session: ObservableObject {
         catch { self.error = error.localizedDescription }
     }
 
-    // Only missing input or an explicitly restricted Bot reaches the sheet.
+    // Do not queue an already settled operation behind an unrelated question.
+    // Each pane owns its own turn ID. Never reuse an operation grant as text.
     private func respond(_ item: Review, turn: UUID, chat: String) async -> String? {
-        guard !Task.isCancelled, turnID == turn, currentID == chat else { return nil }
-        while reply != nil {
+        while true {
+            guard !Task.isCancelled, turnID == turn, currentID == chat else { return nil }
+            if !item.needsText {
+                guard item.acceptsTurnGrant, currentBot != nil, botPolicy.mode == .review else { return nil }
+                if let permitted = botTurnReview.permission(for: turn) { return permitted ? "" : nil }
+            }
+            if reply == nil { break }
             do { try await Task.sleep(for:.milliseconds(120)) } catch { return nil }
         }
-        guard !Task.isCancelled, turnID == turn, currentID == chat else { return nil }
         let prompt: Review
         if item.needsText {
             prompt = item
         } else {
-            guard item.acceptsTurnGrant, let bot = currentBot, botPolicy.mode == .review else { return nil }
-            if let permitted = botTurnReview.permission(for: turn) { return permitted ? "" : nil }
+            guard let bot = currentBot else { return nil }
             prompt = Review(title:"选择本轮 Bot 权限",
-                detail:"\(bot.name) · \(activeWorkspaceTitle)\n本轮范围包括已启用的文件、命令、连接器与派发操作，不增加项目或凭据权限。\n\n\(item.title)\n\(item.detail)",
+                detail:"\(bot.name) · \(activeWorkspaceTitle)\n本轮范围包括已启用的文件、命令、记忆、连接器与派发操作，不增加项目或凭据权限。\n\n\(item.title)\n\(item.detail)",
                 needsText:true,options:[BotPolicy.TurnReview.thisTurn, BotPolicy.TurnReview.once, "拒绝"])
         }
         let response: String? = await withTaskCancellationHandler {
@@ -2238,9 +2544,9 @@ final class Session: ObservableObject {
         }
     }
 
-    private func receive(_ event: Activity, id: UUID) {
+    private func receive(_ event: Activity, id: UUID, project: String? = nil) async {
         guard id == turnID, task?.isCancelled == false else { return }
-        if isSecondary, let runID = activeStatusRunID, let conversation = currentID, let project = activeProjectID {
+        if isSecondary, let runID = activeStatusRunID, let conversation = currentID, let project {
             ProjectChatStatus.shared.record(chatID:conversation,project:project,event:event,runID:runID)
         }
         switch event {
@@ -2261,7 +2567,9 @@ final class Session: ObservableObject {
         case .checkpoint(let complete):
             guard let currentID else { return }
             do {
-                try journal?.checkpoint(complete,id:currentID,finished:false)
+                let prepared = try await Journal.prepareCheckpoint(complete)
+                guard id == turnID, self.currentID == currentID, task?.isCancelled == false else { return }
+                try journal?.checkpoint(prepared,id:currentID,finished:false)
                 history = complete
             } catch { self.error = error.localizedDescription }
         case .context(let note,let size):
@@ -2283,18 +2591,20 @@ final class Session: ObservableObject {
                 compactionFeedback = .idle
             }
         case .usage(let usage): lastUsage = usage
-        case .delta(let fragment): live += fragment
-        case .message(let text): live = ""; append(Entry("Sauger",text))
+        case .delta(let fragment): chatPresentation.reply += fragment
+        case .message(let text): chatPresentation.reply = ""; append(Entry("Sauger",text))
         case .thinking(let active):
             thinkingSince = active ? (thinkingSince ?? Date()) : nil
             if active && activityPreview == nil { activityPreview = Entry("思考摘要","",kind:.thinking) }
-            if !active && activityPreview?.text.isEmpty == true { activityPreview = nil }
+            if !active && activityPreview?.kind == .thinking && chatPresentation.summary.isEmpty { activityPreview = nil }
         case .summaryPreview(let text):
-            activityPreview = Entry("思考摘要",text,kind:.thinking,id:activityPreview?.id ?? UUID())
+            if activityPreview == nil { activityPreview = Entry("思考摘要","",kind:.thinking) }
+            chatPresentation.summary = text
         case .summary(let text,let duration,let tokens):
             let entry = Entry("思考摘要",text,thinkingSeconds:duration,reasoningTokens:tokens,
                               kind:.thinking,id:activityPreview?.id ?? UUID())
             activityPreview = nil
+            chatPresentation.summary = ""
             append(entry)
         case .activity(let entry): append(entry)
         case .runningTool(let name,let command):
@@ -2366,18 +2676,19 @@ final class Session: ObservableObject {
         } catch { self.error = error.localizedDescription }
     }
 
-    private func chatControl(turn: UUID, conversation: String, journal: Journal) -> ChatTurnControl {
+    private func chatControl(turn: UUID, conversation: String, journal: Journal, rootFingerprint: String?) -> ChatTurnControl {
+        var startedIn: ChatOutbox?
         @MainActor func checked() throws -> ChatOutbox {
             try Task.checkCancellation()
             guard turnID == turn, currentID == conversation, acceptingSteering else { throw CancellationError() }
             return try checkedOutbox()
         }
-        @MainActor func save(_ box: ChatOutbox, _ items: [Object], _ receipts: [Entry] = []) throws {
+        @MainActor func save(_ box: ChatOutbox, _ checkpoint: Journal.PreparedCheckpoint, _ receipts: [Entry] = []) throws {
             let next = box.nextRevision()
-            try journal.checkpoint(items,id:conversation,finished:false,outbox:next,receipts:receipts)
+            try journal.checkpoint(checkpoint,id:conversation,finished:false,outbox:next,receipts:receipts)
             outbox = next
-            history = items
-            entries += receipts
+            history = checkpoint.history
+            if !receipts.isEmpty { entries += receipts }
         }
         return ChatTurnControl(take: { ending in
             var box = try checked()
@@ -2392,12 +2703,13 @@ final class Session: ObservableObject {
             try self.storeOutbox(box)
             return batch
         }, received: { ids, items in
+            let prepared = try await Journal.prepareCheckpoint(items)
             var box = try checked()
             let receipts = try box.submitting.map {
                 Entry("你","插话已送达 · " + ChatAttachment.display($0.prompt,try box.resolve($0.attachments)))
             }
             try box.acknowledge(ids)
-            try save(box,items,receipts)
+            try save(box,prepared,receipts)
             let first = self.entries.count - receipts.count
             for (offset, id) in ids.enumerated() {
                 self.chatHistory.didDeliver(id, entry:receipts[offset], at:first + offset, conversationID:conversation)
@@ -2407,17 +2719,33 @@ final class Session: ObservableObject {
             guard box.steering.isEmpty else { return false }
             box.record(tool)
             try self.storeOutbox(box)
+            startedIn = self.outbox
             return true
         }, checkpoint: { tool, items in
-            var box = try checked()
-            if let tool { box.record(tool) }
-            try save(box,items)
+            if let tool {
+                guard let original = startedIn else { throw Failure("缺少工具开始记录") }
+                defer { startedIn = nil }
+                try await journal.checkpointReturnedTool(tool, history:items, startedIn:original, current:{
+                    guard self.turnID == turn, self.currentID == conversation, self.journal === journal,
+                          self.acceptingSteering || Task.isCancelled,
+                          let root = self.activeWorkspaceRoot,
+                          try BotWorkspace.directoryFingerprint(root) == rootFingerprint else { throw CancellationError() }
+                    return try self.checkedOutbox()
+                }, publish:{ next in
+                    self.outbox = next
+                    self.history = items
+                })
+                return
+            }
+            let prepared = try await Journal.prepareCheckpoint(items)
+            try save(checked(),prepared)
         }, completedCalls:outbox?.completedCalls ?? [], planning:outbox?.plan?.active == true,
            goal:outbox?.activeGoal, advanceGoal:{ goal, items in
+            let prepared = try await Journal.prepareCheckpoint(items)
             var box = try checked()
             guard box.activeGoal?.itemID == goal.itemID else { throw CancellationError() }
             box.goal = goal
-            try save(box,items)
+            try save(box,prepared)
         }, receipts:outbox?.receipts ?? [:])
     }
 
@@ -2491,8 +2819,8 @@ final class Session: ObservableObject {
             return
         }
         let projectID = executionScopeID
-        let turnEndpoint = endpoint
-        let turnProfile = model
+        let turnEndpoint = chatEndpoint
+        let turnProfile = chatProfileModel
         if isSecondary {
             guard !ProjectChatStatus.shared.isRunning(chatID:conversation,project:projectID) else {
                 error = "该会话已有任务正在运行，请稍后重试。"
@@ -2544,7 +2872,8 @@ final class Session: ObservableObject {
             var completedTurn = false
             var started = false
             defer {
-                live = ""; thinkingSince = nil; activityPreview = nil; patchSummary = []; task = nil; activeShell = nil
+                chatPresentation.reply = ""; chatPresentation.summary = ""
+                thinkingSince = nil; activityPreview = nil; patchSummary = []; task = nil; activeShell = nil
                 acceptingSteering = false
                 if prepared != nil, !started {
                     do { recovery = try journal.interrupt(id:conversation,draft:draft,reason:.cancelled) }
@@ -2552,8 +2881,8 @@ final class Session: ObservableObject {
                 }
                 let priority = nextOnly
                 if prepared != nil, completedTurn, !Task.isCancelled, !closing, turnID == id, editingQueuedMessage == nil,
-                   currentID == conversation, currentBot == nil, endpoint == turnEndpoint,
-                   model == turnProfile, activeModel == config.model, !pauseAfterTurn || priority != nil {
+                   currentID == conversation, currentBot == nil, chatEndpoint == turnEndpoint,
+                   chatProfileModel == turnProfile, activeModel == config.model, !pauseAfterTurn || priority != nil {
                     sendWaiting(priority)
                 }
             }
@@ -2567,7 +2896,6 @@ final class Session: ObservableObject {
                 error = "该会话已有任务正在运行，请稍后重试。"
                 return
             }
-            if prepared == nil { draftJob?.cancel() }
             var pendingSplitTitle: String?
             if isSecondary, let autoTitle = autoSplitTitle, history.isEmpty,
                (try? journal.list(scope:scope).first(where:{ $0.id == conversation })?.title) == autoTitle {
@@ -2575,7 +2903,9 @@ final class Session: ObservableObject {
             }
             do {
                 if let botInput {
-                    try journal.begin(visible,id:conversation,botUserText:botInput.userText)
+                    let nextDraft = draft.utf8.elementsEqual(originalDraft.utf8) ? "" : draft
+                    try journal.begin(visible,id:conversation,draft:nextDraft,botUserText:botInput.userText)
+                    draftJob?.cancel()
                     chatHistory.didSendDirect(directQuotes, entry:Entry("你",visible), at:entries.count, conversationID:conversation)
                 }
                 started = true
@@ -2592,9 +2922,7 @@ final class Session: ObservableObject {
             }
             if let list = try? threadList(journal) { conversations = list }
             if isSecondary { parentSession?.refreshConversationList(for:scope,project:projectID) }
-            inFlight = true
             defer {
-                inFlight = false
                 if let token = statusToken, !statusFinished {
                     ProjectChatStatus.shared.finish(chatID:conversation,project:projectID,error:CancellationError(),runID:token)
                 }
@@ -2607,7 +2935,11 @@ final class Session: ObservableObject {
             // A large project can take time to snapshot. Preserve text typed
             // while preparing the current request.
             if prepared == nil {
-                if draft.utf8.elementsEqual(originalDraft.utf8) { draft = "" }
+                if draft.utf8.elementsEqual(originalDraft.utf8) {
+                    loading = true
+                    draft = ""
+                    loading = false
+                }
                 attachments = []
             }
             let message = Entry("你",visible)
@@ -2627,15 +2959,15 @@ final class Session: ObservableObject {
             contextNote = ""
             compactionFeedback = .idle
             changes = ""
-            let events = AsyncStream<Activity>.makeStream()
+            let events = ChatActivityStream()
             let renderer = Task {
-                for await event in events.stream { receive(event,id:id) }
+                for await event in events.stream { await receive(event,id:id,project:projectID) }
             }
             do {
                 let validateTurn: @MainActor () throws -> Void = {
                     try Task.checkCancellation()
                     guard self.turnID == id, self.currentID == conversation,
-                          self.endpoint == turnEndpoint, self.model == turnProfile, self.activeModel == config.model,
+                          self.chatEndpoint == turnEndpoint, self.chatProfileModel == turnProfile, self.activeModel == config.model,
                           self.currentBot?.id == bot?.id, self.activeWorkspaceMode == workspaceMode,
                           self.activeWorkspaceScopeID == executionScopeID,
                           let active = self.activeWorkspaceRoot,
@@ -2643,18 +2975,19 @@ final class Session: ObservableObject {
                           bot == nil || self.botWorkspaceResolution?.binding == expectedBinding else {
                         throw Failure("原会话、模型或工作目录已变化，授权已失效")
                     }
+                    try self.validateChatCredential(config)
                 }
                 try validateTurn()
                 var tools = LocalTools(workspace:try Workspace(executionRoot,mode:workspaceMode),shell:shell,
                     review:{ await self.respond($0,turn:id,chat:conversation) },
-                    emit:{ event in events.continuation.yield(event) },
+                    emit:{ event in events.yield(event) },
                     fullAccess:{ @MainActor in (try? validateTurn()) != nil },
                     validateTarget: validateTurn)
                 tools.dynamicToolLoading = true
                 if prepared?.sideQuestion == true { tools.readOnly = true }
-                let transport = Relay { usage in events.continuation.yield(.usage(usage)) }
+                let transport = Relay { usage in events.yield(.usage(usage)) }
                 let relay = RetryingTransport(transport,onRetry:{ text in
-                    events.continuation.yield(.activity(Entry("网络重试",text,kind:.activity)))
+                    events.yield(.activity(Entry("网络重试",text,kind:.activity)))
                 })
                 let agent = Agent(connection:config,relay:relay,showSummary:UserDefaults.standard.object(forKey:"showSummary") as? Bool ?? true)
                 let isHomeChat = bot != nil ? isCurrentBotHomeChat() : false
@@ -2675,6 +3008,9 @@ final class Session: ObservableObject {
                 if let botInput, let runtime, let decision = try botInput.recordDecision(in:runtime) {
                     append(Entry("已记录决定",decision.question + "\n" + (decision.resolution ?? "")))
                 }
+                // TurnTools captures the parent before features is installed.
+                // Its worker callbacks must see the same policy as the lead.
+                if runtime?.policy.autoApprove == false { tools.fullAccess = { false } }
                 tools.parentMessages = WorkerConfiguration.context(history)
                 tools.features = planning ? nil : try TurnTools(
                     agent: agent,
@@ -2695,18 +3031,20 @@ final class Session: ObservableObject {
                     tools.projectActions = standaloneBrowserActions(origin:conversation,turn:id,
                         root:executionRoot,runtime:runtime,review:tools.operationReview)
                 }
-                let control = prepared == nil ? nil : chatControl(turn:id,conversation:conversation,journal:journal)
+                let control = prepared == nil ? nil : chatControl(turn:id,conversation:conversation,journal:journal,
+                                                                 rootFingerprint:rootFingerprint)
                 let completed = try await agent.turn(prompt,history:history,tools:tools,
                     workers:count == 4 || runtime?.policy.canDelegate == false ? 0 : count,attachments:files,control:control)
-                events.continuation.finish()
+                events.finish()
                 await renderer.value
+                let checkpoint = try await Journal.prepareCheckpoint(completed)
                 try Task.checkCancellation()
                 if prepared != nil { try validateTurn() }
                 var finished = prepared == nil ? nil : try checkedOutbox()
                 finished?.recordWorkflowReply(completed)
                 try finished?.finish()
                 finished = finished?.nextRevision()
-                try journal.checkpoint(completed,id:conversation,finished:true,draft:draft,outbox:finished)
+                try journal.checkpoint(checkpoint,id:conversation,finished:true,draft:draft,outbox:finished)
                 if let finished { outbox = finished }
                 completedTurn = true
                 history = completed
@@ -2716,7 +3054,7 @@ final class Session: ObservableObject {
                     statusFinished = true
                 }
             } catch {
-                events.continuation.finish()
+                events.finish()
                 await renderer.value
                 await shell.stopAll()
                 updateContext()
@@ -2911,7 +3249,7 @@ extension Session {
                 if name == "chat_read" || name == "chat_list" {
                     guard let db = self.journal else { throw Failure("会话存储不可用") }
                     return try await ProjectChatReader.run(name,args,store:store,journal:db,
-                                                          endpoint:self.endpoint,model:self.model,review:validateQuery)
+                                                          endpoint:self.chatEndpoint,model:self.chatProfileModel,review:validateQuery)
                 }
                 let result = try await ProjectDirectoryTools.run(name,args,store:store,current:current,review:validateQuery)
                 try validateOrigin()
@@ -2958,10 +3296,10 @@ extension Session {
 
     private func reloadThreads(in project:String,store:ProjectStore,db:Journal) throws {
         projects = try store.projects()
-        let group = ProjectChatCommands.ordinaryScope(folderID: project, endpoint: endpoint, globalModel: model)
+        let group = ProjectChatCommands.ordinaryScope(folderID: project, endpoint: chatEndpoint, globalModel: chatProfileModel)
         let rows = try db.list(scope:group)
         if group == scope { conversations = rows }
-        else { otherConversations[project] = rows }
+        else if group == sidebarScope(project: project) { otherConversations[project] = rows }
         if isSecondary { parentSession?.refreshConversationList(for:group,project:project) }
     }
 
@@ -2978,12 +3316,12 @@ extension Session {
                 throw Failure("当前 Bot 无权派发此项目会话")
             }
         }
-        let group = ProjectChatCommands.ordinaryScope(folderID: command.project, endpoint: endpoint, globalModel: model)
+        let group = ProjectChatCommands.ordinaryScope(folderID: command.project, endpoint: chatEndpoint, globalModel: chatProfileModel)
         let selected = agent.connection.model
         let ledger = DispatchRequests()
         let key = command.requestID ?? DispatchRequests.callKey(callID.isEmpty ? UUID().uuidString : callID)
         let request = DispatchRequests.Request(origin:origin,requestKey:key,action:name,project:command.project,
-            targetChatID:command.chatID,title:command.title,prompt:command.prompt,model:selected,endpoint:endpoint)
+            targetChatID:command.chatID,title:command.title,prompt:command.prompt,model:selected,endpoint:chatEndpoint)
         let lease:DispatchRequests.Lease
         switch try ledger.reserve(request) {
         case .reserved(let token,_): lease = token
@@ -3007,7 +3345,7 @@ extension Session {
                 throw Failure("目标项目或工作树正在运行任务，请等待结束后再派发")
             }
             guard turnID == turn, currentID == origin, activeModel == selected,
-                  group == ProjectChatCommands.ordinaryScope(folderID: command.project, endpoint: endpoint, globalModel: model),
+                  group == ProjectChatCommands.ordinaryScope(folderID: command.project, endpoint: chatEndpoint, globalModel: chatProfileModel),
                   try ProjectDirectoryTools.Target(command.project,in:store) == target
             else { throw Failure("项目或会话在执行期间发生变化，已中止") }
             if let targetID = command.chatID, isOpenInPeer(id:targetID,scope:group) {
@@ -3026,7 +3364,7 @@ extension Session {
                 throw Failure("目标会话不存在、已在另一侧打开，或正在执行任务")
             }
             title = row.title
-            let item = try ProjectChatCommands.review(for:command,model:selected,endpoint:endpoint,existingTitle:title,
+            let item = try ProjectChatCommands.review(for:command,model:selected,endpoint:chatEndpoint,existingTitle:title,
                 additionalDisclosure:"本轮使用发起方模型。执行结果会返回原会话并由原会话模型读取。")
             let prior = try await ProjectChatTakeover.beginAuthorized(db,scope:group,id:id,prompt:prompt,expectedTitle:title) { _ in
                 try await access.authorize(.init(command),project:command.project,chat:id,target:target,item:item,review:review)
@@ -3038,7 +3376,7 @@ extension Session {
         } else {
             guard let newTitle = command.title else { throw Failure("需要会话名称") }
             title = newTitle
-            let item = try ProjectChatCommands.review(for: command, model: selected, endpoint: endpoint,
+            let item = try ProjectChatCommands.review(for: command, model: selected, endpoint: chatEndpoint,
                 additionalDisclosure: command.prompt == nil ? nil : "目标会话可在指定目录内执行工具和修改文件，结果会返回发起方模型。")
             try await access.authorize(.init(command),project:command.project,target:target,item:item,review:review)
             try revalidate()
@@ -3258,6 +3596,7 @@ extension Session {
         }
         leaveWorkerChat()
         let needsLoad = state.id != currentID || currentBot?.id != latest.id
+        paneRelay = nil
         currentBot = latest
         botPolicy = policy
         botWorkspaceResolution = resolution
@@ -3281,8 +3620,7 @@ extension Session {
         let selected = bot.model.isEmpty
             ? (currentBot?.id == bot.id ? (selectedModel ?? model) : model)
             : bot.model
-        var settings = ModelOptions.load(address,selected)
-        if bot.effort != .automatic && settings.choices.contains(bot.effort) { settings.effort = bot.effort }
+        let settings = ModelOptions.forRequest(address, model: selected, bot: bot.effort)
         return try Connection(endpoint,model:selected,key:Vault.read(address),customPatch:customPatch,options:settings)
     }
 
@@ -3422,12 +3760,16 @@ extension Session {
         agentStates = [:]
         let expectedPath = root.standardizedFileURL.resolvingSymlinksInPath().path
         task = Task {
-            defer { task = nil; refreshBots() }
+            defer {
+                chatPresentation.reply = ""; chatPresentation.summary = ""
+                thinkingSince = nil; activityPreview = nil; patchSummary = []
+                task = nil; refreshBots()
+            }
             var item: BotItem?
             var snapshot:TurnSnapshot?
-            let events = AsyncStream<Activity>.makeStream()
+            let events = ChatActivityStream()
             let renderer = Task {
-                for await event in events.stream { receive(event,id:id) }
+                for await event in events.stream { await receive(event,id:id) }
             }
             do {
                 snapshot = try await startSnapshot(root,chat,mode:mode)
@@ -3437,7 +3779,7 @@ extension Session {
                     item = try BotDelivery.startWorker(worker,origin:origin)
                 }
                 let tools = LocalTools(workspace:try Workspace(root,mode:mode),shell:Shell(root:root,author:author,workspaceMode:mode),
-                    review:{ await self.respond($0,turn:id,chat:chat) },emit:{ events.continuation.yield($0) },
+                    review:{ await self.respond($0,turn:id,chat:chat) },emit:{ events.yield($0) },
                     fullAccess:{ @MainActor in
                         runtime.policy.autoApprove && self.turnID == id && self.currentID == chat &&
                         self.currentBot?.id == bot.id &&
@@ -3451,13 +3793,15 @@ extension Session {
                     })
                 let (text,_) = try await operation(runtime,tools)
                 if let followUp { try BotDelivery.finish(followUp,text:text) }
+                events.finish()
+                await renderer.value
                 append(Entry("Sauger",text))
             } catch {
+                events.finish()
+                await renderer.value
                 if let item { try? BotDelivery.stop(item,reason:"运行中断，请核对实际结果。\(error.localizedDescription)") }
                 append(Entry("已停止",error.localizedDescription))
             }
-            events.continuation.finish()
-            await renderer.value
             if let snapshot {
                 do {
                     let files = try await Task.detached { try snapshot.finish().map(PatchSummary.from) }.value

@@ -62,6 +62,10 @@ final class SimulatorImportTests: XCTestCase {
             item("chat-actions").tap()
             item("palette-simulator").tap()
         }
+        func projectOperations() {
+            item("simulator-control-preview").tap()
+            item("simulator-project-operations").tap()
+        }
         func assertValue(_ value: Int) {
             XCTAssertTrue(app.staticTexts["Value: \(value)"].waitForExistence(timeout: 10))
         }
@@ -94,6 +98,9 @@ final class SimulatorImportTests: XCTestCase {
         }
         simulator()
         controls()
+        simulator()
+        controls()
+        XCTAssertFalse(app.navigationBars["项目运行"].exists)
         XCTAssertFalse(app.staticTexts["Value: 0"].exists)
         item("simulator-control-preview").tap()
         let counter = app.buttons.matching(NSPredicate(format: "label CONTAINS 'Counter'")).firstMatch
@@ -106,6 +113,15 @@ final class SimulatorImportTests: XCTestCase {
         capture("Counter-iPhone")
         tap("Increment")
         assertValue(1)
+        for _ in 0..<3 {
+            simulator()
+            controls()
+            XCTAssertFalse(app.navigationBars["项目运行"].exists)
+            XCTAssertFalse(app.buttons["runtime-library"].exists)
+            assertValue(1)
+        }
+        app.staticTexts["Value: 1"].tap()
+        XCTAssertFalse(app.navigationBars["项目运行"].exists)
         tap("Decrement")
         assertValue(0)
         tap("Increment")
@@ -141,10 +157,13 @@ final class SimulatorImportTests: XCTestCase {
         XCTAssertFalse(app.buttons["simulator-ipa-import"].exists)
         tap("完成")
         item("simulator-control-install").tap()
-        XCTAssertTrue(app.buttons["签名与导出"].waitForExistence(timeout: 8))
+        XCTAssertTrue(app.staticTexts["安装清单为空"].waitForExistence(timeout: 8))
+        XCTAssertFalse(app.buttons["签名与导出"].exists)
+        XCTAssertFalse(app.buttons["simulator-install-local"].exists)
+        XCTAssertFalse(app.buttons["simulator-ipa-import"].exists)
         XCTAssertFalse(app.segmentedControls["安装方式"].exists)
         tap("完成")
-        simulator()
+        projectOperations()
         item("runtime-library").tap()
 
         let picker = item("simulator-ipa-import")
@@ -165,7 +184,7 @@ final class SimulatorImportTests: XCTestCase {
         assertValue(0)
         tap("Increment")
         assertValue(1)
-        simulator()
+        projectOperations()
         item("runtime-signing").tap()
         _ = item("simulator-project-autosign-toggle")
         _ = item("simulator-export-unsigned-ipa")

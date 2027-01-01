@@ -12,7 +12,7 @@ struct BotMemorySourceRow: View {
             VStack(alignment:.leading,spacing:8) {
                 Text(entry.date.formatted(date:.abbreviated,time:.standard))
                 if let chat = entry.source.chatID {
-                    Text("聊天中确认 · \(chat.uuidString)")
+                    Text(entry.source.fromTool == true ? "聊天工具写入 · \(chat.uuidString)" : "聊天中确认 · \(chat.uuidString)")
                     if let item = entry.source.itemID {
                         Text("已完成待办 · \(item.uuidString) · 版本 \(entry.source.revision)")
                     }
@@ -24,8 +24,8 @@ struct BotMemorySourceRow: View {
                     Text("待办版本 \(entry.source.revision)")
                 }
                 if let original = entry.originalText {
-                    if let chat = entry.correctionChatID { Text("修正确认会话 · \(chat.uuidString)") }
-                    Text("已经手动修正，原文如下").foregroundStyle(.secondary)
+                    if let chat = entry.correctionChatID { Text("修正会话 · \(chat.uuidString)") }
+                    Text("已修正，原文如下").foregroundStyle(.secondary)
                     Text(verbatim:original)
                 }
             }

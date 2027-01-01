@@ -21,9 +21,9 @@ final class DiffReviewPanel: ObservableObject {
             review = try data.load()
             store = data
             chat = app.currentID
-            endpoint = app.endpoint
+            endpoint = app.chatEndpoint
             model = app.activeModel
-            choices = Array(Set(app.catalogModelChoices().map(\.id) + [model])).filter { !$0.isEmpty }.sorted()
+            choices = Array(Set(app.catalogModelChoices(forChat:true).map(\.id) + [model])).filter { !$0.isEmpty }.sorted()
         } catch { issue = error.localizedDescription }
     }
 
@@ -33,7 +33,7 @@ final class DiffReviewPanel: ObservableObject {
     }
 
     func send(_ app: Session) throws {
-        guard let store, let chat, app.endpoint == endpoint else { throw Failure("会话已变化，请重新打开差异") }
+        guard let store, let chat, app.chatEndpoint == endpoint else { throw Failure("会话已变化，请重新打开差异") }
         try store.verify(review)
         try app.sendDiffReview(review, model: model, chat: chat, root: store.root)
         do { try change { $0.recordSubmission(model: model) } }
